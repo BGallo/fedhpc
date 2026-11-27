@@ -293,6 +293,42 @@ scheduling structure is detected (they cost AF_N20 1.3 s for nothing), and
 the primal root no longer crashes from a Feasibility Jump point (65 s
 against 0.6 s on TI_N50_M2_R9).
 
+**v10: smarter Gomory, a cut-loop controller, start-time branching**
+(`k20_v10`, `k50_mip_v10`, `k100_v5`, `general_v6`):
+- *Gomory*: a cut is too dense only beyond max(1,000, half the columns,
+  twice the model's longest row) - a model-relative rule (arc-flow: 27 k
+  against 800-entry job rows, still rejected); implied integers are source
+  rows too; each cut carries its Chvatal-Gomory rank (a cap of 4 halved
+  neos-911970's root closure, so the cap defaults to off).
+- *When to keep cutting* (`_CutProgress`): a round is progress if the
+  unrounded bound rose by at least 2 % of the mean gain per round, or the
+  fractional count fell 5 % below its best, or the LP point moved (L1 on
+  integers >= 0.1 x the fractional count: on degenerate LPs cuts walk the
+  optimal face before the bound moves). Patience 10 rounds on small cheap
+  LPs (80 at most), 4 otherwise (20 at most), within the time share.
+- *Root closure* (the general set, one node): neos5 25.8 % (HiGHS 15.9),
+  pg 99.2 (97.1), pg5_34 98.5 (98.8), neos-911970 79.1 (94.9), mas76 8.9
+  (15.2), binkar10_1 59.8 (61.1), mik-250-20-75-4 77.6; TI_N50_M5_R4
+  82,068 against Gurobi's root 82,056.
+- *End to end* at 60 s the general set does not move (2/24, mean gap 0.30
+  against 0.28): the longer loops take time the tree and heuristics had
+  (timtab1 loses its incumbent; gen-ip002 finds the optimum, -4,783.73,
+  where HiGHS ends at -4,766). The scheduling sets are unchanged (N = 20
+  0.72 s, N = 50 25.4 s, N = 100 10/18).
+- *Start-time branching* (`time_branching`, off): on TI with >= 1 job rows
+  and monotone capacity rows it is a partition of every optimum (tested
+  against enumeration). Mixed on TI N = 50: TI_N50_M2_R4's bound 155,747
+  against 155,675, but TI_N50_M5_R0 2,479 nodes against 6 - branching on
+  every spread job is too aggressive; a hybrid with variable branching is
+  the next try.
+- *Findings*: the zero-half separator's reach (rows, columns, work) is not
+  what limits AF: at the dual's optimal vertex of AF_N50_M5_R4 it finds no
+  cut, at the primal's 3 - the vertex decides (separation at a second
+  optimal vertex is a candidate). p200x1188c's links carry a uniform big-M
+  (3,950) that propagation cannot tighten (every node has in- and
+  out-arcs): the root gap HiGHS and Gurobi close there needs path
+  (multi-node) cuts.
+
 **A correctness fix.** `MipProblem.violations` computed a one-sided row's
 infinite side as -inf / inf = NaN, and np.maximum then hid the other side's
 violation: a violated <= row read as satisfied. On neos859080 (infeasible)

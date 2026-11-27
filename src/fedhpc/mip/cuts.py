@@ -48,6 +48,7 @@ class Cut:
     coef: np.ndarray
     rhs: float
     origin: str = ""
+    rank: int = 1           # Chvatal-Gomory rank: 1 + the largest rank of the cuts it was derived from
 
     def violation(self, x: np.ndarray) -> float:
         return float(self.rhs - self.coef @ x[self.cols])
@@ -68,6 +69,8 @@ class CutParams:
     gomory_min_frac: float = 0.01
     gomory_max_support: float = 0.5       # fraction of columns ...
     gomory_min_support_cap: int = 1000    # ... but never below this many (small problems take dense GMI)
+    gomory_row_factor: float = 2.0        # ... nor below this many times the model's longest row
+    gomory_max_rank: int = 1000           # GMI from rows mixing in cuts of rank >= this are skipped (4 lost neos-911970 half its root closure)
 
 
 def _finish(lb: np.ndarray, ub: np.ndarray, cols: np.ndarray, coef: np.ndarray, rhs: float,
@@ -104,21 +107,37 @@ def gomory_cuts(lp: LpRelaxation, P: MipProblem, x: np.ndarray, par: CutParams,
                 impint: np.ndarray | None = None) -> list[Cut]:
     """GMI cuts from the tableau rows of fractional integer basics;
     ``impint`` (implied integers) strengthens the nonbasic coefficients."""
+    """Source rows: basic (implied) integers with frac(x) in [min, 1 - min],
+    best f (1 - f) first (the cut's depth at the vertex grows with it).
+    Density: a cut longer than max(gomory_min_support_cap, gomory_max_support
+    n, gomory_row_factor x the longest model row) is rejected - dense GMI
+    rows are what the model's own rows are not (arc-flow: 27 k entries
+    against 800-entry job rows), while on a 150-column knapsack a full-width
+    cut is normal. Rank: cuts from rows mixing in cuts of rank >=
+    gomory_max_rank are skipped (numerics degrade with rank)."""
     heads = lp.basic_heads()
-    cand = []
-    for pos, h in enumerate(heads):
-        if h < 0 or h >= P.n or not P.integer[h]:
-            continue
-        f = x[h] - np.floor(x[h])
-        if par.gomory_min_frac <= f <= 1 - par.gomory_min_frac:
-            cand.append((abs(f - 0.5), pos))
-    cand.sort()
+    integer = P.integer if impint is None else impint
+    hv = heads[(heads >= 0) & (heads < P.n)]
     out = []
-    if not cand:
+    if len(hv) == 0:
         return out
+    pos_all = np.nonzero((heads >= 0) & (heads < P.n))[0]
+    h_all = heads[pos_all]
+    ok = integer[h_all]
+    f = x[h_all] - np.floor(x[h_all])
+    ok &= (f >= par.gomory_min_frac) & (f <= 1 - par.gomory_min_frac)
+    if not np.any(ok):
+        return out
+    pos_c, f_c = pos_all[ok], f[ok]
+    order = np.argsort(-(f_c * (1 - f_c)), kind="stable")
+    cand = [(0.0, int(p)) for p in pos_c[order]]
     dense = np.zeros(P.n)
     ctx = _GmiContext(lp, P)
-    ctx.integer = P.integer if impint is None else impint
+    ctx.integer = integer
+    rn = np.diff(P.A.indptr)
+    ctx.cap = int(max(par.gomory_min_support_cap, par.gomory_max_support * P.n + 10,
+                      par.gomory_row_factor * (rn.max() if len(rn) else 0)))
+    ctx.rank = getattr(lp, "cut_rank", {})
     for _score, pos in cand[: par.gomory_rows]:
         row = lp.tableau_row(pos, heads, ctx.basis, ctx.xlp)
         if row is None:
@@ -168,7 +187,16 @@ def _gmi_from_row(lp: LpRelaxation, P: MipProblem, row, dense: np.ndarray, par: 
     nz = g > 1e-12
     cmask, lmask = nz & is_col, nz & ~is_col
     jc, gc, uc = row.index[cmask], g[cmask], row.at_upper[cmask]
-    cap = max(par.gomory_max_support * P.n + 10, par.gomory_min_support_cap)
+    cap = getattr(ctx, "cap", max(par.gomory_max_support * P.n + 10, par.gomory_min_support_cap))
+    rank = 1
+    rk = getattr(ctx, "rank", None)
+    if rk:
+        used = row.index[lmask]
+        used = used[used >= ctx.m0]
+        if len(used):
+            rank = 1 + max(rk.get(int(r), 1) for r in used.tolist())
+            if rank > par.gomory_max_rank:
+                return None
     if len(jc) > cap:
         return None                           # too dense before the logicals add more
     # sum g_k v'_k >= 1  ->  pi'x >= 1 - const
@@ -197,7 +225,10 @@ def _gmi_from_row(lp: LpRelaxation, P: MipProblem, row, dense: np.ndarray, par: 
     dense[cols] = 0.0
     if len(cols) == 0 or len(cols) > cap:
         return None
-    return _finish(lb, ub, cols, coef, 1.0 - const, par, "gomory")
+    cut = _finish(lb, ub, cols, coef, 1.0 - const, par, "gomory")
+    if cut is not None:
+        cut.rank = rank
+    return cut
 
 
 # ---------------------------------------------------------- knapsack covers

@@ -60,7 +60,7 @@ class MipOptions:
     feas_tol: float = 1e-6
     presolve: bool = True
     presolve_options: dict = field(default_factory=dict)   # presolve()'s switches (doubletons=False, ...)
-    cut_rounds: int = 50
+    cut_rounds: int = 80
     cuts_per_round: int = 200
     gomory: bool = True
     covers: bool = True
@@ -75,6 +75,11 @@ class MipOptions:
     # entry visits per call (deterministic)
     fj: bool = True
     fj_work: int = 20_000_000
+    # branching on a job's start time (TI structures where it partitions
+    # every optimum; _time_branch_setup), when some job's LP assignment is
+    # spread by at least time_branch_min_spread
+    time_branching: bool = False          # mixed A/B on TI N50 (better bound on M2_R4, M5_R0 2479 nodes vs 6)
+    time_branch_min_spread: float = 0.1
     # conflict analysis on nodes that propagation proves infeasible
     conflicts: bool = True
     conflict_max_depth: int = 40         # binary decisions on the path analysed at most
@@ -87,10 +92,14 @@ class MipOptions:
     # LPs violated cuts move the vertex for several rounds before the bound
     # moves (neos-911970: 23.3 -> 48.2 with 12, flat with 3), so LPs that
     # solve in under cut_cheap_lp_seconds get cut_stall_rounds_cheap
-    cut_stall_rounds: int = 3
-    cut_stall_rounds_cheap: int = 12
+    cut_stall_rounds: int = 4
+    cut_stall_rounds_cheap: int = 10
+    # the controller's thresholds (_CutProgress)
+    cut_gain_share: float = 0.02
+    cut_frac_drop: float = 0.05
+    cut_move: float = 0.1
     cut_cheap_lp_seconds: float = 0.5
-    cut_rounds_expensive: int = 15       # the round cap when the root LP is not cheap
+    cut_rounds_expensive: int = 20       # the round cap when the root LP is not cheap
     cut_cheap_max_nnz: int = 50000       # "cheap" also needs a small matrix (Kramer's TI: 16 s of rounds for nothing)
     cut_min_improvement: float = 1e-4     # relative bound gain counting as progress
     cut_time_share: float = 0.1           # the root cut loop stops past this share of the limit
@@ -177,6 +186,54 @@ class MipResult:
     nodes: int
     seconds: float
     stats: dict
+
+
+class _CutProgress:
+    """When a separation round counts as progress (the cut loop's
+    controller). Any of:
+
+    - bound: the (unrounded) LP value rose by at least cut_gain_share of the
+      mean gain per round so far, and by more than rounding noise;
+    - fractionality: fewer fractional integers than ever before, by at
+      least cut_frac_drop (SCIP counts this as progress too);
+    - movement: the LP point moved on the integer columns by at least
+      cut_move of the fractional count (L1) - on dual-degenerate LPs cuts
+      walk the optimal face for rounds before the bound moves
+      (neos-911970: flat for 3 rounds, then 23 -> 48).
+
+    A round with none of them is a stall; patience stalls in a row end the
+    loop."""
+
+    def __init__(self, z0: float, x0: np.ndarray, integer: np.ndarray, opt):
+        self.z0, self.z, self.rounds = z0, z0, 0
+        self.ii = np.nonzero(integer)[0]
+        self.x = x0[self.ii].copy()
+        self.best_frac = self._nfrac(self.x)
+        self.opt = opt
+
+    @staticmethod
+    def _nfrac(v):
+        return int(np.sum(np.abs(v - np.round(v)) > 1e-6))
+
+    def update(self, z: float, x: np.ndarray):
+        opt = self.opt
+        self.rounds += 1
+        xi = x[self.ii]
+        gain = z - self.z
+        mean = max(z - self.z0, 0.0) / self.rounds
+        noise = 1e-9 * (1 + abs(z))
+        why = []
+        if gain > noise and gain >= opt.cut_gain_share * mean:
+            why.append("bound")
+        nf = self._nfrac(xi)
+        if nf < (1 - opt.cut_frac_drop) * self.best_frac:
+            why.append("fractionality")
+        self.best_frac = min(self.best_frac, nf)
+        moved = float(np.abs(xi - self.x).sum())
+        if moved >= opt.cut_move * max(1, nf):
+            why.append("movement")
+        self.z, self.x = z, xi.copy()
+        return bool(why), "+".join(why)
 
 
 @dataclass(order=True)
@@ -367,7 +424,7 @@ class MipSolver:
         self.lp.deadline = self.deadline()
         self.lp.set_bounds(self.root_lb, self.root_ub)
         self.sched = None
-        if opt.heuristics and opt.schedule_heuristic:
+        if (opt.heuristics and opt.schedule_heuristic) or opt.time_branching:
             self.sched = detect_schedule(P, self.lp.net.blocks if self.lp.net is not None else [])
             if self.sched is not None:
                 self.stats["schedule_structure"] = type(self.sched).__name__
@@ -403,7 +460,7 @@ class MipSolver:
         if opt.heuristics:
             self._root_heuristics()
         if not self._gap_closed(root_obj) and self._restart_due():
-            return self._restart()
+            return self._restart(root_obj)
         return self._branch_and_bound(root_obj)
 
     def _restart_due(self) -> bool:
@@ -417,7 +474,7 @@ class MipSolver:
         fixed = int(np.sum(ii & (self.root_lb == self.root_ub)))
         return fixed - self._fixed_before_rc >= opt.restart_min_fixed * n_int
 
-    def _restart(self) -> MipResult:
+    def _restart(self, root_obj: float = -INF) -> MipResult:
         """Solve the problem restricted to the root domain again, from
         presolve, with the incumbent's value as cutoff."""
         opt, P = self.opt, self.P
@@ -443,7 +500,11 @@ class MipSolver:
         if r.status in ("optimal", "infeasible"):
             # nothing beats the incumbent outside what the sub-solve covered
             return self._result("optimal", self.incumbent, self.inc_obj)
-        bound = Q.reported(r.bound) if np.isfinite(r.bound) else -INF
+        # an improving solution satisfies both the root's bound and the
+        # sub-solve's (a sub-solve stopped before its root LP reports -inf,
+        # which used to replace the root's bound)
+        sub_bound = Q.reported(r.bound) if np.isfinite(r.bound) else -INF
+        bound = max(root_obj, sub_bound)
         status = r.status if r.status != "error" else "error"
         return self._result(status, self.incumbent, min(bound, self.inc_obj))
 
@@ -523,6 +584,7 @@ class MipSolver:
                  and P.A.nnz < opt.cut_cheap_max_nnz and getattr(self, "sched", None) is None)
         patience = opt.cut_stall_rounds_cheap if cheap else opt.cut_stall_rounds
         max_rounds = opt.cut_rounds if cheap else min(opt.cut_rounds, opt.cut_rounds_expensive)
+        ctl = _CutProgress(float(lp.objective), lp.x(), self.P.integer, opt)
         t_cuts = time.perf_counter()
         impint = implied_integers(P)
         vb = variable_bounds(P) if opt.cmir else None
@@ -554,7 +616,9 @@ class MipSolver:
             sel = pool.select(cuts, x, opt.cuts_per_round)
             if not sel:
                 break
-            lp.add_rows([(c.cols, c.coef, c.rhs, INF) for c in sel])
+            new_rows = lp.add_rows([(c.cols, c.coef, c.rhs, INF) for c in sel])
+            for r, c in zip(new_rows, sel):
+                lp.cut_rank[r] = c.rank
             self.stats["cuts_added"] += len(sel)
             self.stats["cut_rounds"] = rnd + 1
             st = lp.solve()
@@ -566,8 +630,10 @@ class MipSolver:
                 lp.solve()
                 break
             obj = self._round_bound(lp.objective)
-            self.log(f"cut round {rnd + 1}: {len(sel)} cuts, bound {P.reported(obj):.6g}", force=True)
-            if obj - best <= opt.cut_min_improvement * max(1.0, abs(best)):
+            progress, why = ctl.update(float(lp.objective), lp.x())
+            self.log(f"cut round {rnd + 1}: {len(sel)} cuts, bound {P.reported(obj):.6g}"
+                     f"{'' if progress else ' (stall)'}{' ' + why if why else ''}", force=True)
+            if not progress:
                 stall += 1
                 if stall >= patience:
                     best = max(best, obj)
@@ -601,7 +667,7 @@ class MipSolver:
             with self._timed("feasibility_jump"):
                 self._try(feasibility_jump(P, self.root_lb, self.root_ub, x, self._fj_work(), seed=1,
                                            obj_weight=1.0 if self.incumbent is not None else 0.0), "feasibility_jump")
-        if self.sched is not None:
+        if self.sched is not None and opt.schedule_heuristic:
             budget = min(5.0, opt.schedule_root_share * opt.time_limit)
             with self._timed("list_schedule"):
                 xs, _v = best_schedule(P, self.sched, schedule_orders(self.sched, x),
@@ -672,6 +738,70 @@ class MipSolver:
         if not prop.change(js, lo, hi, max_rounds=10):
             return None
         return prop.lb(), prop.ub()
+
+    # ------------------------------------------------------ time branching
+    def _time_branch_setup(self):
+        """Jobs and start times for start-time branching, when it is a
+        partition of every optimum: an interval structure whose job rows ask
+        for at least one start, job columns of nonnegative cost, and every
+        other row they are in a <= row with nonnegative coefficients (so a
+        second start of a job can always be dropped)."""
+        from .scheduling import IntervalStructure
+        S = getattr(self, "sched", None)
+        if not isinstance(S, IntervalStructure):
+            return None
+        P = self.P
+        cols = np.concatenate(S.job_cols)
+        if np.any(P.c[cols] < 0):
+            return None
+        C = P.csc[:, cols].tocoo()
+        rows = np.unique(C.row)
+        jobrow = np.zeros(P.m, bool)
+        A = P.A
+        for cj in S.job_cols:
+            r = np.unique(P.csc[:, cj].indices)
+            # the assignment row: the one holding all of the job's columns
+            cnt = np.bincount(P.csc[:, cj].indices, minlength=P.m)
+            jobrow[np.nonzero(cnt == len(cj))[0]] = True
+            del r
+        other = rows[~jobrow[rows]]
+        if np.any(np.isfinite(P.row_lo[other])):
+            return None
+        if np.any(C.data[~jobrow[C.row]] < 0):
+            return None
+        return S
+
+    def _time_branch(self, x, lb, ub):
+        """(columns to fix in the 'start <= theta' child, in the 'start >
+        theta' child, the LP mass at or before theta) for the job whose LP
+        assignment is most spread, theta its LP mean start; None when no job
+        is spread by time_branch_min_spread."""
+        if not hasattr(self, "_tb"):
+            self._tb = self._time_branch_setup()
+        S = self._tb
+        if S is None:
+            return None
+        best, bj = self.opt.time_branch_min_spread, None
+        for k, cj in enumerate(S.job_cols):
+            xv = x[cj]
+            tot = xv.sum()
+            if tot <= 1e-9:
+                continue
+            spread = 1.0 - xv.max() / tot
+            if spread > best:
+                best, bj = spread, k
+        if bj is None:
+            return None
+        cj = S.job_cols[bj]
+        xv = np.clip(x[cj], 0, None)
+        st = S.start[cj].astype(float)
+        theta = float(xv @ st / xv.sum())
+        open_ = ub[cj] > lb[cj]
+        late, early = cj[(st > theta) & open_], cj[(st <= theta) & open_]
+        if len(late) == 0 or len(early) == 0:
+            return None
+        mass_left = float(xv[st <= theta].sum() / xv.sum())
+        return late, early, mass_left
 
     # ----------------------------------------------------- conflict analysis
     def _infeasible(self, decisions) -> bool:
@@ -838,7 +968,8 @@ class MipSolver:
                         and (self.inc_obj < getattr(self, "_rins_inc", INF) or nodes % (4 * opt.rins_frequency) == 0)):
                     self._rins(x, lb, ub)
                     lp.set_bounds(lb, ub)          # the sub-MIP has its own LP: ours is untouched
-                if self.sched is not None and opt.schedule_frequency and nodes % opt.schedule_frequency == 0:
+                if (self.sched is not None and opt.schedule_heuristic and opt.schedule_frequency
+                        and nodes % opt.schedule_frequency == 0):
                     with self._timed("list_schedule"):
                         xs, _v = best_schedule(P, self.sched, schedule_orders(self.sched, x)[:2],
                                                time.perf_counter() + 0.5, max_evals=100)
@@ -857,6 +988,29 @@ class MipSolver:
             sb_used = self.stats.get("strong_iterations", 0)
             node_its = lp.stats.iterations - sb_used
             sb_ok = sb_used <= opt.strong_budget_start + opt.strong_budget_ratio * node_its
+            tb = self._time_branch(x, lb, ub) if opt.time_branching else None
+            if tb is not None:
+                # branch on a job's start time: each child forbids one side
+                left, right, mass_left = tb
+                basis = lp.get_state() if stored < opt.max_stored_bases else None
+                kids = [_Node(obj, -(node.depth + 1), next(seq), node.depth + 1,
+                              node.path + tuple((int(k), False, 0.0) for k in fix), basis, None, lp.objective)
+                        for fix in (left, right)]
+                if basis is not None:
+                    stored += 2
+                self.stats["time_branches"] = self.stats.get("time_branches", 0) + 1
+                # first: the side keeping the larger LP mass (left keeps starts <= theta)
+                first, second = (kids[0], kids[1]) if mass_left >= 0.5 else (kids[1], kids[0])
+                heapq.heappush(heap, second)
+                gap_ref = max(1.0, abs(self.inc_obj) if np.isfinite(self.inc_obj) else abs(obj))
+                others = min([n.bound for n in heap], default=INF)
+                if obj <= others + opt.plunge_gap * gap_ref:
+                    nxt = first
+                else:
+                    heapq.heappush(heap, first)
+                last_solved_seq = node.seq
+                self.stats["nodes"] = nodes
+                continue
             with self._timed("branching"):
                 dec = select_branch(pc, lp, x, frac, lb, ub, lp.objective, self._cutoff(),
                                     opt.strong_candidates if sb_ok else 0, opt.strong_iteration_limit)

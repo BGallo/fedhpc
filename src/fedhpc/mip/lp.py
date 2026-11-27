@@ -104,6 +104,7 @@ class LpRelaxation:
         self.ub = P.ub.copy()
         self.cut_rows: list[int] = []       # fedlp rows that are cuts, in order
         self.cut_coefs: dict[int, tuple[np.ndarray, np.ndarray]] = {}   # row -> (cols, coef)
+        self.cut_rank: dict[int, int] = {}                                # row -> the cut's rank
         self.n_base_rows = P.m
         # the rows' bounds and sigma (fedlp: a'x + sigma s = rhs)
         self._row_lo = list(P.row_lo)
@@ -371,6 +372,7 @@ class LpRelaxation:
         newidx = {r: k for k, r in enumerate(keep)}
         self.cut_rows = [newidx[r] for r in self.cut_rows if r in newidx]
         self.cut_coefs = {newidx[r]: v for r, v in self.cut_coefs.items() if r in newidx}
+        self.cut_rank = {newidx[r]: v for r, v in self.cut_rank.items() if r in newidx}
         self._row_lo = [self._row_lo[r] for r in keep]
         self._row_hi = [self._row_hi[r] for r in keep]
 
