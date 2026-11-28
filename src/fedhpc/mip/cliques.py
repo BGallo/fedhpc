@@ -19,7 +19,7 @@ Uses:
   each joining when it conflicts with every member) and extended to a
   maximal clique by zero-weight literals;
 - propagation: cliques that are not rows already are handed to the
-  propagator as extra rows (sum l <= 1).
+  propagator as extra rows (sum l <= 1; ``clique_rows`` in cliques.hpp).
 """
 from __future__ import annotations
 
@@ -27,10 +27,9 @@ import time
 from dataclasses import dataclass, field
 
 import numpy as np
-import scipy.sparse as sp
 
 from .cuts import Cut, CutParams, _finish
-from .problem import INF, MipProblem
+from .problem import MipProblem
 
 
 @dataclass
@@ -205,19 +204,3 @@ def clique_cuts(table: CliqueTable, x: np.ndarray, lb: np.ndarray, ub: np.ndarra
     return out
 
 
-def clique_rows(table: CliqueTable, n: int):
-    """The cliques that are not rows already, as rows sum l <= 1 over x:
-    (A, row_lo, row_hi) to append to the propagator's problem."""
-    ri, ci, vi, hi = [], [], [], []
-    r = 0
-    for c, is_row in zip(table.cliques, table.from_row):
-        if is_row:
-            continue
-        j, neg = c // 2, c % 2
-        ri.extend([r] * len(c)), ci.extend(j.tolist()), vi.extend(np.where(neg == 1, -1.0, 1.0).tolist())
-        hi.append(1.0 - float(neg.sum()))
-        r += 1
-    if r == 0:
-        return None
-    A = sp.csr_matrix((vi, (ri, ci)), shape=(r, n))
-    return A, np.full(r, -INF), np.asarray(hi)

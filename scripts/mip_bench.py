@@ -5,7 +5,8 @@ Instances
 - Kramer et al. (2020) P|r_j|sum w_j C_j: the time-indexed (TI) and
   normal-pattern arc-flow (AF) models of scripts/bench_prjwc.py, written to
   MPS by ``build`` (needs the archive extracted: --kramer-dir).
-- MIPLIB 2017 benchmark instances of the scheduling and packing families
+- MIPLIB 2017 benchmark instances: the scheduling, packing and general
+  families, or all 240 (`--set miplib_all`)
   (benchmarks/mip/miplib2017/benchmark-v2/).
 
 Protocol: every solver gets one thread (fedlp's own threads too), the same
@@ -66,6 +67,8 @@ def instances(name: str) -> list[Path]:
                 for (n, m, z, i) in KRAMER_GRID[name] for model in ("AF", "TI")]
     if name in MIPLIB_SETS:
         return [MIPLIB / f"{s}.mps.gz" for s in MIPLIB_SETS[name]]
+    if name == "miplib_all":   # the whole MIPLIB 2017 benchmark set (240 instances)
+        return sorted(MIPLIB.glob("*.mps.gz"))
     raise SystemExit(f"unknown set {name}")
 
 
@@ -109,8 +112,14 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
         lp = {"threads": 1, **kw.pop("lp_options", {})}   # a variant's fedlp options on top
         r = solve(P, time_limit=tl, gap_rel=gap, verbose=False, lp_options=lp, presolve_options=pre, **kw)
         st = r.stats
+        seconds = time.perf_counter() - t0
+        # the incumbent checked on the model as read (rows, bounds, integrality)
+        check = None
+        if r.x is not None:
+            row, bnd, intg = P.violations(r.x)
+            check = dict(feasible=bool(P.is_feasible(r.x)), row=float(row), bound=float(bnd), integrality=float(intg))
         return dict(status=r.status, objective=r.objective, bound=r.bound, nodes=r.nodes,
-                    seconds=time.perf_counter() - t0,
+                    seconds=seconds, check=check,
                     extra={k: st.get(k) for k in ("root_bound_no_cuts", "root_bound", "cuts_added", "presolve",
                                                   "rc_fixed", "restart",
                                                   "lp_iterations", "lp_seconds", "strong_iterations",

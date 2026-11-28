@@ -271,3 +271,110 @@ def test_warm_start_by_updates_and_residual_confirmation(seed, factor):
     assert lp.solve() == OPT
     assert lp.stats()["iterations"] == 0
     assert lp.objective == pytest.approx(obj, abs=1e-9 * (1 + abs(obj)))
+
+
+def _badly_scaled(rng, m, n):
+    """random_lp with rows and columns multiplied by factors over 1e-3..1e3:
+    the same LP up to scaling, coefficients over six orders of magnitude."""
+    A, lo, hi, c, ub = random_lp(rng, m, n)
+    r = np.array([10.0 ** rng.uniform(-3, 3) for _ in range(m)])
+    s = np.array([10.0 ** rng.uniform(-3, 3) for _ in range(n)])
+    # x = s * x'': column j of A times s_j, bounds and cost follow
+    return (r[:, None] * A * s[None, :], lo * r, hi * r, c * s, ub / s)
+
+
+@pytest.mark.parametrize("factor", [1, 3], ids=["dense", "lu"])
+@pytest.mark.parametrize("seed", range(15))
+def test_scaling_keeps_every_value_in_model_units(seed, factor):
+    """Options.scale = 1 on a badly scaled LP: the objective of Gurobi, and
+    x, logicals, duals, reduced costs and tableau rows in model units (the
+    optimality certificate of the unscaled LP, the tableau against a dense
+    inverse); appended rows and an exported model keep them."""
+    rng = random.Random(1100 + seed)
+    m, n = rng.randint(4, 14), rng.randint(5, 24)
+    A, lo, hi, c, ub = _badly_scaled(rng, m, n)
+    ub = np.minimum(ub, 1e4)
+    lp = fedlp_of(A, lo, hi, c, ub)
+    lp.options.factor, lp.options.scale = factor, 1
+    assert lp.solve() == OPT
+    assert lp.scaled()
+    g, x = gurobi_of(A, lo, hi, c, ub)
+    g.optimize()
+    assert lp.objective == pytest.approx(g.ObjVal, rel=1e-7, abs=1e-7)
+    xs = lp.x()
+    act = A @ xs
+    tol = 1e-6
+    assert np.all(act >= lo - tol * (1 + np.abs(lo))) and np.all(act <= hi + tol * (1 + np.abs(hi)))
+    # reduced costs: d = c - A'y, with the signs of optimality at the bounds
+    y, d = lp.duals(), lp.reduced_costs()
+    np.testing.assert_allclose(d, c - A.T @ y, atol=1e-6 * (1 + np.abs(c).max()))
+    rs, cs = lp.get_basis()
+    for j in range(n):
+        if cs[j] == 1:
+            assert d[j] >= -1e-6 * (1 + abs(c[j]))
+        elif cs[j] == 2:
+            assert d[j] <= 1e-6 * (1 + abs(c[j]))
+    # the tableau in model units against B^-1 [A sigma I]
+    sigma = np.array([-1.0 if (np.isfinite(lo[r]) and not np.isfinite(hi[r])) else 1.0 for r in range(m)])
+    full = np.hstack([np.diag(sigma), A])
+
+    def col(code):
+        return code + m if code >= 0 else -1 - code
+
+    heads = lp.basic_heads()
+    Binv = np.linalg.inv(full[:, [col(h) for h in heads]])
+    status = np.concatenate([rs, cs])
+    for i in range(m):
+        ids, vals = lp.tableau_row(i)
+        got = {col(k): v for k, v in zip(ids, vals)}
+        want = Binv[i] @ full
+        for j in range(m + n):
+            if status[j] != 0:
+                assert got.get(j, 0.0) == pytest.approx(want[j], rel=1e-6, abs=1e-8 * (1 + np.abs(want).max()))
+    # a row appended after scaling: x_0 + x_1 <= half their current sum
+    k = min(2, n)
+    cut = float(xs[:k].sum()) * 0.5
+    lp.add_rows(np.array([-INF]), np.array([cut]), np.array([0, k], dtype=np.int32),
+                np.arange(k, dtype=np.int32), np.ones(k))
+    g.addConstr(x[:k].sum() <= cut)
+    g.optimize()
+    st = lp.solve()
+    if g.Status != GRB.OPTIMAL:   # the row may cut off every point
+        assert st == int(_fedlp.Status.INFEASIBLE)
+        return
+    assert st == OPT
+    assert lp.x()[:k].sum() <= cut + 1e-6 * (1 + abs(cut))
+    assert lp.objective == pytest.approx(g.ObjVal, rel=1e-7, abs=1e-7)
+    # the export is unscaled: rebuilt with the basis, optimal at once
+    T = _fedlp.Solver.from_model(lp.export_model())
+    T.options.factor, T.options.scale = factor, 1
+    assert T.set_basis(*lp.get_basis())
+    T.reset_stats()
+    assert T.solve() == OPT
+    assert T.objective == pytest.approx(lp.objective, rel=1e-9, abs=1e-9)
+    d = lp.export_model()
+    np.testing.assert_allclose(d["row_lo"][:m], lo, rtol=1e-15)
+    np.testing.assert_allclose(d["obj"], c, rtol=1e-15)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_scaling_off_unless_asked_or_wide(seed):
+    """Unset (the default) and 0 never scale; 1 leaves a matrix within
+    scale_min_ratio alone (fedlp's own masters keep their numbers)."""
+    rng = random.Random(1300 + seed)
+    A, lo, hi, c, ub = random_lp(rng, rng.randint(4, 10), rng.randint(5, 15))
+    A = np.sign(A) * np.ceil(np.abs(A))   # entries +-1..3: within the ratio
+    ub = np.minimum(ub, 5.0)
+    for scale in (-1, 0, 1):
+        lp = fedlp_of(A, lo, hi, c, ub)
+        lp.options.scale = scale
+        lp.solve()
+        assert not lp.scaled()
+    A, lo, hi, c, ub = _badly_scaled(rng, 6, 8)
+    lp = fedlp_of(A, lo, hi, c, np.minimum(ub, 1e4))
+    lp.solve()
+    assert not lp.scaled()   # unset
+    lp = fedlp_of(A, lo, hi, c, np.minimum(ub, 1e4))
+    lp.options.scale = 1
+    lp.solve()
+    assert lp.scaled()

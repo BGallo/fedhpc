@@ -92,6 +92,7 @@ public:
         const NetworkForm* N = net_.get();
         S_ = fedlp::Solver::ranged(N ? N->row_lo : P.row_lo, N ? N->row_hi : P.row_hi);
         S_.options() = options;
+        if (S_.options().scale < 0) S_.options().scale = 1;   // fedlp scales the MIP's LPs unless told not to
         // the structural columns, by column (rows ascending)
         Csc C;
         if (N) {

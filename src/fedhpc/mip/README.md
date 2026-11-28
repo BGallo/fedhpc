@@ -13,10 +13,11 @@ r.status, r.objective, r.bound, r.x
 ## Layout
 
 The solver runs in C++ (`src/fedhpc/_ext/mip`, module `fedhpc._fedmip`):
-`solve()` hands the problem to `_fedmip.solve` (`MipOptions.engine = "auto"`).
-The Python modules are the reference each C++ component is tested against,
-and the `engine="python"` solver; `engine="tree"` runs Python's root with
-the C++ tree search.
+`solve()` hands the problem and the options to `_fedmip.solve`. The Python
+modules are the references the C++ components are tested against
+(`tests/test_mip_cpp_components.py`). The Python solve itself (its root,
+its tree search and `branching.py`) was retired in round 11, when the C++
+solve had run as the default through the round 9-10 benches.
 
 | Module | Role |
 |---|---|
@@ -27,11 +28,10 @@ the C++ tree search.
 | `reformulate.py` | interval row blocks differenced into network rows, for the LP only |
 | `lp.py` | `LpRelaxation` over fedlp: bounds, cuts, bases with DSE weights, tableau rows, crash from a point |
 | `cuts.py` | Gomory mixed-integer, cover, zero-half and c-MIR separators, implied integers, cut pool |
-| `cliques.py` | clique table from rows and probing, clique cuts, clique rows for the propagator |
-| `heuristics.py` | rounding, fix-and-propagate with backjumping, dives, feasibility pump, RENS, RINS |
+| `cliques.py` | clique table from rows and probing, clique cuts |
+| `heuristics.py` | fix-and-propagate with backjumping, guided dive, feasibility pump |
 | `scheduling.py` | list scheduling read off interval (TI) and arc-flow (AF) structure |
-| `branching.py` | reliability pseudocost branching (the Python search's) |
-| `solver.py` | `MipOptions`, `MipResult`, `solve`; the engines: `_solve_cpp` (C++), the Python root and tree |
+| `solver.py` | `MipOptions`, `MipResult`, `solve`: options in, `_fedmip.solve`, the log printed |
 | `_native.py` | loads `_fedlp` / `_fedmip`, both from `FEDLP_DIR` when set (one build for both); `model(P)`, a `MipProblem` as `_fedmip.Model` |
 
 C++ (`src/fedhpc/_ext`), see [`CPP_PLAN.md`](CPP_PLAN.md) for the plan and its status:
@@ -47,28 +47,27 @@ C++ (`src/fedhpc/_ext`), see [`CPP_PLAN.md`](CPP_PLAN.md) for the plan and its s
 | `mip/lp_relaxation.hpp` | the LP in problem column ids (network form, split free columns), cut rows with ranks, tableau rows, compact bases (extended over appended rows) | `lp.py` |
 | `mip/cuts.hpp` | Gomory, cover, c-MIR (+ variable bounds), zero-half, implied integers, `CutPool` | `cuts.py` |
 | `mip/cliques.hpp` | clique table, row / probing cliques, clique cuts and rows | `cliques.py` |
-| `mip/heuristics.hpp` | rounding, dives, continuous completion, fix-and-propagate, feasibility pump, RENS / RINS domains | `heuristics.py` |
+| `mip/heuristics.hpp` | rounding, dives, continuous completion, fix-and-propagate, feasibility pump, RENS / RINS domains | `heuristics.py` (dives, fix-and-propagate, pump) |
 | `mip/scheduling.hpp` | interval and arc-flow structure, list schedules, orders, insertion search | `scheduling.py` |
 | `mip/fj.hpp` | Feasibility Jump | (C++ only) |
-| `mip/branching.hpp` | reliability pseudocosts and strong branching | `branching.py` |
-| `mip/search.hpp` | `TreeSearch`: node queue, domains on the trail, reduced-cost fixing (root and node), conflicts, restarts, start-time branching, cuts in the tree, callbacks | `solver.py` `_branch_and_bound_py` |
-| `mip/solver.hpp` | `MipSolver`: the whole solve (presolve to postsolve), sub-MIPs and restarts as recursive solves | `solver.py` `MipSolver` |
+| `mip/branching.hpp` | reliability pseudocosts and strong branching | (C++ only since round 11) |
+| `mip/search.hpp` | `TreeSearch`: node queue, domains on the trail, reduced-cost fixing (root and node), conflicts, restarts, start-time branching, cuts in the tree, callbacks | (C++ only since round 11) |
+| `mip/solver.hpp` | `MipSolver`: the whole solve (presolve to postsolve), sub-MIPs and restarts as recursive solves | (C++ only since round 11) |
 
 ## The solve in C++
 
-`_fedmip.solve` (`solver.hpp`) runs `MipSolver.solve`'s pipeline phase for
-phase: presolve, root propagation, Feasibility Jump, the root LP (the dual,
+`_fedmip.solve` (`solver.hpp`) runs the pipeline phase for phase (a port
+of the retired Python solve): presolve, root propagation, Feasibility Jump, the root LP (the dual,
 or the primal on wide LPs with its phase-1 caps), cliques, the cut loop
-(`_CutProgress`'s controller, the time share, slack cuts removed), root
+(`CutProgress`'s controller, the time share, slack cuts removed), root
 reduced-cost fixing, the root heuristics (rounding, Feasibility Jump, list
 scheduling, fix-and-propagate, the two dives, the pump, RENS), a restart
 when enough is fixed, then the tree search on the root's own LP and a
 copy of the propagator (clique rows included). RENS, RINS and restarts are
-recursive solves of the same class. Statistics come back under the Python
-solver's keys (`time`, `pivots`, `heuristic_solutions`, `presolve`,
+recursive solves of the same class. Statistics come back under the keys (`time`, `pivots`, `heuristic_solutions`, `presolve`,
 `cliques`, `restart`, ...), log lines in its format.
 
-The tree search (`search.hpp`) keeps `_branch_and_bound_py`'s rules: best
+The tree search (`search.hpp`) keeps the retired Python search's rules: best
 bound with plunging; reliability branching within the strong-branching
 budget, or start-time branching on TI structure (`time_branching`); simple
 rounding at every node, RINS and list scheduling at their frequencies, a
@@ -87,11 +86,12 @@ LP-failure splits; tree restarts. By design it also:
   root's pool, the node LP re-solved with them; node bases saved before an
   append get the new rows' logicals basic.
 
-The engines agree on optima and, on small problems, take the same path
-(`tests/test_mip_search.py`, `tests/test_mip_cpp_components.py`). A user
-heuristic (`heuristic_callback`, every `callback_frequency` nodes) gets the
-node LP point and domain in any engine; an exception from it, or from the
-log, unwinds the solve and reaches the caller.
+The solve is checked against enumeration and Gurobi in every option
+variant (`tests/test_mip_search.py`, `tests/test_mip_solver.py`), its
+components against the Python references. A user heuristic
+(`heuristic_callback`, every `callback_frequency` nodes) gets the node LP
+point and domain; an exception from it, or from the log, unwinds the solve
+and reaches the caller.
 
 ## Mathematics
 
@@ -722,7 +722,7 @@ missing there:
 | `dual_sift` (dual over the working set) | fedlp | lost on pos_congestion (3.1 -> 6.3 s) | masters with many irrelevant columns |
 | `dual_flip_min_rows` = 3000 | fedlp | the primal won below 3 k rows on the lpfirst trace | boxed LPs of any size where the crash is far from dual feasible |
 | `phase1_limit` = 0 | fedlp | a caller's budget | set by the MIP root policy |
-| `schedule_crash` | mip | the crash from a Smith schedule did not beat the slack basis on TI (9.9 vs 8.0 s); from a near-optimal point AF_N50_M5_R0 went 1.15 -> 0.53 s | AF models with a good schedule before the LP |
+| `schedule_crash` (removed with the Python solve, round 11) | mip | the crash from a Smith schedule did not beat the slack basis on TI (9.9 vs 8.0 s); from a near-optimal point AF_N50_M5_R0 went 1.15 -> 0.53 s | AF models with a good schedule before the LP |
 | `PricingOptions.warm_nodes` | bpc | even in total | deeper B&P trees |
 | SR cuts (bpc) | bpc | negative on the Rm instances | other set-partitioning masters |
 | `root_lp` = "dual" / "primal" | mip | "auto" chooses | LPs where the size rule misjudges (AF_N50_M5_R0's dive succeeded from the dual's vertex: 7.6 s against a timeout) |

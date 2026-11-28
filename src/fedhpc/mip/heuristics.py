@@ -1,8 +1,7 @@
-"""Primal heuristics: each returns a feasible point of the problem or None.
+"""Primal heuristics, the references of their C++ ports
+(``_ext/mip/heuristics.hpp``; tests/test_mip_cpp_components.py checks the
+ports give the same points). Each returns a feasible point or None.
 
-- ``simple_rounding``: round each fractional integer in a direction no row
-  locks (Achterberg 2007, sec. 9.1). Trivially cheap; finds a point only
-  when the locks allow it.
 - ``fix_and_propagate``: fix integers one decision at a time with
   propagation (binaries by LP value, at 1 first), a depth-first search with
   conflict-directed backjumping on dead ends; the continuous part is an
@@ -11,16 +10,10 @@
   the incumbent's direction when there is one), propagate, re-solve the LP
   warm with an iteration limit; one flip on infeasibility (Achterberg 2007,
   sec. 9.2; Danna, Rothberg & Le Pape 2005 for the guidance).
-- ``rens``: a sub-MIP with the LP-integral integers fixed and the others
-  bounded to their LP value's floor and ceiling (Berthold 2014).
-- ``rins``: a sub-MIP with the integers fixed where the LP point and the
-  incumbent agree (Danna, Rothberg & Le Pape 2005).
-- ``feasibility_jump``: LP-free weighted local search (Luteberget & Sartor
-  2023), in C++ (``_ext/mip/fj.hpp``); from 0 before the root LP, from the
-  rounded LP point after it.
+- ``feasibility_pump``: alternate LP projections and roundings with random
+  flips against cycling (Fischetti, Glover & Lodi 2005).
 
-All work on the problem the solver holds (presolved), never on its LP's
-state permanently: the dive restores bounds and basis.
+None changes the LP's state permanently: bounds and basis are restored.
 """
 from __future__ import annotations
 
@@ -31,40 +24,6 @@ import numpy as np
 from .lp import OPTIMAL, LpRelaxation
 from .problem import INF, MipProblem
 from .propagate import Propagator
-
-
-def locks(P: MipProblem) -> tuple[np.ndarray, np.ndarray]:
-    """Per column: rows that forbid decreasing it (down) and increasing it (up)."""
-    A = P.A
-    rr = np.repeat(np.arange(P.m), np.diff(A.indptr))
-    a = A.data
-    fin_lo = np.isfinite(P.row_lo)[rr]
-    fin_hi = np.isfinite(P.row_hi)[rr]
-    down = np.bincount(A.indices, weights=(((a > 0) & fin_lo) | ((a < 0) & fin_hi)).astype(float), minlength=P.n)
-    up = np.bincount(A.indices, weights=(((a > 0) & fin_hi) | ((a < 0) & fin_lo)).astype(float), minlength=P.n)
-    return down, up
-
-
-def simple_rounding(P: MipProblem, x: np.ndarray, down_locks, up_locks, tol: float = 1e-6):
-    """Round each fractional integer in a direction no row locks; None when
-    some fractional column is locked both ways (vectorised: it runs at every
-    node)."""
-    ii = P.int_idx if hasattr(P, "int_idx") else np.nonzero(P.integer)[0]
-    xi = x[ii]
-    f = xi - np.floor(xi)
-    frac = (f > tol) & (f < 1 - tol)
-    if not np.any(frac):
-        y = x.copy()
-        y[ii] = np.round(xi)
-        return y if P.is_feasible(y, tol) else None
-    fj = ii[frac]
-    dn, upk = down_locks[fj] == 0, up_locks[fj] == 0
-    if not np.all(dn | upk):
-        return None
-    y = x.copy()
-    y[ii] = np.round(xi)
-    y[fj] = np.where(dn, np.floor(x[fj]), np.ceil(x[fj]))
-    return y if P.is_feasible(y, tol) else None
 
 
 def _continuous_completion(P: MipProblem, lp: LpRelaxation, lb, ub, iteration_limit=None):
@@ -288,43 +247,6 @@ def _fix_integers(P, y, lb, ub):
     return l, u
 
 
-def rens_problem(P: MipProblem, x: np.ndarray, lb, ub, tol: float = 1e-6, min_fixed: float = 0.5):
-    """The RENS sub-MIP's bounds, or None when too few integers are fixed."""
-    ii = np.nonzero(P.integer & (lb < ub))[0]
-    if len(ii) == 0:
-        return None
-    fl, ce = np.floor(x[ii] + tol), np.ceil(x[ii] - tol)
-    nl, nu = lb.copy(), ub.copy()
-    nl[ii] = np.maximum(lb[ii], fl)
-    nu[ii] = np.minimum(ub[ii], ce)
-    if np.mean(nl[ii] == nu[ii]) < min_fixed:
-        return None
-    Q = P.copy()
-    Q.lb, Q.ub = nl, nu
-    Q._csc = P._csc
-    return Q
-
-
-def rins_problem(P: MipProblem, x: np.ndarray, incumbent: np.ndarray, lb, ub, tol: float = 1e-6,
-                 min_fixed: float = 0.5):
-    """The RINS sub-MIP (Danna, Rothberg & Le Pape 2005): integers on which
-    the LP point and the incumbent agree are fixed there; the rest keep the
-    domain. None when fewer than ``min_fixed`` of the open integers agree
-    (the sub-MIP would be the problem again)."""
-    ii = np.nonzero(P.integer & (lb < ub))[0]
-    if len(ii) == 0:
-        return None
-    agree = np.abs(x[ii] - incumbent[ii]) <= tol
-    if np.mean(agree) < min_fixed or np.all(agree):
-        return None
-    Q = P.copy()
-    Q.lb, Q.ub = lb.copy(), ub.copy()
-    fj = ii[agree]
-    Q.lb[fj] = Q.ub[fj] = np.clip(np.round(incumbent[fj]), lb[fj], ub[fj])
-    Q._csc = P._csc
-    return Q
-
-
 def feasibility_pump(P: MipProblem, lp: LpRelaxation, x: np.ndarray, lb, ub, deadline: float,
                      max_rounds: int = 200, alpha0: float = 1.0, decay: float = 0.9,
                      seed: int = 0, tol: float = 1e-6, prop: Propagator | None = None):
@@ -428,20 +350,3 @@ def _continuous_completion_costs(P, lp, y, lb, ub, set_obj, c0):
         lp.set_bounds(lb, ub)
 
 
-def feasibility_jump(P: MipProblem, lb: np.ndarray, ub: np.ndarray, x0: np.ndarray | None = None,
-                     work: int = 20_000_000, seed: int = 0, obj_weight: float = 0.0):
-    """Feasibility Jump (see ``_ext/mip/fj.hpp``) over the domain [lb, ub];
-    a point feasible for P, or None."""
-    from ._native import _fedmip
-    if _fedmip is None:  # pragma: no cover
-        return None
-    A = P.A.tocsr()
-    found, x, _obj, _steps, _work = _fedmip.feasibility_jump(
-        P.m, P.n, A.indptr.astype(np.int32), A.indices.astype(np.int32), A.data.astype(float),
-        P.row_lo.astype(float), P.row_hi.astype(float), np.asarray(lb, float), np.asarray(ub, float),
-        P.integer.astype(np.int8), P.c.astype(float), None if x0 is None else np.asarray(x0, float),
-        int(work), int(seed), float(obj_weight))
-    if not found:
-        return None
-    x = np.asarray(x)
-    return x if P.is_feasible(x) else None

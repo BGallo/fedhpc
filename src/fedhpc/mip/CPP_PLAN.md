@@ -44,6 +44,78 @@ Every C++ component mirrors a Python one that exists and is tested today,
 so each can be checked against its reference (as `Propagator` is against
 `PyPropagator`): same inputs, same outputs up to tie-breaking.
 
+## Round 11 (2026-11-28): Python solve retired, LP correctness
+
+**The Python solve is retired.** `solver.py` is now `MipOptions`,
+`MipResult` and a thin `MipSolver` over `_fedmip.solve`, 253 lines instead
+of 1,371. Gone:
+- `engine` (the strangler switch);
+- the Python root and tree;
+- `branching.py`;
+- `schedule_crash` (Python-only, negative A/B);
+- the Python heuristics only the search used: `simple_rounding`,
+  `rens_problem`, `rins_problem` and the `feasibility_jump` wrapper.
+
+The component modules stay as the C++ ports' test oracles: presolve,
+propagate, lp, cuts, cliques, fix-and-propagate, dives, the pump,
+scheduling and reformulate. Tests that compared engines now compare the
+solve with enumeration, with itself with every component off, and with
+Gurobi.
+
+**Wrong "infeasible" fixed** (`results/mip_bench/analysis_2026-11-27.md`,
+blocker 1). neos-3656078-kumeu, satellites2-60-fs and momentum1 were
+reported infeasible with Gurobi solutions in hand, and still were before
+this round. Gurobi's points are feasible in our parsed models, and
+Gurobi finds the presolved models feasible, so neither the MPS reader nor
+presolve is at fault. In each case the root LP's dual simplex reached a
+numerically lost basis (x_B around 1e12, hundreds of stability
+refactorisations) on an unscaled matrix with coefficients from 1 to 1e4-2e5,
+and took a "dual ray" from it as a proof. Two fixes in fedlp (`_ext/lp/README.md`):
+- **Infeasibility certified on the model's data**, independent of the
+  factor. A failed certificate sends the solve to the primal from the slack
+  basis, and a second failure returns NUMERICAL.
+- **Scaling** (geometric mean, powers of 2, in the `Solver` façade; on in
+  fedmip's LPs). kumeu's root LP: 9.2 k pivots, against 38.8 k after a
+  false ray.
+
+Now: kumeu and momentum1 get root bounds (-18413.2 and 93,191) and end at
+the time limit; satellites2-60-fs's LP does not finish in 60 s.
+
+Two more defects the 240-instance run exposed, both fixed:
+- **Strong branching installed crossing bounds.** When the LP value lay
+  outside a node domain that propagation had tightened, (lb, floor v) or
+  (ceil v, ub) crossed and fedlp threw. That killed 5 solves
+  (hypothyroid-k1, rocI-4-11, ...) once scaled LPs took them down that
+  path. Such a child is now counted as empty.
+- **A root-LP timeout dropped the Feasibility Jump incumbent.** The solve
+  returned "time_limit" without x, the defect the analysis document
+  mentions, still present in the C++ solve. It now keeps it: 127 -> 140
+  instances with an incumbent.
+
+And one design gap: **a single cut-loop re-solve was not bounded** by the
+loop's time share. A stalling dual, then the primal from the slack basis
+after an uncertified ray, took 60 s of 60 on fiball, graphdraw-domain,
+lectsched-5-obj and nine others. A re-solve now gets the loop's budget;
+when it fails, that round's cuts come out and the previous LP and basis
+are restored (`cut_rounds_reverted`).
+
+**MIPLIB 2017, all 240 instances** (`results/mip_bench/miplib240_v2.jsonl`,
+analysed in `results/mip_bench/analysis_2026-11-28.md`; 60 s, one thread):
+
+| Solver | Solved | With an incumbent | Shifted geomean |
+|---|---:|---:|---:|
+| FedMIP | 21 | 147 | 51.5 s |
+| HiGHS | 66 | 194 | 38.8 s |
+| Gurobi | 109 | 222 | 20.9 s |
+
+The previous analysis had FedMIP at 18 and 144. Scaling against no
+scaling: 21 / 147 against 20 / 146, so it stays on.
+
+**Next** (the analysis's plan): the root LP (63 runs past 50 s in it), primal
+improvement heuristics (median incumbent 3.9 % above Gurobi's), tree
+throughput (strong branching is 19 % of the time), flow-cover and
+implied-bound cuts.
+
 ## Round 10 (2026-11-28): node LPs without refactorising
 
 Plan item "fedlp: restore a basis without refactorising" is done, but

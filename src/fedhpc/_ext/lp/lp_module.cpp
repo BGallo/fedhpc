@@ -142,6 +142,7 @@ py::dict stats(const Solver& S) {
     d["warm_updated"] = s.warm_updated, d["warm_update_pivots"] = s.warm_update_pivots;
     d["warm_refactored"] = s.warm_refactored;
     d["residual_checks"] = s.residual_checks, d["residual_refactors"] = s.residual_refactors;
+    d["uncertified_infeasible"] = s.uncertified_infeasible;
     d["t_select"] = s.t_select, d["t_ftran"] = s.t_ftran, d["t_ratio"] = s.t_ratio;
     d["t_pivot"] = s.t_pivot, d["t_refactor"] = s.t_refactor, d["t_sift"] = s.t_sift;
     d["t_btran"] = s.t_btran, d["t_rowwise"] = s.t_rowwise, d["t_colwise"] = s.t_colwise;
@@ -209,6 +210,9 @@ PYBIND11_MODULE(_fedlp, mod) {
         .def("get_dual_weights", [](const Solver& S) { return to_numpy(S.dual_weights()); })
         .def("set_dual_weights",
              [](Solver& S, arr<double> w) { return S.set_dual_weights(from_numpy(w)); }, py::arg("weights"))
+        .def("scaled", &Solver::scaled, "whether the model was scaled (Options.scale)")
+        .def("row_scale", &Solver::row_scale, py::arg("row"))
+        .def("col_scale", &Solver::col_scale, py::arg("id"))
         .def("refresh_factor", &Solver::refresh_factor,
              "a fresh factor of the current basis (call before basic_heads / tableau_row)")
         .def("basic_heads", &basic_heads)

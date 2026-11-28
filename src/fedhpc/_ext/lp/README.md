@@ -182,6 +182,27 @@ duals, reduced costs and weights carry over.
   lives across solves until its interval, and `refresh_factor()` gives a
   fresh one on demand: GMI separation calls it, since tableau rows from an
   updated LU are noisier.
+- **Certified infeasibility.** An infeasibility verdict, from the dual's
+  ray (e_r' B^-1) or from phase 1 (c1' B^-1), is checked on the model's own
+  data before it is returned. The Farkas vector y combines the rows into
+  sum_j (y'a_j) z_j = y'b over every column, logicals included, and the
+  left side's range over the true bounds must miss y'b by more than 1e-9
+  of the terms' magnitude. The check uses no factor, so a basis lost to
+  rounding cannot pass it. A failed check (`uncertified_infeasible`) sends
+  the solve to the primal from the slack basis; a second failure returns
+  NUMERICAL rather than a wrong INFEASIBLE. MIPLIB's
+  neos-3656078-kumeu and satellites2-60-fs had been reported infeasible
+  from bases with x_B around 1e12.
+- **Scaling** (`scale`: 1 on, 0 off, -1 unset, which is off here and on in
+  fedmip's LPs; `scale_min_ratio` = 16). At the first solve or basis
+  install, row and column factors are computed from four geometric-mean
+  passes and rounded to powers of 2, so scaling is exact. They are applied
+  when the matrix's |a| range exceeds `scale_min_ratio`, by rebuilding the
+  model. The façade takes and returns model units throughout: bounds,
+  costs, x, logicals, duals (y = R y'), reduced costs (d = d' / c_j),
+  tableau rows (times v_h / v_j) and exported models. Later columns and
+  appended rows get their own factors. kumeu's root LP: 9.2 k pivots
+  scaled, against 38.8 k unscaled after a false ray.
 - **Warm starts by factor updates** (`warm_max_updates` = 50; 0 always
   refactorises). `set_basis` reaches a basis that differs from the current
   one in k columns, k within `warm_max_updates` and the interval left, by k

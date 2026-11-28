@@ -236,10 +236,13 @@ public:
             Timed t(*this, "cliques");
             build_cliques();
         }
-        if (st != LP_OPTIMAL && past_deadline()) return result("time_limit", false, -INFINITY);
+        // an incumbent found before the root LP (Feasibility Jump) survives
+        // a root LP that did not finish (results/mip_bench/analysis_2026-11-27.md:
+        // validated incumbents were dropped on root-LP timeouts)
+        if (st != LP_OPTIMAL && past_deadline()) return result("time_limit", have_inc_, -INFINITY);
         if (st == LP_INFEASIBLE) return result("infeasible", false, INFINITY);
         if (st == LP_UNBOUNDED) return result("unbounded", false, -INFINITY);
-        if (st != LP_OPTIMAL) return result("error", false, -INFINITY);
+        if (st != LP_OPTIMAL) return result("error", have_inc_, -INFINITY);   // numerical: keep what was found
         double root_obj = round_bound(lp_->objective());
         stats_.reals["root_bound_no_cuts"] = P.reported(root_obj);
         {
@@ -681,19 +684,29 @@ private:
             if (sel.empty()) break;
             std::vector<LpRow> rows;
             for (const Cut& c : sel) rows.push_back({c.cols, c.coef, c.rhs, INFINITY, c.rank});
+            // the LP before this round, to come back to if its re-solve fails
+            const LpState before = lp.state();
+            const int first_new = lp.rows();
             lp.add_rows(rows);
-            stats_.ints["cuts_added"] += (long long)sel.size();
-            stats_.ints["cut_rounds"] = rnd + 1;
-            int st = lp.solve(0, deadline_);
-            if (st != LP_OPTIMAL && past_deadline()) break;
+            // A re-solve gets the loop's budget again at most (and never the
+            // solve's deadline): one LP that stalls must not take the root's
+            // whole limit (fiball, graphdraw-domain and ten others spent
+            // 60 s of 60 in one cut-loop re-solve, the dual stalling and the
+            // primal from the slack basis after it)
+            const auto lp_deadline = std::min(deadline_, Clock::now() + dur(std::max(budget, 1.0)));
+            int st = lp.solve(0, lp_deadline);
             if (st != LP_OPTIMAL) {
-                // numerical trouble with cuts: drop them all, keep the plain LP
-                std::vector<int> all;
-                for (int r = lp.base_rows(); r < lp.rows(); ++r) all.push_back(r);
-                lp.remove_rows(all);
+                // this round's cuts out, the previous LP and basis back
+                std::vector<int> fresh;
+                for (int r = first_new; r < lp.rows(); ++r) fresh.push_back(r);
+                lp.remove_rows(fresh);
+                lp.set_state(before);
                 lp.solve(0, deadline_);
+                ++stats_.ints["cut_rounds_reverted"];
                 break;
             }
+            stats_.ints["cuts_added"] += (long long)sel.size();
+            stats_.ints["cut_rounds"] = rnd + 1;
             last_round = std::chrono::duration<double>(Clock::now() - t_round).count();
             const double obj = round_bound(lp.objective());
             lp.x(x);

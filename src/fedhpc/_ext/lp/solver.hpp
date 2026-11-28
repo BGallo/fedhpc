@@ -4,6 +4,15 @@
 // the same basis. Free of Python: the _fedlp module wraps it for numpy, and
 // fedmip's tree search (src/fedhpc/_ext/mip) drives it directly.
 //
+// Scaling (Options::scale = 1): at the first solve or basis install, row
+// and column factors (geometric mean passes, rounded to powers of 2, so
+// scaling is exact) are fixed when the matrix's coefficient range exceeds
+// scale_min_ratio, and the model is rebuilt scaled. Every method takes and
+// returns unscaled values (bounds, costs, x, logicals, duals, reduced
+// costs, tableau rows, exported models); columns and rows added later get
+// their own factors with the others kept. Bases are statuses, so they
+// carry across.
+//
 // ModelData is the LP as plain arrays (rows lo <= a'x <= hi, structural
 // columns in CSC), so a solver can be exported from one extension module
 // and rebuilt bit-for-bit in another: the same rows, columns, ids and
@@ -34,7 +43,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -61,7 +70,7 @@ struct ModelData {
 class Solver {
 public:
     Solver(const std::vector<char>& sense, const std::vector<double>& rhs)
-        : M_(std::make_unique<Model>(sense, rhs)), S_(std::make_unique<PrimalSimplex>(*M_)) {}
+        : M_(std::make_unique<Model>(sense, rhs)), S_(std::make_unique<PrimalSimplex>(*M_)), rs_(rhs.size(), 1.0) {}
 
     // lo <= A x <= hi per row: = when lo == hi, <= / >= for one infinite
     // side, a ranged row (an L row whose logical is bounded) for two finite
@@ -100,11 +109,13 @@ public:
         d.start.push_back(0);
         for (int id = 0; id < ns; ++id) {
             const int j = id + m;
-            d.obj.push_back(M_->obj(j)), d.lb.push_back(M_->lb(j)), d.ub.push_back(M_->ub(j));
+            const double c = cs_[id];
+            d.obj.push_back(M_->obj(j) / c), d.lb.push_back(M_->lb(j) * c), d.ub.push_back(M_->ub(j) * c);
             d.alive.push_back(M_->alive(j) ? 1 : 0);
             const int* ci = M_->col_idx(j);
             const double* cv = M_->col_val(j);
-            for (int t = 0, nz = M_->col_nnz(j); t < nz; ++t) d.idx.push_back(ci[t]), d.val.push_back(cv[t]);
+            for (int t = 0, nz = M_->col_nnz(j); t < nz; ++t)
+                d.idx.push_back(ci[t]), d.val.push_back(cv[t] / (rs_[ci[t]] * c));
             d.start.push_back((int)d.idx.size());
         }
         return d;
@@ -114,7 +125,7 @@ public:
     int cols() const { return M_->structurals(); }
 
     int add_column(double c, double lb, double ub, const int* idx, const double* val, int nnz) {
-        int j = M_->add_column(c, lb, ub, idx, val, nnz);
+        const int j = push_column(c, lb, ub, idx, val, nnz);
         S_->sync_columns();
         return j - M_->rows();
     }
@@ -127,7 +138,7 @@ public:
         for (int k = 0; k < n; ++k) {
             const int a = start[k], b = start[k + 1];
             if (b < a) throw std::invalid_argument("column starts must be nondecreasing");
-            M_->add_column(c[k], lb[k], ub[k], idx + a, val + a, b - a);
+            push_column(c[k], lb[k], ub[k], idx + a, val + a, b - a);
         }
         S_->sync_columns();
         return first;
@@ -155,18 +166,19 @@ public:
         for (size_t k = 0; k < ids.size(); ++k) {
             const int j = col(ids[k]);
             const double old = M_->obj(j);
-            M_->set_obj(j, costs[k]);
+            M_->set_obj(j, costs[k] * cs_[ids[k]]);
             S_->cost_changed(j, old);
         }
     }
 
     void set_bounds(int id, double lb, double ub) {
         const int j = col(id);
-        M_->set_bounds(j, lb, ub);
+        const double c = cs_[id];
+        M_->set_bounds(j, lb / c, ub / c);
         S_->bounds_changed(j);
     }
-    double lb(int id) const { return M_->lb(col(id)); }
-    double ub(int id) const { return M_->ub(col(id)); }
+    double lb(int id) const { return M_->lb(col(id)) * cs_[id]; }
+    double ub(int id) const { return M_->ub(col(id)) * cs_[id]; }
 
     // one solve with these limits, the stats reset first
     Status solve_counted(long long max_iter, double time_limit) {
@@ -175,6 +187,7 @@ public:
         return solve();
     }
     Status solve() {
+        fix_scaling();
         S_->opt = opt_;
         return S_->solve();
     }
@@ -192,6 +205,7 @@ public:
     // usable (wrong count of basics, singular) and the crash was taken
     bool set_basis(const std::vector<char>& want) {
         if ((int)want.size() != M_->cols()) throw std::invalid_argument("basis sizes differ from the model");
+        fix_scaling();
         S_->opt = opt_;
         return S_->warm_start(want);
     }
@@ -211,6 +225,10 @@ public:
         if (i < 0 || i >= M_->rows()) throw std::out_of_range("basis position");
         S_->tableau_row(i, ids, vals);
         const int m = M_->rows();
+        if (scaled_) {   // x_h/v_h + sum a'_j x_j/v_j = beta': times v_h
+            const double vh = var_scale(S_->head(i));
+            for (size_t t = 0; t < ids.size(); ++t) vals[t] *= vh / var_scale(ids[t]);
+        }
         for (int& c : ids) c = c >= m ? c - m : -1 - c;
     }
 
@@ -230,7 +248,17 @@ public:
         const int first = M_->rows();
         std::vector<int> keep(first);
         for (int r = 0; r < first; ++r) keep[r] = r;
-        rebuild(keep, nr);
+        std::vector<double> nrs(nr.lo.size(), 1.0);
+        if (scaled_)
+            for (size_t k = 0; k < nr.entries.size(); ++k) {
+                double mx = 0.0, mn = kInf;
+                for (auto [id, v] : nr.entries[k]) {
+                    const double a = std::fabs(v * cs_[id]);
+                    if (a > 0) mx = std::max(mx, a), mn = std::min(mn, a);
+                }
+                if (mx > 0) nrs[k] = pow2(1.0 / std::sqrt(mx * mn));
+            }
+        rebuild(keep, nr, nrs);
         return first;
     }
     // remove rows; the remaining rows renumber in order. A removed row
@@ -246,15 +274,24 @@ public:
         std::vector<int> keep;
         for (int r = 0; r < m; ++r)
             if (!drop[r]) keep.push_back(r);
-        rebuild(keep, NewRows{});
+        rebuild(keep, NewRows{}, {});
     }
 
     // --- results ------------------------------------------------------------
     double objective() const { return S_->objective(); }
-    double value(int id) const { return S_->value(col(id)); }           // a structural's value
-    double logical(int r) const { return S_->value(r); }                // row r's logical s_r
-    double reduced_cost(int id) const { return S_->reduced_cost(col(id)); }
-    const std::vector<double>& duals() const { return S_->duals(); }
+    double value(int id) const { return S_->value(col(id)) * cs_[id]; }      // a structural's value
+    double logical(int r) const { return S_->value(r) / rs_[r]; }            // row r's logical s_r
+    double reduced_cost(int id) const { return S_->reduced_cost(col(id)) / cs_[id]; }
+    std::vector<double> duals() const {
+        std::vector<double> y = S_->duals();
+        if (scaled_)
+            for (size_t i = 0; i < y.size() && i < rs_.size(); ++i) y[i] *= rs_[i];
+        return y;
+    }
+    // the factors (1 unless scaled): row r's, column id's (x = cs x')
+    double row_scale(int r) const { return rs_[r]; }
+    double col_scale(int id) const { return cs_[id]; }
+    bool scaled() const { return scaled_; }
     const Stats& stats() const { return S_->stats(); }
     void reset_stats() { S_->reset_stats(); }
     Options& options() { return opt_; }
@@ -287,42 +324,147 @@ private:
     std::unique_ptr<Model> M_;
     std::unique_ptr<PrimalSimplex> S_;
     Options opt_;   // copied into the simplex at each solve: survives rebuilds
+    // scaling: model row r is rs_[r] (row r), model column id is
+    // (column id) * cs_[id], so x' = x / cs, s' = rs s, c' = c cs
+    std::vector<double> rs_, cs_;
+    bool fixed_ = false, scaled_ = false;
+
+    static double pow2(double v) {
+        if (!(v > 0) || !std::isfinite(v)) return 1.0;
+        return std::exp2(std::round(std::log2(v)));
+    }
+    // a model variable's factor: x_j = var_scale * x'_j (logicals: s = s' / rs)
+    double var_scale(int j) const {
+        const int m = M_->rows();
+        return j < m ? 1.0 / rs_[j] : cs_[j - m];
+    }
+    // a column into the model, scaled by the rows' factors and its own
+    int push_column(double c, double lb, double ub, const int* idx, const double* val, int nnz) {
+        double f = 1.0;
+        if (scaled_) {
+            double mx = 0.0, mn = kInf;
+            for (int k = 0; k < nnz; ++k) {
+                const double a = std::fabs(val[k] * rs_[idx[k]]);
+                if (a > 0) mx = std::max(mx, a), mn = std::min(mn, a);
+            }
+            if (mx > 0) f = pow2(1.0 / std::sqrt(mx * mn));
+        }
+        cs_.push_back(f);
+        if (f == 1.0 && !scaled_) return M_->add_column(c, lb, ub, idx, val, nnz);
+        sbuf_.resize(nnz);
+        for (int k = 0; k < nnz; ++k) sbuf_[k] = val[k] * rs_[idx[k]] * f;
+        return M_->add_column(c * f, lb / f, ub / f, idx, sbuf_.data(), nnz);
+    }
+    std::vector<double> sbuf_;
+
+    // The factors, once (the first solve or basis install): geometric mean
+    // passes over the structural entries, rows then columns, rounded to
+    // powers of 2; nothing when the coefficient range is within
+    // scale_min_ratio (0/1 masters stay as they are)
+    void fix_scaling() {
+        if (fixed_) return;
+        fixed_ = true;
+        if (opt_.scale != 1) return;
+        const int m = M_->rows(), ns = M_->structurals();
+        double amax = 0.0, amin = kInf;
+        for (int id = 0; id < ns; ++id) {
+            const int j = id + m;
+            if (!M_->alive(j)) continue;
+            const double* v = M_->col_val(j);
+            for (int t = 0, nz = M_->col_nnz(j); t < nz; ++t) {
+                const double a = std::fabs(v[t]);
+                amax = std::max(amax, a), amin = std::min(amin, a);
+            }
+        }
+        if (!(amax > 0) || amax <= opt_.scale_min_ratio * amin) return;
+        std::vector<double> r(m, 1.0), c(ns, 1.0), rmx(m), rmn(m);
+        for (int pass = 0; pass < 4; ++pass) {
+            std::fill(rmx.begin(), rmx.end(), 0.0), std::fill(rmn.begin(), rmn.end(), kInf);
+            for (int id = 0; id < ns; ++id) {
+                const int j = id + m;
+                if (!M_->alive(j)) continue;
+                const int* ix = M_->col_idx(j);
+                const double* v = M_->col_val(j);
+                for (int t = 0, nz = M_->col_nnz(j); t < nz; ++t) {
+                    const double a = std::fabs(v[t]) * c[id];
+                    rmx[ix[t]] = std::max(rmx[ix[t]], a), rmn[ix[t]] = std::min(rmn[ix[t]], a);
+                }
+            }
+            for (int i = 0; i < m; ++i)
+                if (rmx[i] > 0) r[i] = 1.0 / std::sqrt(rmx[i] * rmn[i]);
+            for (int id = 0; id < ns; ++id) {
+                const int j = id + m;
+                if (!M_->alive(j)) continue;
+                const int* ix = M_->col_idx(j);
+                const double* v = M_->col_val(j);
+                double mx = 0.0, mn = kInf;
+                for (int t = 0, nz = M_->col_nnz(j); t < nz; ++t) {
+                    const double a = std::fabs(v[t]) * r[ix[t]];
+                    mx = std::max(mx, a), mn = std::min(mn, a);
+                }
+                if (mx > 0) c[id] = 1.0 / std::sqrt(mx * mn);
+            }
+        }
+        for (double& x : r) x = pow2(x);
+        for (double& x : c) x = pow2(x);
+        bool any = false;
+        for (double x : r) any |= x != 1.0;
+        for (double x : c) any |= x != 1.0;
+        if (!any) return;
+        std::vector<int> keep(m);
+        for (int i = 0; i < m; ++i) keep[i] = i;
+        // the model again with these factors (it was unscaled until now)
+        std::vector<double> colf = c;
+        cs_.assign(ns, 1.0);
+        rebuild(keep, NewRows{}, {}, &r, &colf);
+        scaled_ = true;
+        ++stats_scalings_;
+    }
+    long long stats_scalings_ = 0;
 
     int col(int id) const {
         if (id < 0 || id >= M_->structurals()) throw std::out_of_range("column id");
         return id + M_->rows();
     }
+    // row r's bounds, unscaled
     void row_bounds(int r, double& lo, double& hi) const {
         const char sn = M_->sense(r);
-        const double b = M_->rhs()[r];
+        const double f = rs_[r];
+        const double b = M_->rhs()[r] / f;
         if (sn == 'E') lo = hi = b;
         else if (sn == 'G') lo = b, hi = kInf;
-        else lo = std::isfinite(M_->ub(r)) ? b - M_->ub(r) : -kInf, hi = b;
+        else lo = std::isfinite(M_->ub(r)) ? b - M_->ub(r) / f : -kInf, hi = b;
     }
 
-    // The model again with rows keep (old indices, in order) and then nr,
-    // the same structural columns (removed ones stay removed, so ids hold),
-    // and the old basis with the new rows' logicals basic.
-    void rebuild(const std::vector<int>& keep, const NewRows& nr) {
+    // The model again with rows keep (old indices, in order) and then nr
+    // (their factors new_rs), the same structural columns (removed ones stay
+    // removed, so ids hold), and the old basis with the new rows' logicals
+    // basic. set_rs / set_cs: new factors for the kept rows / every column
+    // (fix_scaling), else the current ones stay.
+    void rebuild(const std::vector<int>& keep, const NewRows& nr, const std::vector<double>& new_rs,
+                 const std::vector<double>* set_rs = nullptr, const std::vector<double>* set_cs = nullptr) {
         const int m = M_->rows(), ns = M_->structurals();
         const bool had = S_->has_basis();
-        std::vector<double> lo, hi;
+        std::vector<double> lo, hi, rs2;
         std::vector<int> newrow(m, -1);
         for (int r : keep) {
             double a, b;
-            row_bounds(r, a, b);
+            row_bounds(r, a, b);   // unscaled
             newrow[r] = (int)lo.size();
-            lo.push_back(a), hi.push_back(b);
+            lo.push_back(a), hi.push_back(b), rs2.push_back(set_rs ? (*set_rs)[r] : rs_[r]);
         }
-        for (size_t k = 0; k < nr.lo.size(); ++k) lo.push_back(nr.lo[k]), hi.push_back(nr.hi[k]);
+        for (size_t k = 0; k < nr.lo.size(); ++k)
+            lo.push_back(nr.lo[k]), hi.push_back(nr.hi[k]), rs2.push_back(k < new_rs.size() ? new_rs[k] : 1.0);
         const int m2 = (int)lo.size();
+        std::vector<double> cs2 = set_cs ? *set_cs : cs_;
+        for (int r = 0; r < m2; ++r) lo[r] *= rs2[r], hi[r] *= rs2[r];
         std::vector<char> sense;
         std::vector<double> rhs, width;
         row_senses(lo, hi, sense, rhs, width);
         auto M2 = std::make_unique<Model>(sense, rhs);
         for (int r = 0; r < m2; ++r)
             if (width[r] >= 0) M2->set_logical_ub(r, width[r]);
-        // the new rows' entries by column
+        // the new rows' entries by column (unscaled)
         std::vector<std::vector<std::pair<int, double>>> extra(ns);
         for (size_t k = 0; k < nr.entries.size(); ++k)
             for (auto [id, v] : nr.entries[k]) extra[id].push_back({m2 - (int)nr.lo.size() + (int)k, v});
@@ -333,12 +475,18 @@ private:
             ix.clear(), vx.clear();
             const int* ci = M_->col_idx(j);
             const double* cv = M_->col_val(j);
+            const double c0 = cs_[id], c2 = cs2[id];
             for (int t = 0, nz = M_->col_nnz(j); t < nz; ++t)
-                if (newrow[ci[t]] >= 0) ix.push_back(newrow[ci[t]]), vx.push_back(cv[t]);
-            for (auto [r, v] : extra[id]) ix.push_back(r), vx.push_back(v);
-            M2->add_column(M_->obj(j), M_->lb(j), M_->ub(j), ix.data(), vx.data(), (int)ix.size());
+                if (newrow[ci[t]] >= 0) {
+                    const int r2 = newrow[ci[t]];
+                    ix.push_back(r2), vx.push_back(cv[t] / (rs_[ci[t]] * c0) * rs2[r2] * c2);
+                }
+            for (auto [r, v] : extra[id]) ix.push_back(r), vx.push_back(v * rs2[r] * c2);
+            M2->add_column(M_->obj(j) / c0 * c2, M_->lb(j) * c0 / c2, M_->ub(j) * c0 / c2, ix.data(), vx.data(),
+                           (int)ix.size());
             if (!M_->alive(j)) M2->remove_column(id + m2);
         }
+        rs_ = std::move(rs2), cs_ = std::move(cs2);
         // basis: kept logicals and structurals as they were, new logicals basic
         std::vector<char> want(m2 + ns, 1);
         for (int r : keep) want[newrow[r]] = S_->var_status(r);

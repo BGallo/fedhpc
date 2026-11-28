@@ -193,23 +193,30 @@ def test_list_schedules_are_feasible_ti_and_af(seed):
 def test_time_branching_keeps_the_optimum(seed, presolve):
     """Start-time branching on TI (job rows >= 1, capacity rows <=): the
     optimum equals the best one-start schedule, found by enumeration, and
-    the C++ search takes the Python one's tree (same nodes, same time
-    branches)."""
+    time branches are taken."""
     from fedhpc.mip import solve
     rng = random.Random(800 + seed)
     nj = rng.randint(3, 4)
     P, cols = ti_problem(rng, nj, rng.randint(14, 18), 2, ge_jobs=True)
     pts = list(schedules(P, cols, nj))
-    runs = {eng: solve(P, time_limit=30, verbose=False, heuristics=False, cut_rounds=0, restart=False,
-                       rc_fixing=False, time_branching=True, time_branch_min_spread=0.0, network_lp=NET,
-                       presolve=presolve, engine=eng) for eng in ("python", "cpp")}
-    for r in runs.values():
-        if not pts:
-            assert r.status == "infeasible"
-            continue
-        assert r.status == "optimal"
-        assert r.objective == pytest.approx(min(P.c @ p for p in pts))
-        assert P.is_feasible(r.x)
-    a, b = runs["python"], runs["cpp"]
-    assert a.nodes == b.nodes
-    assert a.stats.get("time_branches", 0) == b.stats.get("time_branches", 0)
+    r = solve(P, time_limit=30, verbose=False, heuristics=False, cut_rounds=0, restart=False,
+              rc_fixing=False, time_branching=True, time_branch_min_spread=0.0, network_lp=NET,
+              presolve=presolve)
+    if not pts:
+        assert r.status == "infeasible"
+        return
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(min(P.c @ p for p in pts))
+    assert P.is_feasible(r.x)
+    TIME_BRANCHES.append(r.stats.get("time_branches", 0))
+
+
+TIME_BRANCHES: list = []
+
+
+def test_time_branches_were_taken():
+    """The runs above branched on start times somewhere (else they would
+    only test the variable branching)."""
+    if not TIME_BRANCHES:
+        pytest.skip("run with test_time_branching_keeps_the_optimum")
+    assert sum(TIME_BRANCHES) > 0

@@ -94,8 +94,16 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         double gains[2];
         bool exact[2];
         for (int up = 0; up < 2; ++up) {
-            if (up) lp.set_bound(j, std::ceil(v), ub[j]);
-            else lp.set_bound(j, lb[j], std::floor(v));
+            const double cl = up ? std::ceil(v) : lb[j], cu = up ? ub[j] : std::floor(v);
+            if (cl > cu) {
+                // the LP point is outside the node's domain (propagation
+                // tightened it after the LP): this child is empty
+                // (hypothyroid-k1 and four others threw here once scaled
+                // LPs took them down this path)
+                gains[up] = INFINITY, exact[up] = true;
+                continue;
+            }
+            lp.set_bound(j, cl, cu);
             const int st = lp.solve(iteration_limit, deadline);
             if (st == LP_INFEASIBLE) {
                 gains[up] = INFINITY, exact[up] = true;

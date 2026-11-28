@@ -227,6 +227,13 @@ struct Options {
     // y, which the recomputation removes, and a factor gone inaccurate
     // shows in the residuals.
     double residual_tol = 1e-11;
+    // Scaling by the Solver façade (solver.hpp): 1 on, 0 off, -1 unset (off
+    // here; fedmip's LpRelaxation turns it on). MIPLIB's
+    // neos-3656078-kumeu (coefficients 1..9999, rhs to 2e6) took the dual
+    // into a numerically lost basis and a false infeasibility unscaled;
+    // scaled, its root LP solves in 9.2 k pivots against 38.8 k.
+    int scale = -1;
+    double scale_min_ratio = 16.0;   // no factors when max|a| / min|a| is within this
 };
 
 struct Stats {
@@ -248,6 +255,8 @@ struct Stats {
     long long warm_updated = 0, warm_update_pivots = 0, warm_refactored = 0;
     // end-of-solve confirmations taken on the updated factor / refactorised
     long long residual_checks = 0, residual_refactors = 0;
+    // infeasibility verdicts whose Farkas vector failed certified_infeasible()
+    long long uncertified_infeasible = 0;
     int dual_status = -1;   // the last dual phase's Status
     double post_dual_infeas = -1;
     double t_select = 0, t_ftran = 0, t_ratio = 0, t_pivot = 0, t_refactor = 0, t_sift = 0;
@@ -847,6 +856,38 @@ private:
         else compute_d_work();
         return true;
     }
+    // Infeasibility, checked on the model's own data: y (ray_, from the dual
+    // ray or phase 1's duals) combines the rows [A I] z = b into
+    // sum_j v_j z_j = y'b, v_j = y'a_j over every live column (logicals
+    // included). It proves infeasibility when the left side's range over the
+    // true bounds (not the working ones) misses y'b, for y or -y, by more
+    // than rounding (1e-9 of the terms' magnitude). Independent of the
+    // factor: a basis lost to rounding cannot pass a false proof.
+    std::vector<double> ray_;
+    bool certified_infeasible() {
+        const int m = M_.rows(), n = M_.cols();
+        if ((int)ray_.size() != m) return false;
+        double yb = 0.0, ymax = 0.0;
+        for (int i = 0; i < m; ++i) yb += ray_[i] * M_.rhs()[i], ymax = std::max(ymax, std::fabs(ray_[i]));
+        if (!(ymax > 0.0) || !std::isfinite(ymax)) return false;
+        double lo = 0.0, hi = 0.0, mag = std::fabs(yb);
+        bool lo_inf = false, hi_inf = false;
+        const double vtiny = 1e-12 * ymax;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            const double v = M_.dot(ray_.data(), j);
+            if (std::fabs(v) <= vtiny) continue;
+            const double l = M_.lb(j), u = M_.ub(j);
+            const double at_hi = v > 0 ? u : l, at_lo = v > 0 ? l : u;   // maximiser, minimiser
+            if (std::isfinite(at_hi)) hi += v * at_hi, mag += std::fabs(v * at_hi);
+            else hi_inf = true;
+            if (std::isfinite(at_lo)) lo += v * at_lo, mag += std::fabs(v * at_lo);
+            else lo_inf = true;
+        }
+        const double tol = 1e-9 * (1.0 + mag);
+        return (!hi_inf && hi < yb - tol) || (!lo_inf && lo > yb + tol);
+    }
+
     // The end-of-solve confirmation on the current factor (residual_tol):
     // x_B afresh and its residual b - A x over every column (logicals are
     // columns), relative to 1 + max(|b|_inf, |x_B|_inf). False when it is
@@ -1530,7 +1571,10 @@ private:
                     const double b = c1[i] < 0 ? lbw(j) : ubw(j);
                     tiny = std::fabs(xb_[i] - b) <= opt.feas_accept * (1.0 + std::fabs(b));
                 }
-                if (!tiny) return Status::Infeasible;
+                if (!tiny) {
+                    ray_ = y1;   // c1' B^-1: no column improves the infeasibility sum
+                    return Status::Infeasible;
+                }
                 for (int i = 0; i < m; ++i)
                     if (c1[i] != 0.0) xb_[i] = c1[i] < 0 ? lbw(head_[i]) : ubw(head_[i]);
                 verified_[0] = -1;   // x_B moved without a pivot
@@ -1543,7 +1587,10 @@ private:
             Step s = ratio_test(
                 q, dir, [&](int i) { return c1[i] < 0 ? -kInf : c1[i] > 0 ? ubw(head_[i]) : lbw(head_[i]); },
                 [&](int i) { return c1[i] > 0 ? kInf : c1[i] < 0 ? lbw(head_[i]) : ubw(head_[i]); });
-            if (s.unbounded) return Status::Infeasible;   // cannot reduce the infeasibility further
+            if (s.unbounded) {   // cannot reduce the infeasibility further
+                ray_ = y1;
+                return Status::Infeasible;
+            }
             ++stats_.iterations, ++stats_.phase1_iterations;
             if (s.r < 0) {
                 for (int i : anz_) xb_[i] -= dir * s.theta * alpha_[i];
@@ -1937,6 +1984,10 @@ private:
                     continue;
                 }
                 stats_.dual_exit = 1;
+                {
+                    const double* rr = fac_->row(r);
+                    ray_.assign(rr, rr + m);   // e_r' B^-1: the Farkas vector to check
+                }
                 return Status::Infeasible;
             }
             // Breakpoints in ascending order, a chunk at a time. The chunks'
@@ -2168,16 +2219,35 @@ private:
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
                 stats_.post_dual_infeas = infeasibility();
-                if (s == Status::Infeasible) return s;
+                if (s == Status::Infeasible) {
+                    if (certified_infeasible()) return s;
+                    // the ray does not hold on the model's own data: the
+                    // dual ran into a numerically lost basis (an unscaled
+                    // LP: neos-3656078-kumeu, satellites2-60-fs reported
+                    // infeasible from x_B of 1e12). The primal, from the
+                    // slack basis, settles it
+                    ++stats_.uncertified_infeasible;
+                    crash();
+                    if (!basis_valid_) return Status::Numerical;
+                }
                 // Optimal, or trouble: the primal path below finishes the job
             }
         }
+        bool recrashed = false;
         bool allow_perturb = true;
         int cleanups_here = 0;
         for (int round = 0; round < 50; ++round) {
             if (infeasibility() > opt.primal_tol) {
                 Status s = phase1();
                 compute_y(), compute_d();
+                if (s == Status::Infeasible && !certified_infeasible()) {
+                    ++stats_.uncertified_infeasible;
+                    if (recrashed) return Status::Numerical;   // not infeasible, not solved
+                    recrashed = true;
+                    crash();
+                    if (!basis_valid_) return Status::Numerical;
+                    continue;
+                }
                 if (s != Status::Optimal) return s;
             }
             Status s = phase2(allow_perturb);

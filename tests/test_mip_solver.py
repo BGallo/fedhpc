@@ -15,6 +15,7 @@ gp = pytest.importorskip("gurobipy")
 from fedhpc.formulations import configure_env  # noqa: E402
 
 from fedhpc.mip._native import _fedlp
+from fedhpc.mip.problem import MipProblem
 
 pytestmark = pytest.mark.skipif(_fedlp is None, reason="_fedlp extension not built")
 configure_env()
@@ -46,18 +47,15 @@ VARIANTS = {
     "no_cliques": {"cliques": False},
     "no_conflicts": {"conflicts": False},
     "no_fj": {"fj": False},
-    # the engines (engine="auto" is "cpp": the whole solve in C++): the
-    # Python one, the C++ one's reference, and Python's root with the C++ tree
-    "python_engine": {"engine": "python"},
-    "python_engine_no_heuristics": {"engine": "python", "heuristics": False, "cut_rounds": 0},
-    "tree_engine": {"engine": "tree"},
-    "tree_engine_no_heuristics": {"engine": "tree", "heuristics": False, "cut_rounds": 0},
-    "cpp_engine_no_heuristics": {"engine": "cpp", "heuristics": False, "cut_rounds": 0},
+    "bare_tree": {"heuristics": False, "cut_rounds": 0},
     "time_branching": {"time_branching": True},
     "tree_cuts": {"tree_cut_frequency": 1, "tree_cut_max_depth": 100},
     "tree_cuts_no_heuristics": {"tree_cut_frequency": 1, "tree_cut_max_depth": 100, "heuristics": False},
-    "node_rc_fixing": {"engine": "cpp", "node_rc_fixing": True},
-    "node_rc_fixing_no_heuristics": {"engine": "cpp", "node_rc_fixing": True, "heuristics": False, "cut_rounds": 0},
+    "node_rc_fixing": {"node_rc_fixing": True},
+    "node_rc_fixing_no_heuristics": {"node_rc_fixing": True, "heuristics": False, "cut_rounds": 0},
+    # fedlp refactorising at every restore and at the end of every solve
+    # (its round-8 behaviour: warm_max_updates, residual_tol off)
+    "fedlp_old_restore": {"lp_options": {"warm_max_updates": 0, "residual_tol": 0.0}},
 }
 
 
@@ -81,6 +79,36 @@ def test_random_mips_match_gurobi(seed, variant):
     assert r.objective == pytest.approx(want, abs=1e-6 * max(1, abs(want)))
     assert P.is_feasible(r.x)
     assert r.bound <= want + 1e-6 * max(1, abs(want))
+
+
+@pytest.mark.parametrize("scale", [True, False], ids=["scaled_lp", "unscaled_lp"])
+@pytest.mark.parametrize("seed", range(20))
+def test_badly_scaled_mips_match_gurobi(seed, scale):
+    """Rows multiplied by factors over 1e-3..1e3 and continuous columns
+    substituted by multiples over 1e-2..1e2: the same MIPs to Gurobi, a
+    coefficient range of up to 1e10 to fedlp, which scales them (the MIP's
+    default) or not."""
+    import sys
+
+    import scipy.sparse as sps
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_mip_components import random_ip
+
+    from fedhpc.mip import solve
+    rng = random.Random(3500 + seed)
+    P, _ = random_ip(rng, rng.randint(3, 12), rng.randint(4, 22), box=rng.choice([1, 3, 6]), mixed=True)
+    r = np.array([10.0 ** rng.uniform(-3, 3) for _ in range(P.m)])
+    s = np.where(P.integer, 1.0, [10.0 ** rng.uniform(-2, 2) for _ in range(P.n)])
+    A = (sps.diags(r) @ sps.csr_matrix(P.A) @ sps.diags(s)).tocsr()
+    Q = MipProblem(A, P.row_lo * r, P.row_hi * r, P.lb / s, P.ub / s, P.c * s, P.integer, P.offset)
+    want = gurobi_opt(Q)
+    res = solve(Q, time_limit=30, verbose=False, lp_options={"scale": 1 if scale else 0})
+    if want is None:
+        assert res.status == "infeasible"
+        return
+    assert res.status == "optimal"
+    assert res.objective == pytest.approx(want, rel=1e-4, abs=1e-6)
+    assert Q.is_feasible(res.x, tol=1e-6)
 
 
 def test_kramer_arc_flow_n20():
