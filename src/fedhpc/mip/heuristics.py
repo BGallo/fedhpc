@@ -432,9 +432,8 @@ def feasibility_jump(P: MipProblem, lb: np.ndarray, ub: np.ndarray, x0: np.ndarr
                      work: int = 20_000_000, seed: int = 0, obj_weight: float = 0.0):
     """Feasibility Jump (see ``_ext/mip/fj.hpp``) over the domain [lb, ub];
     a point feasible for P, or None."""
-    try:
-        from .. import _fedmip
-    except ImportError:  # pragma: no cover
+    from ._native import _fedmip
+    if _fedmip is None:  # pragma: no cover
         return None
     A = P.A.tocsr()
     found, x, _obj, _steps, _work = _fedmip.feasibility_jump(

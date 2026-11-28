@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace fedmip {
@@ -51,15 +52,27 @@ public:
                std::vector<double> row_lo, std::vector<double> row_hi, std::vector<char> integer)
         : m_(m), n_(n), rstart_(std::move(rstart)), col_(std::move(col)), val_(std::move(val)),
           lo_(std::move(row_lo)), hi_(std::move(row_hi)), int_(std::move(integer)) {
-        // column-wise copy: rows to wake when a bound changes
-        cstart_.assign(n_ + 1, 0);
-        for (int e = 0, ne = (int)col_.size(); e < ne; ++e) ++cstart_[col_[e] + 1];
-        for (int j = 0; j < n_; ++j) cstart_[j + 1] += cstart_[j];
-        crow_.resize(col_.size());
-        std::vector<int> fill(cstart_.begin(), cstart_.end() - 1);
-        for (int i = 0; i < m_; ++i)
-            for (int e = rstart_[i]; e < rstart_[i + 1]; ++e) crow_[fill[col_[e]]++] = i;
+        build_columns();
         lb_.assign(n_, 0.0), ub_.assign(n_, 0.0);
+        inq_.assign(m_, 0);
+        tmark_.assign(n_, 0);
+    }
+
+    // Append rows lo <= a'x <= hi (CSR over columns, start[0] == 0): the
+    // domain and its trail are kept; the new rows are examined from the
+    // next change() or propagate_all() that reaches them.
+    void add_rows(int k, const int* start, const int* col, const double* val, const double* lo, const double* hi) {
+        for (int r = 0; r < k; ++r) {
+            for (int e = start[r]; e < start[r + 1]; ++e) {
+                if (col[e] < 0 || col[e] >= n_) throw std::out_of_range("column");
+                col_.push_back(col[e]), val_.push_back(val[e]);
+            }
+            rstart_.push_back((int)col_.size());
+            lo_.push_back(lo[r]), hi_.push_back(hi[r]);
+        }
+        m_ += k;
+        build_columns();
+        clear_queue();
         inq_.assign(m_, 0);
     }
 
@@ -87,14 +100,41 @@ public:
     void reset(const double* lb, const double* ub) {
         lb_.assign(lb, lb + n_), ub_.assign(ub, ub + n_);
         trail_.clear();
+        touch_all();
     }
     size_t level() const { return trail_.size(); }
     void undo(size_t level) {
         while (trail_.size() > level) {
             const Change& c = trail_.back();
             (c.upper ? ub_ : lb_)[c.j] = c.old;
+            touch(c.j);
             trail_.pop_back();
         }
+    }
+    // the current domain becomes the base: the trail is dropped (level 0)
+    void commit() { trail_.clear(); }
+
+    // The columns whose bounds were set or undone since the last drain (a
+    // superset of those that differ; every column after a reset): a
+    // consumer mirroring the domain, as the tree search's LP, visits only
+    // those. f(j) is called once per column, in column order (so the LP
+    // sees bound changes in the order a vector install makes them).
+    template <class F>
+    void drain_touched(F&& f) {
+        if (touched_all_) {
+            for (int j = 0; j < n_; ++j) f(j);
+            for (int j : touched_) tmark_[j] = 0;
+        } else {
+            std::sort(touched_.begin(), touched_.end());
+            for (int j : touched_) tmark_[j] = 0, f(j);
+        }
+        touched_.clear();
+        touched_all_ = false;
+    }
+    void touch_all() {
+        touched_all_ = true;
+        for (int j : touched_) tmark_[j] = 0;
+        touched_.clear();
     }
 
     // Tighten the given bounds (never loosens) and propagate from their
@@ -163,6 +203,22 @@ private:
         colmark_[j] = 1;
         return false;
     }
+    std::vector<int> touched_;
+    std::vector<char> tmark_;
+    bool touched_all_ = true;
+    void touch(int j) {
+        if (!touched_all_ && !tmark_[j]) tmark_[j] = 1, touched_.push_back(j);
+    }
+    void build_columns() {
+        // column-wise copy: rows to wake when a bound changes
+        cstart_.assign(n_ + 1, 0);
+        for (int e = 0, ne = (int)col_.size(); e < ne; ++e) ++cstart_[col_[e] + 1];
+        for (int j = 0; j < n_; ++j) cstart_[j + 1] += cstart_[j];
+        crow_.resize(col_.size());
+        std::vector<int> fill(cstart_.begin(), cstart_.end() - 1);
+        for (int i = 0; i < m_; ++i)
+            for (int e = rstart_[i]; e < rstart_[i + 1]; ++e) crow_[fill[col_[e]]++] = i;
+    }
     int bad_row_ = -1, rounds_ = 0;
     long long tightened_ = 0, work_ = 0;
 
@@ -170,6 +226,7 @@ private:
         double& b = upper ? ub_[j] : lb_[j];
         trail_.push_back({j, upper, b});
         b = v;
+        touch(j);
         ++tightened_;
     }
     void push(int i) {

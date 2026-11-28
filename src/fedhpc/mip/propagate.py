@@ -38,10 +38,7 @@ import numpy as np
 
 from .problem import INF, MipProblem
 
-try:
-    from .. import _fedmip
-except ImportError:  # pragma: no cover - the extension is part of the build
-    _fedmip = None
+from ._native import _fedmip
 
 
 @dataclass

@@ -52,6 +52,8 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# slow tests (minutes each) run only on request: pytest -m slow, or -m "" for all
+addopts = "-m 'not slow'"
 markers = [
     "slow: long-running exact solves (deselect with -m 'not slow')",
     "needs_full_license: builds a Gurobi model beyond the size-limited pip licence",

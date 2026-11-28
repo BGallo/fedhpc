@@ -1525,10 +1525,11 @@ class TestWeightedMemetic:
         s = weighted_solve_memetic(known_pareto_inst, lam, pop_size=8, n_gen=10, **self._REFS)
         assert (s.f1, s.f2) == expected
 
-    @pytest.mark.parametrize("adapt,flags", [(0, 64), (0, 64 | 256), (0, 64 | 512), (15, 64),
-                                             (11, 64 | 512), (0, 64 | 4096),
-                                             (7, 64 | 4096 | 8192)])
-    @pytest.mark.parametrize("lam", [0.1, 0.5, 0.9])
+    # each (adapt, flags) once, the λ cycling through 0.1/0.5/0.9 (a full
+    # grid is 3x the cost on the 3340-job instance for little extra coverage)
+    @pytest.mark.parametrize("lam,adapt,flags", [(0.1, 0, 64), (0.5, 0, 64 | 256), (0.9, 0, 64 | 512),
+                                                 (0.1, 15, 64), (0.5, 11, 64 | 512),
+                                                 (0.9, 0, 64 | 4096), (0.5, 7, 64 | 4096 | 8192)])
     def test_feasible_on_data_instance(self, lam, adapt, flags, pos_congestion_inst):
         inst = pos_congestion_inst
         s, st = weighted_solve_memetic(inst, lam, pop_size=8, n_gen=10, return_stats=True,
@@ -1539,9 +1540,9 @@ class TestWeightedMemetic:
         assert recompute_f1(inst, s) == pytest.approx(s.f1, abs=1e-6)
         assert recompute_f2(inst, s) == pytest.approx(s.f2, abs=1e-6)
 
-    @pytest.mark.parametrize("adapt,flags", [(0, 64), (7, 64), (7, 64 | 4096 | 8192),
-                                             (2, 64 | 4096), (215, 64 | 4096 | 8192)])
-    @pytest.mark.parametrize("lam", [0.25, 0.75])
+    # each (adapt, flags) once, the λ alternating 0.25/0.75
+    @pytest.mark.parametrize("lam,adapt,flags", [(0.25, 0, 64), (0.75, 7, 64), (0.25, 7, 64 | 4096 | 8192),
+                                                 (0.75, 2, 64 | 4096), (0.25, 215, 64 | 4096 | 8192)])
     def test_fast_ls_matches_reference_decoder(self, lam, adapt, flags, pos_congestion_inst):
         # the LS's DEngine path (default) must take the reference decoder's path (16384)
         kw = dict(pop_size=8, n_gen=8, adapt=adapt, **POS_CONGESTION_REFS)

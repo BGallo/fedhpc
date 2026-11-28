@@ -1,0 +1,300 @@
+# fedhpc.mip in C++: the conversion plan
+
+Goal: the solver becomes a C++ library (`fedmip`) over fedlp; Python keeps
+the problem objects, options, results, MPS convenience and an optional
+plug-in surface (heuristics or separators under development, structure
+detection), and nothing on the per-node path.
+
+## Where we are (2026-11-27)
+
+| Layer | Now | Lines | Share of solve time (perf, Kramer / small MIPLIB) |
+|---|---|---|---|
+| LP (fedlp) | C++ (`_ext/lp`) | 3.8 k | 74-91 % / 49 % |
+| Propagation, Feasibility Jump | C++ (`_ext/mip`) | 0.7 k | 1-6 % |
+| Tree search, branching, node bookkeeping | Python (`solver.py`, `branching.py`) | 1.3 k | 2-5 % / ~25 % |
+| Cuts (GMI, cover, zero-half, c-MIR, clique), pool | Python + NumPy | 1.1 k | 1-10 % (root only) |
+| Presolve, postsolve | Python + SciPy | 0.6 k | one-off, 0.1-15 s |
+| Heuristics (dives, fix-and-propagate, pump, RENS/RINS, list scheduling) | Python | 0.9 k | 1-15 % |
+| LP adapter, reformulation, MPS | Python | 0.9 k | one-off |
+
+The Python per-node overhead is ~0.5 ms; HiGHS's is tens of microseconds.
+On small-LP models (bppc4-08: 2.9 ms a node, LP 1.0 ms) that is the gap; on
+the Kramer models it is not (the LP is 75-90 %).
+
+## Target architecture
+
+```
+fedmip (C++17, header-light, one shared library + the pybind11 module)
+  Model        CSR + CSC, bounds, integrality, objective offset/sense
+  Presolve     reductions as passes over Model, a postsolve stack
+  Domain       the bound trail (today's Propagator), clique table, conflict pool
+  LpInterface  fedlp directly (no Python): bounds, rows, bases + DSE weights
+  Separator    interface: separate(lp point, domain) -> cuts; CutPool (ageing)
+  Heuristic    interface: run(context) -> solutions; scheduled by frequency/success
+  Branching    reliability pseudocosts, strong branching, start-time branching
+  Search       node queue, plunging, reduced-cost fixing, restarts, limits
+  Stats/Timers per-phase, the profile build's timers kept
+python (fedhpc.mip)
+  MipProblem, read_mps (or the C++ reader), MipOptions -> C++ options,
+  MipResult, callbacks (Heuristic/Separator implemented in Python, called
+  at a controlled frequency with numpy views of the LP point)
+```
+
+Every C++ component mirrors a Python one that exists and is tested today,
+so each can be checked against its reference (as `Propagator` is against
+`PyPropagator`): same inputs, same outputs up to tie-breaking.
+
+## Round 10 (2026-11-28): node LPs without refactorising
+
+Plan item "fedlp: restore a basis without refactorising" is done, but
+profiling showed the restore was the smaller half of the cost. In the C++
+solve, gen-ip054 made ~10 k basis restores in 370 k nodes. Its 34 % of
+cycles in `DenseInverse::factorize` came from the confirming
+refactorisation every solve ended with: one per node LP. Both now go
+through the factor fedlp already holds (`_ext/lp/README.md`):
+- **`warm_max_updates`** (50): `set_basis` reaches a basis k columns away
+  by k FTRANs and factor updates. On its own it did not change speed,
+  because the solve after it refactorised anyway.
+- **`residual_tol`** (1e-11): the solve ends on the updated factor when
+  x_B and y recomputed from it have small residuals, else it refactorises.
+  The factor then lives until its interval.
+- **The root keeps fresh factors** (`residual_tol` = 0 until
+  `branch_and_bound`, in both engines). An LP point carrying the updated
+  factor's rounding changed nursesched-sprint02's round-2 cuts into an LP
+  that stalled the dual (root cuts 20 s -> 119 s). GMI also takes its
+  tableau rows from a fresh factor (`refresh_factor`, both engines).
+- Both engines quantize list scheduling's LP mean start to a 1e-9 grid
+  (`scheduling._grid`). Rounding-level differences in x had split ties
+  differently in numpy's and the C++ summation.
+
+Node throughput in 20 s: gen-ip054 408 k -> 561 k nodes, neos5 64 k ->
+86 k, mas76 +8 %, lotsize 2x. Bench v17, new defaults against
+`lp_options={'warm_max_updates': 0, 'residual_tol': 0}` in the same run:
+
+| Set (limit) | Solved, new / old | Shifted geomean time, new / old | Mean gap, new / old |
+|---|---|---|---|
+| MIPLIB general (60 s), `general_v12` | 3/24 / 3/24 | 53.9 s / 54.7 s | 0.269 / 0.275 |
+| Kramer N = 50 + MIPLIB sched / pack (120 s), `k50_mip_v17` | 14/28 / 14/28 | 21.8 s / 21.9 s | 0.242 / 0.275 |
+| Kramer N = 100 (120 s), `k100_v11` | 10/18 / 10/18 | 42.9 s / 42.9 s | 1.02e-3 / 1.04e-3 |
+| Kramer N = 20 (60 s), `k20_v16` | 18/18 / 18/18 | 0.35 s / 0.35 s | 0 / 0 |
+
+- **Better:** csched008 gets an incumbent (186, gap 0.081; none before).
+  Smaller gaps on gen-ip054, neos-911970, neos17, 50v-10, bppc4-08 and
+  glass4.
+- **Worse:** timtab1 and mad end with slightly worse incumbents.
+- **Unchanged:** Kramer, whose time is in the root.
+
+Next, in order of measured value (replacing round 9's list):
+1. Retire the Python engine's code paths (round 9's item 2).
+2. Cuts in the tree with local validity and ageing (round 9's item 3).
+3. Probing and cliques sharing presolve's trail (round 9's item 4).
+4. On gen-ip054 the profile is now flat: dual pivots 13 %, propagation
+   12 %, phase 1 8 %. Phase 1 at nodes (a primal start after the dual)
+   is the next LP item to look at.
+
+## Status (2026-11-28, round 9): steps 1-6 done
+
+**The whole solve is C++** (`_ext/mip/solver.hpp`, `_fedmip.solve`), the
+default (`MipOptions.engine = "auto"` = `"cpp"`). Python converts the
+problem and the options, prints the log and builds the `MipResult`.
+The other engines stay selectable (strangler pattern):
+- `engine="tree"`: Python's root with the C++ tree search, which was round 8's default.
+- `engine="python"`: everything in Python, the reference.
+
+| Step | C++ | Mirrors | Checked by |
+|---|---|---|---|
+| 1 search core (+ start-time branching, ported now) | `search.hpp`, `branching.hpp` | `solver.py` `_branch_and_bound_py`, `branching.py` | node and time-branch counts equal to Python's (`test_time_branching_keeps_the_optimum`, both engines) |
+| 2 separators, pool, cut loop, cuts in the tree | `cuts.hpp` (GMI, cover, c-MIR + variable bounds, zero-half, implied integers, `CutPool`), `cliques.hpp`, the loop and `_CutProgress` in `solver.hpp` | `cuts.py`, `cliques.py`, `_root_cuts` | the same cuts in the same order as Python (GMI with ranks through rounds, on network LPs too; cover; cliques; pool), validity by enumeration (`test_mip_cpp_components.py`) |
+| 3 heuristics | `heuristics.hpp` (fix-and-propagate with backjumping, root dives, feasibility pump, RENS / RINS bounds), `scheduling.hpp` (TI and AF list scheduling), RENS / RINS / restarts as recursive `MipSolver` solves | `heuristics.py`, `scheduling.py` | the same points as Python's fix-and-propagate and dives, the same schedules (random TI, Kramer AF / TI) |
+| 4 presolve, postsolve | `presolve.hpp` | `presolve.py` | the same reductions, statistics, reduced model and postsolve stack on random problems and on all 34 MIPLIB bench instances |
+| 5 reformulation, MPS reader | `reformulate.hpp`, `lp_relaxation.hpp` (the LP built as `lp.py` builds it, network form included), `mps.hpp` | `reformulate.py`, `lp.py`, `mps.py` | the same blocks and network form; the same LP objective and point, bit for bit; the same problem from all 240 MIPLIB 2017 benchmark files |
+| 6 Python as a wrapper | `_fedmip.solve`, `MipSolver._solve_cpp` | `MipSolver.solve` | the Gurobi-checked suite in every option variant and all three engines |
+
+Design points:
+- **One LP from root to tree.** The root's `LpRelaxation` (`lp_relaxation.hpp`) is shared with `TreeSearch`. Nothing is exported or rebuilt. The tree counts only its own pivots.
+- **Ports, not rewrites.** Every C++ function names its Python reference and keeps its rules, thresholds, option names, statistics keys and log lines. The engines take the same path on small problems: same cut rounds, cuts added, heuristic hits and tree size (`test_cpp_solve_takes_the_python_path`).
+- **Deliberate deviations, applied to both engines so they stay equal:**
+  - Time branching compares spread, theta and the mass share with a 1e-9 tolerance: ties break by job order, not by summation order.
+  - List scheduling's cost slope is the closed-form least-squares one (`scheduling._slope`), exact on integral costs. `np.polyfit`'s last bit split Smith-ratio ties.
+  - The tree installs touched bounds in column order (`Propagator::drain_touched` sorts them), as a vector install does.
+- **Ties kept in C++ order.** c-MIR's aggregation and clique cuts break ties by column or literal, where Python iterates a set. Their tests check validity and counts, not exact cuts.
+- **The pump's random flips** use `std::mt19937_64`, not numpy's generator.
+- **Cuts in the tree** (`tree_cut_frequency`, C++ only, off by default):
+  - Only globally valid separators run: cover, clique, zero-half and c-MIR over the root domain.
+  - They share the root's pool, so a cut enters the LP once, and the node LP is re-solved with them.
+  - fedlp still appends rows by rebuilding the model, since its logicals are the first m columns and an in-place append would renumber every structural. So appends are rare, at most `tree_cut_max_rows` in all.
+  - A node basis saved before an append gets the new rows' logicals basic, with DSE weight 1 (`LpRelaxation::set_state`).
+  - Cuts are not aged out of the LP: a removal would renumber the rows every stored basis refers to.
+- **The plug-in surface.** `MipOptions.heuristic_callback`, every `callback_frequency` nodes in every engine, gets the node LP point and domain and may return a point to try. Python exceptions in any callback unwind the solve and reach the caller. Ctrl-C is polled.
+- **Python-only:** `schedule_crash`, the primal crash from a schedule (off by default, negative A/B). With it, `engine="auto"` runs `"tree"` and `engine="cpp"` raises.
+
+One-off costs, C++ against Python:
+
+| | Python | C++ |
+|---|---|---|
+| MPS read, TI_N50_M2_R0 (gzip and names included) | 3.1 s | 0.8 s |
+| MPS read, square47 | 23.7 s | 8.5 s |
+| presolve, gfd-schedulen180f7d50m30k18 | 21.4 s | 0.45 s |
+| presolve, lectsched-5-obj | 1.0 s | 0.05 s |
+
+Benches (round 9: v15 labels). Every run pits the full C++ solve
+(`fedmip`) against round 8's Python root plus C++ tree
+(`fedmip[engine='tree']`) in the same run, on six pinned cores, so both
+share one machine load:
+
+| Set (limit) | Solved, C++ | Solved, tree | Shifted geomean time, C++ | Shifted geomean time, tree | Mean gap, C++ | Mean gap, tree |
+|---|---|---|---|---|---|---|
+| Kramer N = 20 (60 s), `k20_v14` | 18/18 | 18/18 | 0.35 s | 0.74 s | 0 | 3.1e-6 |
+| Kramer N = 50 + MIPLIB sched / pack (120 s), `k50_mip_v15` | 14/28 | 14/28 | 21.7 s | 26.1 s | 0.275 | 0.294 |
+| Kramer N = 100 (120 s), `k100_v9` | 10/18 | 10/18 | 41.4 s | 53.1 s | 1.04e-3 | 1.22e-3 |
+| MIPLIB general (60 s), `general_v10` | 3/24 | 3/24 | 54.3 s | 55.3 s | 0.274 | 0.300 |
+
+Where the time goes now that the root is C++: on Kramer it is the MPS
+read, presolve and the root phases (TI_N50_M2_R9 9 s → 4 s, TI_N50_M5_R4
+33 s → 21 s). New incumbents:
+- nursesched-sprint02: 101, where the Python root found none;
+- timtab1: 1.14e6, where the Python root found none;
+- glass4: gap 0.58 against 0.74.
+
+Worse: lotsize, mik-250-20-75-4 and sp150x300d end with somewhat larger gaps (root tie-breaks and timing).
+
+Cuts in the tree (`fedmip[tree_cut_frequency=10]`, general): mixed, so off by default.
+- Better: 50v-10, binkar10_1, neos-911970, pg5_34.
+- Worse: sp150x300d, gen-ip054, mad, glass4 against the C++ default.
+
+**Next, in order of measured value:**
+1. *fedlp: restore a basis without refactorising.* Done in round 10 (above).
+2. Retire the Python engine's code paths once the benches have shown no
+   regression for a while: `solver.py`'s root, `branching.py` and the
+   Python separators become references in the tests only. Keep the Python
+   propagator, presolve and cuts as test oracles.
+3. Cuts in the tree with local validity (GMI from node LPs) and ageing.
+   These need fedlp rows that can be appended and removed without
+   renumbering, or bases mapped across removals.
+4. Probing and clique extraction sharing one trail with presolve (the
+   plan's step 4 note); the presolve's probing has its own propagator today.
+
+## Round 8 (2026-11-27): the tree search
+
+**Step 1 is done**: the tree search is C++ (`_ext/mip/search.hpp`,
+`_fedmip.TreeSearch`), the default (`MipOptions.engine = "auto"`); the
+Python loop stays as the reference (`engine="python"`) and is what
+`time_branching=True` still uses (not ported).
+
+| Component | File | Mirrors |
+|---|---|---|
+| fedlp façade without Python (`fedlp::Solver`, `ModelData` export / rebuild, `set_option` by name) | `_ext/lp/solver.hpp` | `_fedlp.Solver` (now a thin numpy wrapper over it) |
+| `MipModel`: CSR, bounds, feasibility (`MipProblem.is_feasible`), locks | `_ext/mip/model.hpp` | `problem.py` |
+| `LpRelaxation`: problem column ids, free-column split, bounds installed only when changed, compact bases (statuses + basic DSE weights), reduced costs | `_ext/mip/lp_relaxation.hpp` | `lp.py` (the parts the tree uses) |
+| `Pseudocosts`, `select_branch` (reliability, strong branching, lookahead) | `_ext/mip/branching.hpp` | `branching.py` |
+| simple rounding, guided dive, continuous completion; `sync_lp` | `_ext/mip/heuristics.hpp` | `heuristics.py` |
+| `TreeSearch`: best-bound queue with plunging, path segments, domains on the trail, reduced-cost fixing (root and node), restarts, conflicts, LP-failure splits, stats/timers, callbacks | `_ext/mip/search.hpp` | `solver.py` `_branch_and_bound_py` |
+| zero-half separator (GF(2) on 64-bit words) | `_ext/mip/cuts.hpp` | `cuts.zerohalf_cuts` (step 2, first separator) |
+
+Design points:
+- The search owns a second fedlp instance, rebuilt from the root LP's
+  `export_model()` (cuts included) with the root basis and DSE weights: no
+  object crosses the two extension modules, and `FEDLP_DIR` variants load
+  both from one build (`mip/_native.py`).
+- A node is a path segment (its bounds) with a shared pointer to its
+  parent's; activation undoes the propagator's trail to the deepest shared
+  segment and applies the rest, and the LP takes only the columns the trail
+  touched (`Propagator::drain_touched`). Rare events that reset the
+  propagator (reduced-cost fixing at an incumbent, a dive after one) mark
+  the trail's base invalid and the next activation rebuilds from the root.
+- Node reduced-cost fixing (new, `node_rc_fixing`, off by default): the
+  bounds a node LP's reduced costs imply under the cutoff form a segment
+  both children share (applied once on the trail). They are marked
+  derived: conflict analysis uses decisions only, so nogoods stay globally
+  valid. A/B (`general_v9`, `k50_v14`): mixed - mas76 optimal in 36 s
+  against 56 s, mik-250-20-75-4 gap 1.1e-3 against 6.0e-3, pg5_34 better;
+  gen-ip002, gen-ip054, mas74 worse; Kramer neutral.
+- Sub-MIPs (RENS, RINS) inherit `engine`.
+- Python callbacks (RINS, list scheduling, the progress log) run with the
+  GIL taken inside the callback; solutions they find go through
+  `try_solution`; an exception in one unwinds the search and reaches the
+  caller; Ctrl-C is polled every 0.25 s.
+
+Benches (v13, C++ search; HiGHS / Gurobi rows from v12): MIPLIB general
+3/24 (v12: 2/24; mas76 now solved), Kramer N = 50 + MIPLIB 14/28 as before
+(Kramer is LP-bound: the search changes nothing there). The v13 Kramer
+times read ~25 % slower than v12 also on 0-node instances, where the search
+never runs; an idle A/B of the old and new `_fedlp` builds gave identical
+times (TI_N50_M10_R9 1.6-1.7 s, TI_N50_M5_R9 2.5 s both), so that was
+machine load during the run, not the binding refactor.
+
+Zero-half in C++ (`cuts.hpp`, an exact port: `test_zerohalf_native_matches_python`
+checks the same cuts in the same order): TI_N50_M5_R4 6.09 -> 0.50 s,
+TI_N50_M2_R4 5.77 -> 0.53 s, AF_N50_M2_R4 1.54 -> 0.16 s per root; the
+time-budgeted cut loop spends the savings on more rounds.
+
+Measured (60 s, MIPLIB general, one thread; nodes in the tree):
+
+| Instance | Python search | C++ search |
+|---|---|---|
+| gen-ip054 | 43,929 | 1,145,152 |
+| gen-ip002 | 43,238 | 599,739 |
+| mas76 | 45,724 (gap 1.6 %) | 650,893 (optimal, 56 s) |
+| mas74 | 37,500 | 372,086 |
+| neos5 | 35,757 | 164,150 |
+
+perf on gen-ip054 (C++ search): the search's own code (`search`,
+`activate`, `apply`, allocation) is ~3 % of the cycles; fedlp is the rest,
+and 29 % is `DenseInverse::factorize`: every basis restore refactorises
+(non-plunge nodes, twice per strong-branching candidate, after dives). On
+lotsize strong branching takes 34 s of 60 at 1,385 nodes for that reason,
+and on neos859080 / neos17 / bppc4-08 the node LP is the bound now
+(bppc4-08 1.4x the nodes, not the 3x hoped for).
+
+**Next at round 8** (2, 3 done in round 9):
+1. *fedlp: restore a basis without refactorising* - keep a clone of the
+   factor (`BasisFactor::clone`, `head_` order) with the strong-branching
+   and dive snapshots, rebuild x_B, y, d from it (O(nnz)); node bases stay
+   status-only (a dense inverse is m^2 doubles). Expected: most of
+   branching's time on lotsize-like models, a third of gen-ip054's.
+2. Step 2 continued: GMI (tableau rows from `fedlp::Solver::tableau_row`),
+   c-MIR, covers, cliques and the pool in C++; then cuts in the tree, which
+   needs fedlp to append rows without rebuilding the model (today
+   `add_rows` rebuilds it around the basis: O(nnz) per call).
+3. Time branching in C++ (the only Python-only tree feature).
+4. Steps 3-6 as below.
+
+## Order (each step measurable on its own, the suite as oracle)
+
+1. **Search core** (largest lever on small LPs): node queue, domain
+   rebuild on the trail, LP bound install and warm start (bases + DSE
+   weights), pseudocost/reliability branching, simple rounding, node-level
+   reduced-cost fixing; Python heuristics and separators called back at
+   their frequencies. Expected: node overhead 0.5 ms -> < 50 us
+   (bppc4-08 ~3x the nodes per second). Risk: callback design; keep the
+   Python search as a fallback switch until parity.
+2. **Separators and the cut loop**: GMI (tableau rows already come from
+   fedlp), zero-half (GF(2) elimination on 64-bit words instead of Python
+   ints), c-MIR with aggregation and variable bounds, cover, clique; the
+   `_CutProgress` controller; a pool with ageing so cuts can be separated
+   in the tree too (step 1 makes that affordable).
+3. **Heuristics**: fix-and-propagate with backjumping and dives on the
+   trail (already C++ propagation), RENS/RINS as recursive solves of the C++
+   search, list scheduling (interval and arc-flow) ported as is.
+4. **Presolve and postsolve**: the reductions in `presolve.py` on the C++
+   Model, the postsolve stack; probing and clique extraction share the
+   Domain.
+5. **Reformulation, structure detection, MPS reader**: one-off costs (the
+   MPS read is 2.4 s against HiGHS's 1.1 s on TI_N50_M2_R0).
+6. **Python as a wrapper**: `solve()` builds the C++ Model from numpy /
+   scipy (no copies where pybind11 can view), sets options, runs, returns
+   MipResult; `fedhpc.mip.*` modules become thin shims or are retired.
+
+## Rules for the migration
+
+- Strangler pattern: the Python path stays selectable (`engine="python"`)
+  until the C++ one matches it on the suite and the benches (k20, k50_mip,
+  k100, general), then is removed.
+- Determinism: work limits, not wall-clock budgets, inside components
+  (zero-half and the schedule search already do this).
+- One build: the CMake target `_fedmip` compiles the whole library with
+  fedlp's headers; `scripts/profile.py build` keeps the timer / perf /
+  native variants.
+- Tests port with the code: the enumeration-based validity tests (cuts,
+  cliques, propagation, presolve) call the C++ components through the
+  module, the Gurobi-checked end-to-end tests stay as they are.

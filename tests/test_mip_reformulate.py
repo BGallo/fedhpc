@@ -17,10 +17,7 @@ import scipy.sparse as sp
 from fedhpc.mip.problem import INF, MipProblem
 from fedhpc.mip.reformulate import detect_interval_blocks, network_form
 
-try:
-    from fedhpc import _fedlp
-except ImportError:  # extension not built
-    _fedlp = None
+from fedhpc.mip._native import _fedlp
 
 needs_lp = pytest.mark.skipif(_fedlp is None, reason="_fedlp extension not built")
 NET = dict(min_len=4, max_ratio=1.5)     # small instances: reformulate regardless of gain
@@ -188,3 +185,31 @@ def test_list_schedules_are_feasible_ti_and_af(seed):
     if machines == nj:                    # every job on its own machine always fits
         assert x is not None
     assert detect_flow_structure(P) is None
+
+
+@needs_lp
+@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("presolve", [False, True])
+def test_time_branching_keeps_the_optimum(seed, presolve):
+    """Start-time branching on TI (job rows >= 1, capacity rows <=): the
+    optimum equals the best one-start schedule, found by enumeration, and
+    the C++ search takes the Python one's tree (same nodes, same time
+    branches)."""
+    from fedhpc.mip import solve
+    rng = random.Random(800 + seed)
+    nj = rng.randint(3, 4)
+    P, cols = ti_problem(rng, nj, rng.randint(14, 18), 2, ge_jobs=True)
+    pts = list(schedules(P, cols, nj))
+    runs = {eng: solve(P, time_limit=30, verbose=False, heuristics=False, cut_rounds=0, restart=False,
+                       rc_fixing=False, time_branching=True, time_branch_min_spread=0.0, network_lp=NET,
+                       presolve=presolve, engine=eng) for eng in ("python", "cpp")}
+    for r in runs.values():
+        if not pts:
+            assert r.status == "infeasible"
+            continue
+        assert r.status == "optimal"
+        assert r.objective == pytest.approx(min(P.c @ p for p in pts))
+        assert P.is_feasible(r.x)
+    a, b = runs["python"], runs["cpp"]
+    assert a.nodes == b.nodes
+    assert a.stats.get("time_branches", 0) == b.stats.get("time_branches", 0)

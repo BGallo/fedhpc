@@ -114,7 +114,10 @@ def gomory_cuts(lp: LpRelaxation, P: MipProblem, x: np.ndarray, par: CutParams,
     rows are what the model's own rows are not (arc-flow: 27 k entries
     against 800-entry job rows), while on a 150-column knapsack a full-width
     cut is normal. Rank: cuts from rows mixing in cuts of rank >=
-    gomory_max_rank are skipped (numerics degrade with rank)."""
+    gomory_max_rank are skipped (numerics degrade with rank). The rows come
+    from a fresh factor (LpRelaxation.refresh_factor), as in cuts.hpp."""
+    if not lp.refresh_factor():
+        return []
     heads = lp.basic_heads()
     integer = P.integer if impint is None else impint
     hv = heads[(heads >= 0) & (heads < P.n)]
@@ -647,7 +650,7 @@ def implied_integers(P: MipProblem, rounds: int = 5) -> np.ndarray:
 # ------------------------------------------------------------- zero-half
 def zerohalf_cuts(P: MipProblem, x: np.ndarray, lb: np.ndarray, ub: np.ndarray, par: CutParams,
                   impint: np.ndarray | None = None, max_rows: int = 4000, max_cols: int = 4000,
-                  deadline: float = np.inf, max_work: int = 2_000_000) -> list[Cut]:
+                  deadline: float = np.inf, max_work: int = 2_000_000, native: bool = True) -> list[Cut]:
     """{0, 1/2}-Chvatal-Gomory cuts (Caprara & Fischetti 1996) by Gaussian
     elimination over GF(2) (Koster, Zymolka & Kutschka 2009).
 
@@ -665,8 +668,20 @@ def zerohalf_cuts(P: MipProblem, x: np.ndarray, lb: np.ndarray, ub: np.ndarray, 
     XOR of the pivot row - least slack - into the others holding it); after
     every elimination, rows of odd parity and weight < 1 give cuts.
     ``max_work`` (row visits) bounds the elimination deterministically; the
-    deadline is only a safety net."""
+    deadline is only a safety net. ``native``: the C++ port
+    (``_ext/mip/cuts.hpp``, same cuts in the same order) when built; this
+    function is its reference."""
     impint = P.integer if impint is None else impint
+    if native:
+        from ._native import _fedmip
+        if _fedmip is not None and hasattr(_fedmip, "zerohalf_cuts"):
+            A = P.A
+            raw = _fedmip.zerohalf_cuts(A.indptr, A.indices, A.data, P.row_lo, P.row_hi, impint.astype(np.int8),
+                                        np.asarray(x, float), np.asarray(lb, float), np.asarray(ub, float),
+                                        par.max_dynamism, par.tiny, par.rhs_relax, par.min_efficacy,
+                                        int(max_rows), int(max_cols), int(max_work), 200,
+                                        float(min(deadline - time.perf_counter(), 1e9)))
+            return [Cut(c, k, r, "zerohalf") for c, k, r in raw]
     A = P.A
     act = A @ x
     use_up = np.isfinite(ub) & (~np.isfinite(lb) | (ub - x < x - lb))
@@ -695,7 +710,7 @@ def zerohalf_cuts(P: MipProblem, x: np.ndarray, lb: np.ndarray, ub: np.ndarray, 
     bnd_v = np.where(use_up, ub, lb)
     fr = np.nonzero(y > 1e-9)[0]
     if len(fr) > max_cols:
-        fr = fr[np.argsort(-y[fr])[:max_cols]]
+        fr = fr[np.argsort(-y[fr], kind="stable")[:max_cols]]
     pos = np.full(P.n, -1, np.int64)
     pos[fr] = np.arange(len(fr))
     rows = []      # [colbits, parity, slack, rowbits]
@@ -735,7 +750,7 @@ def zerohalf_cuts(P: MipProblem, x: np.ndarray, lb: np.ndarray, ub: np.ndarray, 
     for r in active:
         if r[1] == 1 and r[0] == 0:
             emit(r)
-    order = np.argsort(-yw)
+    order = np.argsort(-yw, kind="stable")
     work = 0
     for c in order.tolist():
         work += len(active)

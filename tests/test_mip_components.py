@@ -15,10 +15,7 @@ import scipy.sparse as sp
 from fedhpc.mip.mps import parse_mps
 from fedhpc.mip.problem import INF, MipProblem
 
-try:
-    from fedhpc import _fedlp
-except ImportError:  # extension not built
-    _fedlp = None
+from fedhpc.mip._native import _fedlp
 
 needs_lp = pytest.mark.skipif(_fedlp is None, reason="_fedlp extension not built")
 
@@ -541,3 +538,36 @@ def test_clique_cuts_valid_and_violated(seed):
         if not cuts:
             break
         lp.add_rows([(c.cols, c.coef, c.rhs, INF) for c in cuts])
+
+
+@needs_lp
+@pytest.mark.parametrize("seed", range(40))
+def test_zerohalf_native_matches_python(seed):
+    """The C++ zero-half separator (cuts.hpp) is the Python one's port: the
+    same cuts, in the same order, through rounds of cuts."""
+    from fedhpc.mip.cuts import CutParams, zerohalf_cuts
+    from fedhpc.mip.lp import OPTIMAL, LpRelaxation
+    from fedhpc.mip._native import _fedmip
+    if _fedmip is None or not hasattr(_fedmip, "zerohalf_cuts"):
+        pytest.skip("_fedmip without zero-half")
+    rng = random.Random(8800 + seed)
+    P, _ = random_ip(rng, rng.randint(4, 14), rng.randint(4, 20), box=rng.choice([1, 2, 4]),
+                     mixed=seed % 3 == 0)
+    lp = LpRelaxation(P)
+    par = CutParams(min_efficacy=1e-7)
+    for _round in range(4):
+        if lp.solve() != OPTIMAL:
+            break
+        x = lp.x()
+        kw = dict(max_cols=rng.choice([3, 4000]), max_rows=rng.choice([5, 4000]))
+        a = zerohalf_cuts(P, x, P.lb, P.ub, par, native=False, **kw)
+        b = zerohalf_cuts(P, x, P.lb, P.ub, par, native=True, **kw)
+        assert len(a) == len(b)
+        for ca, cb in zip(a, b):
+            np.testing.assert_array_equal(np.sort(ca.cols), np.sort(cb.cols))
+            oa, ob = np.argsort(ca.cols), np.argsort(cb.cols)
+            np.testing.assert_allclose(ca.coef[oa], cb.coef[ob], atol=1e-12)
+            assert cb.rhs == pytest.approx(ca.rhs, abs=1e-9)
+        if not a:
+            break
+        lp.add_rows([(c.cols, c.coef, c.rhs, INF) for c in a])

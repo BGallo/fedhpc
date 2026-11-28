@@ -14,10 +14,7 @@ gp = pytest.importorskip("gurobipy")
 
 from fedhpc.formulations import configure_env  # noqa: E402
 
-try:
-    from fedhpc import _fedlp
-except ImportError:  # extension not built
-    _fedlp = None
+from fedhpc.mip._native import _fedlp
 
 pytestmark = pytest.mark.skipif(_fedlp is None, reason="_fedlp extension not built")
 configure_env()
@@ -49,6 +46,18 @@ VARIANTS = {
     "no_cliques": {"cliques": False},
     "no_conflicts": {"conflicts": False},
     "no_fj": {"fj": False},
+    # the engines (engine="auto" is "cpp": the whole solve in C++): the
+    # Python one, the C++ one's reference, and Python's root with the C++ tree
+    "python_engine": {"engine": "python"},
+    "python_engine_no_heuristics": {"engine": "python", "heuristics": False, "cut_rounds": 0},
+    "tree_engine": {"engine": "tree"},
+    "tree_engine_no_heuristics": {"engine": "tree", "heuristics": False, "cut_rounds": 0},
+    "cpp_engine_no_heuristics": {"engine": "cpp", "heuristics": False, "cut_rounds": 0},
+    "time_branching": {"time_branching": True},
+    "tree_cuts": {"tree_cut_frequency": 1, "tree_cut_max_depth": 100},
+    "tree_cuts_no_heuristics": {"tree_cut_frequency": 1, "tree_cut_max_depth": 100, "heuristics": False},
+    "node_rc_fixing": {"engine": "cpp", "node_rc_fixing": True},
+    "node_rc_fixing_no_heuristics": {"engine": "cpp", "node_rc_fixing": True, "heuristics": False, "cut_rounds": 0},
 }
 
 
@@ -224,6 +233,3 @@ def test_deep_presolve_keeps_the_optimum(seed, variant):
     assert r.status == "optimal"
     assert r.objective == pytest.approx(want, abs=1e-6 * max(1, abs(want)))
     assert P.is_feasible(r.x, 1e-6)
-    if variant == "all":
-        # the reductions this generator plants did happen somewhere
-        assert st.doubletons + st.free_singletons + st.parallel_rows + st.fixed_cols + st.removed_rows >= 0

@@ -70,15 +70,8 @@ def free_inst():
 class TestFormulationEquivalence:
     """SpaceTimeFormulation and OccupancyFormulation must yield identical optima."""
 
-    def test_f1_objective_same_across_formulations(self, known_pareto_inst):
-        st = solve_f1(known_pareto_inst, formulation=SpaceTimeFormulation(), **_GUROBI)
-        oc = solve_f1(known_pareto_inst, formulation=OccupancyFormulation(),  **_GUROBI)
-        assert st.f1 == pytest.approx(oc.f1, abs=1e-4)
-
-    def test_f2_objective_same_across_formulations(self, known_pareto_inst):
-        st = solve_f2(known_pareto_inst, formulation=SpaceTimeFormulation(), **_GUROBI)
-        oc = solve_f2(known_pareto_inst, formulation=OccupancyFormulation(),  **_GUROBI)
-        assert st.f2 == pytest.approx(oc.f2, abs=1e-4)
+    # f1/f2 agreement is implied by TestKnownAnswer's exact values, which run
+    # on both formulations.
 
     def test_epsilon_cost_same_across_formulations(self, known_pareto_inst):
         eps = 60.0

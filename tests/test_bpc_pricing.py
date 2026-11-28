@@ -21,6 +21,9 @@ configure_env()
 pytestmark = pytest.mark.skipif(bpc._bpcprice is None, reason="_bpcprice extension not built")
 
 _TRAPS = sorted(TRAP_INSTANCES)
+# random dual draws per test against the Python reference DP, which is slow
+# on trap_medium (5-40 s per test at 6 draws)
+_DRAWS = {"trap_small": 6, "trap_medium": 2}
 ELEM = bpc.PricingOptions(ng_size=None, cols_per_type=50)
 
 
@@ -59,7 +62,7 @@ def test_elementary_pricer_matches_python_dp(name, w, branching):
     inst = TRAP_INSTANCES[name]()
     prep = bpc._prepare(inst)
     rng = random.Random(zlib.crc32(repr((name, w, branching)).encode()))
-    for _ in range(6):
+    for _ in range(_DRAWS[name]):
         d = _random_duals(prep, rng, *w)
         fb, pin, dif, same = _random_branching(prep, rng) if branching else (frozenset(), {}, frozenset(), frozenset())
         pricing = bpc._NodePricing(prep, ELEM, fb, pin, dif, same)

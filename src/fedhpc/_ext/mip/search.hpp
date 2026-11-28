@@ -1,0 +1,906 @@
+// fedmip's tree search: branch and bound over fedlp after the root, the C++
+// side of MipSolver._branch_and_bound (fedhpc/mip/solver.py), which stays
+// the reference (MipOptions.engine = "python").
+//
+// Nodes are taken by best bound (ties: deepest, then oldest), plunging
+// into a child while its bound stays within plunge_gap of the best one. A
+// node is a path segment - its branching bounds - with a shared pointer to
+// its parent's segment, so children cost O(1) and a path is never copied.
+// Domains live on the propagator's trail: activating a node undoes to the
+// deepest segment it shares with the domain the propagator holds and
+// applies the rest, one change() per segment (a plunge child applies only
+// its own bound). The root domain is the trail's base; reduced-cost fixing
+// at a new incumbent tightens it, propagates and commits it as the new
+// base. The LP mirrors the propagator through the columns the trail
+// touched, so installing a node costs O(changes), not O(n).
+//
+// Per node: simple rounding; Python heuristics (RINS, list scheduling)
+// through callbacks at their frequencies; a guided dive within its pivot
+// budget; reliability branching with strong branching within its budget.
+// Propagation-infeasible nodes give conflict nogoods (deletion filter)
+// batched into the propagator. A node whose LP fails numerically is split
+// on its widest open integer column with its parent's bound.
+//
+// The search never holds the GIL: callbacks are plain std::functions and
+// the binding acquires it inside them.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "branching.hpp"
+#include "heuristics.hpp"
+#include "lp_relaxation.hpp"
+#include "model.hpp"
+#include "propagate.hpp"
+
+namespace fedmip {
+
+// SearchOptions' fields, for option dictionaries: X(type, name)
+#define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
+    X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
+    X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(bool, heuristics)      \
+    X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
+    X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
+    X(long long, strong_iteration_limit) X(double, strong_budget_ratio)                                 \
+    X(long long, strong_budget_start) X(double, plunge_gap) X(long long, max_stored_bases)              \
+    X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
+    X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
+    X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
+    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows)
+
+struct SearchOptions {
+    double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
+    double elapsed0 = 0.0;           // seconds the solve had used when the search started
+    long long node_limit = 1000000000LL;
+    double gap_rel = 1e-4, gap_abs = 1e-6;
+    double int_tol = 1e-6, feas_tol = 1e-6;
+    bool int_obj = false;            // integer costs on integer columns only: bounds round up
+    bool heuristics = true;
+    int dive_frequency = 25;
+    double dive_budget_ratio = 0.1;
+    long long dive_budget_start = 5000;
+    int rins_frequency = 0;          // 0: no RINS callback
+    int schedule_frequency = 0;      // 0: no list-scheduling callback
+    int reliability = 4;
+    int strong_candidates = 6;
+    long long strong_iteration_limit = 100;
+    double strong_budget_ratio = 0.5;
+    long long strong_budget_start = 20000;
+    double plunge_gap = 0.02;
+    long long max_stored_bases = 4000;
+    bool conflicts = true;
+    int conflict_max_depth = 40, conflict_max_size = 12, conflict_batch = 25;
+    bool rc_fixing = true;
+    // reduced-cost fixing from every node LP, for its subtree (integer
+    // columns; an incumbent needed). Off: mixed A/B (general_v9, k50_v14)
+    bool node_rc_fixing = false;
+    bool restart = true;
+    double restart_min_fixed = 0.3;
+    long long restart_tree_nodes = 500;
+    bool verbose = false;
+    double log_interval = 5.0;
+    long long iterations0 = 0;       // LP pivots before the search (the root's), for the budgets
+    double time_branch_min_spread = 0.1;   // (with set_time_branching)
+    int user_frequency = 0;                // nodes between "user" heuristic callbacks (0: never)
+    // cuts in the tree (with Callbacks::separate): every tree_cut_frequency
+    // nodes (0: never) at depth <= tree_cut_max_depth, until the LP holds
+    // tree_cut_max_rows of them; the node LP is re-solved with them
+    int tree_cut_frequency = 0;
+    int tree_cut_max_depth = 10;
+    long long tree_cut_max_rows = 1000;
+};
+
+// Start-time branching's jobs (MipSolver._time_branch_setup): per job its
+// columns (CSR: start[k] .. start[k+1] in cols), per column the block row
+// its run starts at. A job whose LP assignment is spread is split at its LP
+// mean start theta: one child forbids the starts after theta, the other
+// those at or before it.
+struct TimeBranching {
+    std::vector<int> job_start, job_cols;
+    std::vector<double> start;   // per problem column
+    int jobs() const { return job_start.empty() ? 0 : (int)job_start.size() - 1; }
+};
+
+inline bool set_option(SearchOptions& o, const std::string& name, double v) {
+#define FEDMIP_SET(T, f)         \
+    if (name == #f) {            \
+        o.f = static_cast<T>(v); \
+        return true;             \
+    }
+    FEDMIP_SEARCH_OPTION_FIELDS(FEDMIP_SET)
+#undef FEDMIP_SET
+    return false;
+}
+
+struct SearchStats {
+    long long nodes = 0, pruned_nodes = 0, infeasible_nodes = 0, strong_branches = 0;
+    long long strong_iterations = 0, dive_iterations = 0, lp_failures = 0;
+    long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
+    long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
+    long long time_branches = 0;
+    long long tree_cuts = 0, tree_cut_calls = 0;   // rows added in the tree, separation calls
+    double strong_seconds = 0.0;
+    // phase -> (seconds, LP pivots)
+    std::map<std::string, std::pair<double, long long>> time;
+    std::map<std::string, long long> solutions;   // accepted incumbents by source
+};
+
+struct SearchResult {
+    std::string status;   // optimal, time_limit, node_limit, infeasible, restart
+    double bound;         // minimisation form
+};
+
+struct Callbacks {
+    // a new incumbent (the search has taken it and fixed by reduced cost)
+    std::function<void(const std::vector<double>& x, double obj, const std::string& source)> incumbent;
+    // kind "rins", "schedule" or "user" at their frequencies; may call try_solution
+    std::function<void(const char* kind, long long nodes, const std::vector<double>& x,
+                       const std::vector<double>& lb, const std::vector<double>& ub)>
+        heuristic;
+    std::function<void(const std::string& msg)> log;
+    std::function<void()> poll;   // every ~0.25 s; may throw to abort (signals)
+    // globally valid cuts at the node LP point x (rows to append), for the
+    // cuts in the tree; may return none
+    std::function<std::vector<LpRow>(const std::vector<double>& x)> separate;
+};
+
+// root reduced costs for reduced-cost fixing (MipSolver._save_root_duals)
+struct RootDuals {
+    std::vector<double> d, lb, ub;   // reduced costs and the bounds they were taken at
+    std::vector<char> status;        // fedlp status of each problem column: 0 basic, 1 at lb, 2 at ub
+    std::vector<char> free;          // split free columns (never fixed)
+    double z = 0.0;                  // the root LP's value
+};
+
+class TreeSearch {
+public:
+    // the LP rebuilt from another solver's export (the root ran in Python)
+    TreeSearch(MipModel model, Propagator prop, const fedlp::ModelData& lp, std::vector<int> neg_id,
+               SearchOptions opt)
+        : TreeSearch(std::move(model), std::move(prop), nullptr, opt) {
+        lpp_ = std::make_shared<LpRelaxation>(lp, P_.n, std::move(neg_id), P_.offset);
+        lp0_ = lpp_->iterations();
+    }
+    // the root's own LP, shared (C++ solves: no rebuild)
+    TreeSearch(MipModel model, Propagator prop, std::shared_ptr<LpRelaxation> lp, SearchOptions opt)
+        : P_(std::move(model)), prop_(std::move(prop)), lpp_(std::move(lp)), opt_(opt), pc_(P_.n, opt.reliability) {
+        if (prop_.cols() != P_.n) throw std::invalid_argument("propagator and model sizes differ");
+        if (lpp_) lp0_ = lpp_->iterations();
+        P_.locks(down_locks_, up_locks_);
+        n_int_ = (long long)P_.int_idx.size();
+        start_ = Clock::now();
+        deadline_ = start_ + std::chrono::duration_cast<Clock::duration>(
+                                 std::chrono::duration<double>(std::max(0.0, opt.time_limit - opt.elapsed0)));
+        root_lb_ = P_.lb, root_ub_ = P_.ub;
+    }
+
+    fedlp::Options& lp_options() { return lp().options(); }
+    void set_root_domain(std::vector<double> lb, std::vector<double> ub) {
+        if ((int)lb.size() != P_.n || (int)ub.size() != P_.n) throw std::invalid_argument("domain size");
+        root_lb_ = std::move(lb), root_ub_ = std::move(ub);
+        prop_base_ok_ = false;
+    }
+    bool set_lp_state(const LpState& s) { return lp().set_state(s); }
+    void set_incumbent(std::vector<double> x, double obj) { inc_ = std::move(x), inc_obj_ = obj; }
+    void set_cutoff(double obj) { inc_obj_ = std::min(inc_obj_, obj); }
+    void set_time_branching(TimeBranching tb) {
+        if (tb.jobs() > 0 && ((int)tb.start.size() != P_.n || tb.job_start[0] != 0 ||
+                              tb.job_start.back() != (int)tb.job_cols.size()))
+            throw std::invalid_argument("time branching structure");
+        for (int j : tb.job_cols)
+            if (j < 0 || j >= P_.n) throw std::out_of_range("time branching column");
+        tb_ = std::move(tb);
+    }
+    void set_root_duals(RootDuals rd, long long fixed_before_rc) {
+        rc_ = std::move(rd), have_rc_ = true, fixed_before_rc_ = fixed_before_rc;
+    }
+
+    const std::vector<double>& root_lb() const { return root_lb_; }
+    const std::vector<double>& root_ub() const { return root_ub_; }
+    const std::vector<double>& incumbent() const { return inc_; }
+    double incumbent_value() const { return inc_obj_; }
+    const SearchStats& stats() const { return stats_; }
+    // the search's own LP pivots and seconds (a shared LP's earlier ones excluded)
+    long long lp_iterations() const { return lpp_->iterations() - lp0_; }
+    double lp_seconds() const { return lpp_->seconds() - lps0_; }
+    double elapsed() const { return opt_.elapsed0 + secs(Clock::now() - start_); }
+
+    // MipSolver._try: x rounded on the integers and clipped to the bounds;
+    // taken when feasible and strictly better
+    bool try_solution(const std::vector<double>& x, const std::string& source) {
+        if ((int)x.size() != P_.n) return false;
+        std::vector<double> y(x);
+        for (int j : P_.int_idx) y[j] = std::nearbyint(y[j]);
+        for (int j = 0; j < P_.n; ++j) y[j] = std::min(std::max(y[j], P_.lb[j]), P_.ub[j]);
+        if (!P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol)) return false;
+        const double v = P_.objective(y.data());
+        if (!(v < inc_obj_ - 1e-9)) return false;
+        inc_obj_ = v, inc_ = std::move(y);
+        ++stats_.solutions[source];
+        if (cb_.incumbent) cb_.incumbent(inc_, inc_obj_, source);
+        rc_fix();
+        return true;
+    }
+
+    SearchResult run(double root_obj, Callbacks cb) {
+        lp0_ = lpp_->iterations(), lps0_ = lpp_->seconds();
+        cb_ = std::move(cb);
+        struct Reset {   // the callbacks hold Python objects: never past run()
+            Callbacks& c;
+            ~Reset() { c = Callbacks(); }
+        } reset{cb_};
+        return search(root_obj);
+    }
+
+private:
+    struct BoundChange {
+        int j;
+        bool up;               // x_j >= v (else x_j <= v)
+        double v;
+        bool derived = false;  // implied by the LP and the cutoff (node reduced-cost fixing), not a decision
+    };
+    struct PathSeg {
+        std::shared_ptr<const PathSeg> parent;
+        std::vector<BoundChange> changes;
+    };
+    using SegPtr = std::shared_ptr<const PathSeg>;
+    struct Node {
+        double bound;
+        int depth;
+        long long seq;
+        SegPtr path;                          // null: the root
+        std::shared_ptr<const LpState> basis;
+        int branch_j = -1;                    // the branching that made it (pseudocost update)
+        bool branch_up = false;
+        double branch_change = 0.0;
+        double parent_obj = -INFINITY;
+    };
+    struct Later {   // heap order: the best node on top
+        bool operator()(const Node& a, const Node& b) const {
+            if (a.bound != b.bound) return a.bound > b.bound;
+            if (a.depth != b.depth) return a.depth < b.depth;
+            return a.seq > b.seq;
+        }
+    };
+
+    MipModel P_;
+    Propagator prop_;
+    std::shared_ptr<LpRelaxation> lpp_;
+    long long lp0_ = 0;     // lpp_'s pivots and seconds when the search started
+    double lps0_ = 0.0;
+    SearchOptions opt_;
+    Pseudocosts pc_;
+    Callbacks cb_;
+    SearchStats stats_;
+    std::vector<int> down_locks_, up_locks_;
+    long long n_int_ = 0;
+    Clock::time_point start_, deadline_, last_log_{}, last_poll_{};
+
+    std::vector<double> root_lb_, root_ub_;
+    std::vector<double> inc_;
+    double inc_obj_ = INFINITY;
+    RootDuals rc_;
+    bool have_rc_ = false, rc_closed_ = false;
+    long long fixed_before_rc_ = 0;
+    double lost_bound_ = INFINITY;
+
+    // the propagator: level 0 is the root domain when prop_base_ok_, and
+    // the segments of stack_ are applied above it (each from its level)
+    bool prop_base_ok_ = false;
+    std::vector<std::pair<SegPtr, size_t>> stack_;
+    bool prop_holds_node_ = false;
+
+    TimeBranching tb_;
+
+    std::set<std::vector<std::pair<int, int>>> conflict_keys_;
+    std::vector<std::vector<BoundChange>> conflicts_pending_;
+
+    static double secs(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
+    LpRelaxation& lp() const { return *lpp_; }
+
+    struct Timer {   // seconds and pivots under stats_.time[key]
+        TreeSearch& s;
+        const char* key;
+        Clock::time_point t0;
+        long long it0;
+        Timer(TreeSearch& s_, const char* k) : s(s_), key(k), t0(Clock::now()), it0(s_.lp().iterations()) {}
+        ~Timer() {
+            auto& e = s.stats_.time[key];
+            e.first += secs(Clock::now() - t0), e.second += s.lp().iterations() - it0;
+        }
+    };
+
+    // ------------------------------------------------------------ helpers
+    bool past_deadline() const { return Clock::now() >= deadline_; }
+    double round_bound(double v) const {
+        if (opt_.int_obj && std::isfinite(v)) return std::ceil(v - P_.offset - 1e-6) + P_.offset;
+        return v;
+    }
+    double gap_tol() const { return std::max(opt_.gap_abs, opt_.gap_rel * std::max(1.0, std::fabs(inc_obj_))); }
+    bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
+    double cutoff() const {
+        if (!std::isfinite(inc_obj_)) return INFINITY;
+        return opt_.int_obj ? inc_obj_ - 1.0 + 1e-6 : inc_obj_ - gap_tol();
+    }
+    long long total_iterations() const { return opt_.iterations0 + lp_iterations(); }
+
+    void poll() {
+        const auto now = Clock::now();
+        if (cb_.poll && secs(now - last_poll_) >= 0.25) {
+            last_poll_ = now;
+            cb_.poll();
+        }
+    }
+
+    // ------------------------------------------------- the domain (trail)
+    void reset_to_root() {
+        prop_.reset(root_lb_.data(), root_ub_.data());
+        stack_.clear();
+        prop_base_ok_ = true;
+        prop_holds_node_ = false;
+    }
+    void to_root() {
+        if (!prop_base_ok_) {
+            reset_to_root();
+            return;
+        }
+        prop_.undo(0);
+        stack_.clear();
+        prop_holds_node_ = false;
+    }
+    bool apply(const std::vector<BoundChange>& ch, int max_rounds) {
+        std::vector<int> js(ch.size());
+        std::vector<double> lo(ch.size()), hi(ch.size());
+        for (size_t t = 0; t < ch.size(); ++t) {
+            js[t] = ch[t].j;
+            lo[t] = ch[t].up ? ch[t].v : -INFINITY;
+            hi[t] = ch[t].up ? INFINITY : ch[t].v;
+        }
+        return prop_.change(js.data(), lo.data(), hi.data(), (int)ch.size(), max_rounds);
+    }
+    // the node's domain: the root's (a propagation fixed point) with the
+    // path's bounds, propagated from their rows; false when empty
+    bool activate(const Node& node) {
+        std::vector<SegPtr> chain;
+        for (SegPtr s = node.path; s; s = s->parent) chain.push_back(s);
+        std::reverse(chain.begin(), chain.end());
+        if (!prop_base_ok_) reset_to_root();
+        size_t k = 0;
+        while (k < stack_.size() && k < chain.size() && stack_[k].first == chain[k]) ++k;
+        if (k < stack_.size()) {
+            prop_.undo(stack_[k].second);
+            stack_.resize(k);
+        }
+        prop_holds_node_ = false;
+        for (; k < chain.size(); ++k) {
+            const size_t lev = prop_.level();
+            if (!apply(chain[k]->changes, 10)) {
+                prop_.undo(lev);
+                return false;
+            }
+            stack_.push_back({chain[k], lev});
+        }
+        prop_holds_node_ = true;
+        return true;
+    }
+    static void path_changes(const Node& node, std::vector<BoundChange>& out) {
+        std::vector<const PathSeg*> chain;
+        for (const PathSeg* s = node.path.get(); s; s = s->parent.get()) chain.push_back(s);
+        out.clear();
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+            out.insert(out.end(), (*it)->changes.begin(), (*it)->changes.end());
+    }
+
+    // ---------------------------------------------- reduced-cost fixing
+    // MipSolver._rc_fix: with the root LP's value z, reduced costs d and
+    // the cutoff U, an improving solution has x_j <= l + (U - z) / d_j for a
+    // column nonbasic at its lower bound l (symmetrically at an upper one);
+    // the root domain shrinks, is propagated and becomes the trail's base.
+    void rc_fix() {
+        if (!have_rc_ || !std::isfinite(inc_obj_)) return;
+        const double gap = cutoff() - rc_.z;
+        if (gap < 0) return;   // the bound is at the incumbent: the tree closes it
+        const double tol = 1e-9;
+        std::vector<double> lb = root_lb_, ub = root_ub_;
+        long long count = 0;
+        for (int j = 0; j < P_.n; ++j) {
+            if (rc_.free[j]) continue;
+            const double d = rc_.d[j];
+            if (rc_.status[j] == 1 && d > tol && std::isfinite(rc_.lb[j])) {
+                double nu = rc_.lb[j] + gap / d;
+                if (P_.integer[j]) nu = std::floor(nu + 1e-9);
+                if (nu < ub[j] - 1e-9) ub[j] = std::max(nu, lb[j]), ++count;
+            } else if (rc_.status[j] == 2 && d < -tol && std::isfinite(rc_.ub[j])) {
+                double nl = rc_.ub[j] - gap / (-d);
+                if (P_.integer[j]) nl = std::ceil(nl - 1e-9);
+                if (nl > lb[j] + 1e-9) lb[j] = std::min(nl, ub[j]), ++count;
+            }
+        }
+        if (count == 0) return;
+        stats_.rc_fixed += count;
+        prop_.reset(lb.data(), ub.data());
+        stack_.clear();
+        prop_holds_node_ = false;
+        if (!prop_.propagate_all(20)) {
+            rc_closed_ = true;   // nothing beats the incumbent anywhere: the solve is over
+            prop_base_ok_ = false;
+            return;
+        }
+        prop_.commit();
+        root_lb_ = prop_.lb(), root_ub_ = prop_.ub();
+        prop_base_ok_ = true;
+        long long fixed = 0;
+        for (int j = 0; j < P_.n; ++j) fixed += root_lb_[j] == root_ub_[j];
+        stats_.rc_fixed_cols = fixed;
+    }
+
+    // Reduced-cost fixing on the node LP (as rc_fix on the root's): with
+    // its value z and the cutoff U, an integer column nonbasic at its lower
+    // bound l with reduced cost d > 0 is at most l + (U - z) / d in every
+    // improving solution of the subtree (symmetrically at an upper bound).
+    // The tightenings as a path segment below parent, or null when none.
+    SegPtr node_rc_fix(const SegPtr& parent, double z, const std::vector<double>& lb, const std::vector<double>& ub) {
+        const double gap = cutoff() - z;
+        if (!(gap >= 0)) return nullptr;
+        lp().reduced_costs(rcd_, rcs_);
+        const double tol = 1e-9;
+        std::vector<BoundChange> ch;
+        for (int j : P_.int_idx) {
+            if (lb[j] == ub[j]) continue;
+            const double d = rcd_[j];
+            if (rcs_[j] == 1 && d > tol && std::isfinite(lb[j])) {
+                const double nu = std::floor(lb[j] + gap / d + 1e-9);
+                if (nu < ub[j] - 0.5) ch.push_back({j, false, std::max(nu, lb[j]), true});
+            } else if (rcs_[j] == 2 && d < -tol && std::isfinite(ub[j])) {
+                const double nl = std::ceil(ub[j] - gap / (-d) - 1e-9);
+                if (nl > lb[j] + 0.5) ch.push_back({j, true, std::min(nl, ub[j]), true});
+            }
+        }
+        if (ch.empty()) return nullptr;
+        stats_.node_rc_fixed += (long long)ch.size();
+        auto seg = std::make_shared<PathSeg>();
+        seg->parent = parent;
+        seg->changes = std::move(ch);
+        return seg;
+    }
+    std::vector<double> rcd_;
+    std::vector<char> rcs_;
+
+    bool restart_due() const {
+        if (!(opt_.restart && opt_.rc_fixing) || !std::isfinite(inc_obj_)) return false;
+        if (n_int_ == 0 || elapsed() > 0.8 * opt_.time_limit) return false;
+        long long fixed = 0;
+        for (int j : P_.int_idx) fixed += root_lb_[j] == root_ub_[j];
+        return fixed - fixed_before_rc_ >= opt_.restart_min_fixed * n_int_;
+    }
+
+    // ------------------------------------------------- conflict analysis
+    bool infeasible_with(const std::vector<BoundChange>& dec) {
+        to_root();
+        if (dec.empty()) return false;
+        const bool ok = apply(dec, 10);
+        prop_.undo(0);
+        return !ok;
+    }
+    // MipSolver._learn_conflict: the node's binary decisions reduced by the
+    // deletion filter to a set that still propagates to an empty domain;
+    // its nogood sum_{x=1 in D} (1 - x) + sum_{x=0 in D} x >= 1 joins the
+    // propagator's rows (never the LP's) in batches
+    void learn_conflict(const Node& node) {
+        std::vector<BoundChange> dec;
+        path_changes(node, dec);
+        // decisions only: a nogood from them holds globally, while derived
+        // bounds hold only for solutions better than the incumbent
+        dec.erase(std::remove_if(dec.begin(), dec.end(), [](const BoundChange& b) { return b.derived; }), dec.end());
+        if (dec.empty() || (int)dec.size() > opt_.conflict_max_depth) return;
+        for (const BoundChange& b : dec)
+            if (!(P_.integer[b.j] && root_lb_[b.j] == 0 && root_ub_[b.j] == 1)) return;
+        if (!infeasible_with(dec)) return;
+        std::vector<BoundChange> D = dec;
+        for (size_t k = 0; k < D.size();) {
+            std::vector<BoundChange> trial(D);
+            trial.erase(trial.begin() + k);
+            if (!trial.empty() && infeasible_with(trial)) D.swap(trial);
+            else ++k;
+        }
+        if ((int)D.size() > opt_.conflict_max_size) return;
+        std::vector<std::pair<int, int>> key;
+        for (const BoundChange& b : D) key.push_back({b.j, b.up ? 1 : 0});
+        std::sort(key.begin(), key.end());
+        if (!conflict_keys_.insert(key).second) return;
+        stats_.conflicts = (long long)conflict_keys_.size();
+        conflicts_pending_.push_back(std::move(D));
+        if ((int)conflicts_pending_.size() >= opt_.conflict_batch) install_conflicts();
+    }
+    void install_conflicts() {
+        if (conflicts_pending_.empty()) return;
+        std::vector<int> start{0}, col;
+        std::vector<double> val, lo, hi;
+        for (const auto& D : conflicts_pending_) {
+            int n1 = 0;
+            for (const BoundChange& b : D) {
+                col.push_back(b.j), val.push_back(b.up ? -1.0 : 1.0);
+                n1 += b.up;
+            }
+            start.push_back((int)col.size());
+            lo.push_back(1.0 - n1), hi.push_back(INFINITY);
+        }
+        prop_.add_rows((int)lo.size(), start.data(), col.data(), val.data(), lo.data(), hi.data());
+        stats_.conflict_rows += (long long)lo.size();
+        conflicts_pending_.clear();
+    }
+
+    // MipSolver._time_branch: the job whose LP assignment is most spread
+    // (1 - its largest share, above time_branch_min_spread), theta its LP
+    // mean start; late / early: its open columns starting after / at or
+    // before theta, mass_left the LP mass at or before theta. False when no
+    // job qualifies or a side would be empty.
+    bool time_branch(const std::vector<double>& x, const std::vector<double>& lb, const std::vector<double>& ub,
+                     std::vector<int>& late, std::vector<int>& early, double& mass_left) const {
+        double best = opt_.time_branch_min_spread;
+        int bj = -1;
+        for (int k = 0; k < tb_.jobs(); ++k) {
+            double tot = 0.0, mx = -INFINITY;
+            for (int e = tb_.job_start[k]; e < tb_.job_start[k + 1]; ++e) {
+                const double v = x[tb_.job_cols[e]];
+                tot += v, mx = std::max(mx, v);
+            }
+            if (tot <= 1e-9) continue;
+            const double spread = 1.0 - mx / tot;
+            if (spread > best + 1e-9) best = spread, bj = k;   // (tolerances: ties break by job order)
+        }
+        if (bj < 0) return false;
+        double tot = 0.0, mean = 0.0;
+        for (int e = tb_.job_start[bj]; e < tb_.job_start[bj + 1]; ++e) {
+            const int j = tb_.job_cols[e];
+            const double v = std::max(x[j], 0.0);
+            tot += v, mean += v * tb_.start[j];
+        }
+        const double theta = mean / tot;
+        late.clear(), early.clear();
+        double left = 0.0;
+        for (int e = tb_.job_start[bj]; e < tb_.job_start[bj + 1]; ++e) {
+            const int j = tb_.job_cols[e];
+            const bool after = tb_.start[j] > theta + 1e-9;
+            if (!after) left += std::max(x[j], 0.0);
+            if (!(ub[j] > lb[j])) continue;
+            (after ? late : early).push_back(j);
+        }
+        if (late.empty() || early.empty()) return false;
+        mass_left = left / tot;
+        return true;
+    }
+
+    // -------------------------------------------------------- the search
+    void fractional(const std::vector<double>& x, std::vector<int>& out) const {
+        out.clear();
+        for (int j : P_.int_idx)
+            if (std::fabs(x[j] - std::nearbyint(x[j])) > opt_.int_tol) out.push_back(j);
+    }
+
+    void log_progress(long long nodes, size_t open, double best_bound) {
+        if (!opt_.verbose || !cb_.log) return;
+        const auto now = Clock::now();
+        if (secs(now - last_log_) < opt_.log_interval) return;
+        last_log_ = now;
+        char buf[256];
+        char inc[64] = "-";
+        if (std::isfinite(inc_obj_)) std::snprintf(inc, sizeof inc, "%.6g", P_.reported(inc_obj_));
+        std::snprintf(buf, sizeof buf, "nodes %lld open %zu bound %.6g incumbent %s lp its %lld", nodes, open,
+                      P_.reported(best_bound), inc, total_iterations());
+        cb_.log(buf);
+    }
+
+    SearchResult search(double root_obj) {
+        std::vector<Node> heap;
+        Later later;
+        auto push = [&](Node&& nd) {
+            heap.push_back(std::move(nd));
+            std::push_heap(heap.begin(), heap.end(), later);
+        };
+        long long seq = 0, nodes = 0, stored = 0;
+        push(Node{root_obj, 0, seq++, nullptr, nullptr});
+        std::unique_ptr<Node> nxt;   // a plunge child: the LP continues from its parent
+        std::string status = "optimal";
+        std::vector<double> x, y, lb, ub;
+        std::vector<int> frac;
+        last_log_ = Clock::now();
+        while (!heap.empty() || nxt) {
+            if (rc_closed_) {
+                heap.clear(), nxt.reset();
+                break;
+            }
+            double best_bound = INFINITY;
+            if (!heap.empty()) best_bound = heap.front().bound;
+            if (nxt) best_bound = std::min(best_bound, nxt->bound);
+            if (gap_closed(best_bound)) break;
+            if (elapsed() > opt_.time_limit) {
+                status = "time_limit";
+                break;
+            }
+            poll();
+            if (opt_.restart && nodes && nodes <= opt_.restart_tree_nodes && nodes % 25 == 0 && restart_due()) {
+                // new incumbents fixed enough by reduced cost: the caller
+                // starts over on the smaller problem; the open nodes' best
+                // bound stays valid
+                stats_.tree_restart_at = nodes;
+                stats_.nodes = nodes;
+                return {"restart", best_bound};
+            }
+            if (nodes >= opt_.node_limit) {
+                status = "node_limit";
+                break;
+            }
+            Node node;
+            bool warm;
+            if (nxt) {
+                node = std::move(*nxt), warm = true;
+                nxt.reset();
+            } else {
+                std::pop_heap(heap.begin(), heap.end(), later);
+                node = std::move(heap.back());
+                heap.pop_back();
+                warm = false;
+            }
+            if (node.basis) --stored;
+            if (node.bound >= cutoff()) {
+                ++stats_.pruned_nodes;
+                continue;
+            }
+            ++nodes;
+            if (!activate(node)) {
+                ++stats_.infeasible_nodes;
+                if (opt_.conflicts) learn_conflict(node);
+                continue;
+            }
+            lb = prop_.lb(), ub = prop_.ub();
+            sync_lp(prop_, lp());
+            if (!warm && node.basis) lp().set_state(*node.basis);
+            int st;
+            {
+                Timer t(*this, "node_lp");
+                st = lp().solve(0, deadline_);
+            }
+            if (st != LP_OPTIMAL && st != LP_INFEASIBLE && past_deadline()) {
+                push(std::move(node));   // still open: its bound stands
+                status = "time_limit";
+                break;
+            }
+            if (st != LP_OPTIMAL && st != LP_INFEASIBLE) {
+                lp().crash();
+                Timer t(*this, "node_lp");
+                st = lp().solve(0, deadline_);
+                if (st != LP_OPTIMAL && st != LP_INFEASIBLE && past_deadline()) {
+                    push(std::move(node));
+                    status = "time_limit";
+                    break;
+                }
+            }
+            if (st == LP_INFEASIBLE) {
+                ++stats_.infeasible_nodes;
+                continue;
+            }
+            if (st != LP_OPTIMAL) {
+                // the LP failed (numerics): the node keeps its parent's bound,
+                // which is valid, and is split on its widest open integer
+                // column; with none open its bound is kept for the result
+                ++stats_.lp_failures;
+                int jw = -1;
+                double wmax = -1.0;
+                for (int j : P_.int_idx)
+                    if (ub[j] > lb[j] && ub[j] - lb[j] > wmax) wmax = ub[j] - lb[j], jw = j;
+                if (jw < 0) {
+                    lost_bound_ = std::min(lost_bound_, node.bound);
+                    continue;
+                }
+                const double l = lb[jw], u = ub[jw];
+                const double v = std::isfinite(u - l) ? 0.5 * (l + u) : (std::isfinite(l) ? l + 1 : u - 1);
+                const double fv = std::floor(v);
+                for (int side = 0; side < 2; ++side) {
+                    auto seg = std::make_shared<PathSeg>();
+                    seg->parent = node.path;
+                    seg->changes.push_back(side ? BoundChange{jw, true, fv + 1} : BoundChange{jw, false, fv});
+                    push(Node{node.bound, node.depth + 1, seq++, seg, nullptr, -1, false, 0.0, node.parent_obj});
+                }
+                continue;
+            }
+            double lp_obj = lp().objective();
+            double obj = round_bound(lp_obj);
+            if (node.branch_j >= 0 && std::isfinite(node.parent_obj))
+                pc_.update(node.branch_j, node.branch_up, lp_obj - node.parent_obj, node.branch_change);
+            if (obj >= cutoff()) {
+                ++stats_.pruned_nodes;
+                continue;
+            }
+            lp().x(x);
+            fractional(x, frac);
+            if (frac.empty()) {
+                try_solution(x, "node_lp");
+                continue;
+            }
+            // cuts in the tree: globally valid rows appended to the LP, the
+            // node re-solved (a failed re-solve keeps the cut-free values,
+            // still a valid bound)
+            if (cb_.separate && opt_.tree_cut_frequency && node.depth <= opt_.tree_cut_max_depth &&
+                nodes % opt_.tree_cut_frequency == 0 && stats_.tree_cuts < opt_.tree_cut_max_rows) {
+                std::vector<LpRow> rows;
+                {
+                    Timer t(*this, "tree_cuts");
+                    rows = cb_.separate(x);
+                    ++stats_.tree_cut_calls;
+                }
+                const long long room = opt_.tree_cut_max_rows - stats_.tree_cuts;
+                if ((long long)rows.size() > room) rows.resize(room);
+                if (!rows.empty()) {
+                    lp().add_rows(rows);
+                    stats_.tree_cuts += (long long)rows.size();
+                    int st2;
+                    {
+                        Timer t(*this, "node_lp");
+                        st2 = lp().solve(0, deadline_);
+                    }
+                    if (st2 == LP_INFEASIBLE) {
+                        ++stats_.infeasible_nodes;
+                        continue;
+                    }
+                    if (st2 == LP_OPTIMAL) {
+                        lp_obj = lp().objective();
+                        obj = round_bound(lp_obj);
+                        if (obj >= cutoff()) {
+                            ++stats_.pruned_nodes;
+                            continue;
+                        }
+                        lp().x(x);
+                        fractional(x, frac);
+                        if (frac.empty()) {
+                            try_solution(x, "node_lp");
+                            continue;
+                        }
+                    }
+                }
+            }
+            // the subtree's reduced-cost fixings, read before the heuristics
+            // move the LP: a segment both children share
+            SegPtr parent_seg = node.path;
+            if (opt_.node_rc_fixing && std::isfinite(inc_obj_)) {
+                auto fixes = node_rc_fix(node.path, lp_obj, lb, ub);
+                if (fixes) parent_seg = std::move(fixes);
+            }
+            if (opt_.heuristics) node_heuristics(nodes, x, lb, ub, y);
+            // the user's heuristic (independent of the built-in ones)
+            if (cb_.heuristic && opt_.user_frequency && nodes % opt_.user_frequency == 0)
+                cb_.heuristic("user", nodes, x, lb, ub);
+            if (rc_closed_) continue;
+            if (tb_.jobs() > 0 && time_branch(x, lb, ub, tb_late_, tb_early_, tb_mass_)) {
+                // branch on a job's start time: each child forbids one side
+                std::shared_ptr<const LpState> basis;
+                if (stored < opt_.max_stored_bases) basis = std::make_shared<const LpState>(lp().state()), stored += 2;
+                Node kids[2];
+                for (int side = 0; side < 2; ++side) {
+                    auto seg = std::make_shared<PathSeg>();
+                    seg->parent = parent_seg;
+                    for (int c : side == 0 ? tb_late_ : tb_early_) seg->changes.push_back({c, false, 0.0});
+                    kids[side] = Node{obj, node.depth + 1, seq++, seg, basis, -1, false, 0.0, lp_obj};
+                }
+                ++stats_.time_branches;
+                // first: the side keeping the larger LP mass (kids[0] keeps the starts <= theta)
+                const bool left_first = tb_mass_ >= 0.5 - 1e-9;
+                Node& first = left_first ? kids[0] : kids[1];
+                Node& second = left_first ? kids[1] : kids[0];
+                push(std::move(second));
+                const double gap_ref = std::max(1.0, std::isfinite(inc_obj_) ? std::fabs(inc_obj_) : std::fabs(obj));
+                const double others = heap.empty() ? INFINITY : heap.front().bound;
+                if (obj <= others + opt_.plunge_gap * gap_ref) nxt = std::make_unique<Node>(std::move(first));
+                else push(std::move(first));
+                stats_.nodes = nodes;
+                continue;
+            }
+            // strong branching's pivots stay within their share of the node LPs'
+            const long long it0 = lp().iterations();
+            const double t0 = lp().seconds();
+            const long long sb_used = stats_.strong_iterations;
+            const long long node_its = total_iterations() - sb_used;
+            const bool sb_ok = sb_used <= opt_.strong_budget_start + opt_.strong_budget_ratio * node_its;
+            BranchDecision dec;
+            {
+                Timer t(*this, "branching");
+                dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
+                                    opt_.strong_iteration_limit, deadline_);
+            }
+            stats_.strong_iterations += lp().iterations() - it0;
+            stats_.strong_seconds += lp().seconds() - t0;
+            ++stats_.strong_branches;
+            const int j = dec.var;
+            const double v = dec.value;
+            if (dec.fix_down && dec.fix_up) continue;
+            if (dec.fix_down || dec.fix_up) {
+                // one side proven empty: the node continues as the other
+                auto seg = std::make_shared<PathSeg>();
+                seg->parent = parent_seg;
+                seg->changes.push_back(dec.fix_down ? BoundChange{j, true, std::ceil(v)}
+                                                    : BoundChange{j, false, std::floor(v)});
+                nxt = std::make_unique<Node>(Node{obj, node.depth, seq++, seg, nullptr, -1, false, 0.0, lp_obj});
+                continue;
+            }
+            std::shared_ptr<const LpState> basis;
+            if (stored < opt_.max_stored_bases) basis = std::make_shared<const LpState>(lp().state()), stored += 2;
+            const double fj = v - std::floor(v);
+            auto dseg = std::make_shared<PathSeg>();
+            dseg->parent = parent_seg;
+            dseg->changes.push_back({j, false, std::floor(v)});
+            auto useg = std::make_shared<PathSeg>();
+            useg->parent = parent_seg;
+            useg->changes.push_back({j, true, std::ceil(v)});
+            Node down{obj, node.depth + 1, seq++, dseg, basis, j, false, fj, lp_obj};
+            Node upn{obj, node.depth + 1, seq++, useg, basis, j, true, 1 - fj, lp_obj};
+            Node& first = fj >= 0.5 ? upn : down;
+            Node& second = fj >= 0.5 ? down : upn;
+            push(std::move(second));
+            // plunge while the child is close to the best bound
+            const double gap_ref = std::max(1.0, std::isfinite(inc_obj_) ? std::fabs(inc_obj_) : std::fabs(obj));
+            const double others = heap.empty() ? INFINITY : heap.front().bound;
+            if (obj <= others + opt_.plunge_gap * gap_ref) nxt = std::make_unique<Node>(std::move(first));
+            else push(std::move(first));
+            stats_.nodes = nodes;
+            log_progress(nodes, heap.size() + (nxt ? 1 : 0), best_bound);
+        }
+        stats_.nodes = nodes;
+        double bound = INFINITY;
+        const bool open = !heap.empty() || nxt;
+        for (const Node& nd : heap) bound = std::min(bound, nd.bound);
+        if (nxt) bound = std::min(bound, nxt->bound);
+        if (!open) bound = std::isfinite(inc_obj_) ? inc_obj_ : INFINITY;
+        if (status == "optimal" && open && !gap_closed(bound)) status = "time_limit";
+        if (status == "optimal" && !std::isfinite(inc_obj_)) status = "infeasible";
+        if (lost_bound_ < INFINITY) {
+            bound = std::min(bound, lost_bound_);
+            if (status == "optimal" && !gap_closed(bound)) status = "time_limit";   // a node that could not be solved
+        }
+        if (std::isfinite(inc_obj_)) bound = std::min(bound, inc_obj_);
+        return {status, bound};
+    }
+
+    void node_heuristics(long long nodes, const std::vector<double>& x, const std::vector<double>& lb,
+                         const std::vector<double>& ub, std::vector<double>& y) {
+        if (simple_rounding(P_, x, down_locks_, up_locks_, y)) try_solution(y, "rounding");
+        if (cb_.heuristic && opt_.rins_frequency && !inc_.empty() && nodes % opt_.rins_frequency == 0)
+            cb_.heuristic("rins", nodes, x, lb, ub);
+        if (cb_.heuristic && opt_.schedule_frequency && nodes % opt_.schedule_frequency == 0)
+            cb_.heuristic("schedule", nodes, x, lb, ub);
+        if (rc_closed_) return;
+        const long long dive_used = stats_.dive_iterations;
+        const long long node_its = total_iterations() - dive_used - stats_.strong_iterations;
+        if (opt_.dive_frequency && nodes % opt_.dive_frequency == 0 &&
+            dive_used <= opt_.dive_budget_start + opt_.dive_budget_ratio * node_its) {
+            const long long it0 = lp().iterations();
+            Timer t(*this, "node_dive");
+            if (!prop_holds_node_) {   // an incumbent's reduced-cost fixing reset the propagator
+                prop_.reset(lb.data(), ub.data());
+                stack_.clear();
+                prop_base_ok_ = false;
+                prop_holds_node_ = true;
+                sync_lp(prop_, lp());
+            }
+            const auto dl = std::min(deadline_, Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                                                    std::chrono::duration<double>(0.05 * opt_.time_limit)));
+            if (guided_dive(P_, prop_, lp(), inc_, dive_opt_, dl, y)) try_solution(y, "dive");
+            stats_.dive_iterations = dive_used + lp().iterations() - it0;
+        }
+    }
+
+    const DiveOptions dive_opt_{};
+    std::vector<int> tb_late_, tb_early_;
+    double tb_mass_ = 0.0;
+};
+
+}  // namespace fedmip

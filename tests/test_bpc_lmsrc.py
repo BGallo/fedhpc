@@ -20,6 +20,9 @@ configure_env()
 pytestmark = pytest.mark.skipif(bpc._bpcprice is None, reason="_bpcprice extension not built")
 
 _TRAPS = sorted(TRAP_INSTANCES)
+# random dual draws per test against the Python reference DP, which is slow
+# on trap_medium (5-40 s per test at 6 draws)
+_DRAWS = {"trap_small": 6, "trap_medium": 2}
 ELEM = bpc.PricingOptions(ng_size=None, cols_per_type=50)
 
 
@@ -64,7 +67,7 @@ def test_full_memory_cuts_match_python_dp(name, w):
     inst = TRAP_INSTANCES[name]()
     prep = bpc._prepare(inst)
     rng = random.Random(zlib.crc32(repr((name, w)).encode()))
-    for _ in range(6):
+    for _ in range(_DRAWS[name]):
         d0, scale = _random_duals(prep, rng, *w)
         cuts = _random_cuts(inst, rng, 4, full=True)
         d = replace(d0, cuts=tuple(cuts), beta=tuple(-rng.uniform(0, scale) for _ in cuts))
@@ -97,7 +100,7 @@ def test_limited_memory_pricing_is_consistent_and_a_bound(name, ng_size):
     inst = TRAP_INSTANCES[name]()
     rng = random.Random(zlib.crc32(repr((name, ng_size)).encode()))
     opts = bpc.PricingOptions(ng_size=ng_size, cols_per_type=100_000)
-    for _ in range(6):
+    for _ in range(_DRAWS[name]):
         prep = bpc._prepare(inst)
         d0, scale = _random_duals(prep, rng, 1.0, 0.0)
         cuts = _random_cuts(inst, rng, 6, full=False)

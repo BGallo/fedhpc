@@ -106,8 +106,8 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
                 else:
                     kw[k] = val
         P = read_mps(path)
-        r = solve(P, time_limit=tl, gap_rel=gap, verbose=False, lp_options={"threads": 1},
-                  presolve_options=pre, **kw)
+        lp = {"threads": 1, **kw.pop("lp_options", {})}   # a variant's fedlp options on top
+        r = solve(P, time_limit=tl, gap_rel=gap, verbose=False, lp_options=lp, presolve_options=pre, **kw)
         st = r.stats
         return dict(status=r.status, objective=r.objective, bound=r.bound, nodes=r.nodes,
                     seconds=time.perf_counter() - t0,
@@ -115,7 +115,8 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
                                                   "rc_fixed", "restart",
                                                   "lp_iterations", "lp_seconds", "strong_iterations",
                                                   "heuristic_solutions", "root_lp_algorithm", "time",
-                                                  "network_rows", "implied_integers")})
+                                                  "network_rows", "implied_integers",
+                                                  "lp_restores_updated", "lp_restores_refactored")})
     if solver == "highs":
         import highspy
         h = highspy.Highs()

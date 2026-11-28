@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -210,6 +211,22 @@ struct Options {
     double dual_perturb_scale = 1e-6;
     int work_min = 500;
     double work_per_row = 3.0;
+    // warm_start reaches a basis that differs from the current one in at
+    // most this many columns by factor updates (one FTRAN and one update per
+    // column) instead of refactorising, within the refactorisation interval
+    // left; 0 always refactorises. Branch and bound restores the parent
+    // basis after every strong-branching child and dive, a few pivots away:
+    // refactorising each time was 29 % of gen-ip054's cycles.
+    int warm_max_updates = 50;
+    // A solve ends on the updated factor, not a fresh one, when x_B and y
+    // computed afresh from it have residuals |b - A x|, |c_B - B'y| within
+    // residual_tol (relative to 1 + the largest |b|, |x_B| / |c_B|, |y|);
+    // else it refactorises, as it always did with 0. The confirming
+    // refactorisation was one factorization per node LP in branch and
+    // bound (34 % of gen-ip054's cycles); drift is in the carried x_B and
+    // y, which the recomputation removes, and a factor gone inaccurate
+    // shows in the residuals.
+    double residual_tol = 1e-11;
 };
 
 struct Stats {
@@ -225,7 +242,12 @@ struct Stats {
     // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one
     int dual_exit = 0;
     long long dse_resets = 0;
-    long long basis_repairs = 0;   // singular bases repaired with logicals   // weights recomputed because violated rows went unscored
+    long long basis_repairs = 0;   // singular bases repaired with logicals
+    // warm starts taken by factor updates, their updates, and warm starts
+    // that refactorised (counted since the last reset_stats)
+    long long warm_updated = 0, warm_update_pivots = 0, warm_refactored = 0;
+    // end-of-solve confirmations taken on the updated factor / refactorised
+    long long residual_checks = 0, residual_refactors = 0;
     int dual_status = -1;   // the last dual phase's Status
     double post_dual_infeas = -1;
     double t_select = 0, t_ftran = 0, t_ratio = 0, t_pivot = 0, t_refactor = 0, t_sift = 0;
@@ -280,6 +302,7 @@ public:
     Status solve() {
         auto t0 = std::chrono::steady_clock::now();
         solve_start_ = t0;
+        ++solves_;
         sync_columns();
         next_valid_ = false;
         degenerate_ = 0;
@@ -535,6 +558,78 @@ private:
         basis_valid_ = refactor();
     }
 
+    // warm_start's update path: the current factor is valid and the wanted
+    // basis differs from it in k <= min(warm_max_updates, the interval
+    // left) columns. Each entering column (ascending) is FTRANed and takes
+    // the leaving position with the largest |alpha| (a simplex pivot
+    // without the ratio test); positions are kept, so the rest of head_
+    // and its DSE weights stay put. Then x_B, y and d are recomputed, as
+    // refactor() would: O(nnz) and two solves instead of a factorization.
+    // False, with nothing but the factor and head_ touched, when the path
+    // does not apply or a pivot is too small (the caller refactorises).
+    bool warm_by_updates(const std::vector<char>& want) {
+        const int m = M_.rows(), n = M_.cols();
+        if (!basis_valid_ || !fac_ || (int)head_.size() != m || opt.warm_max_updates <= 0) return false;
+        const int budget = std::min(opt.warm_max_updates, refactor_interval() - since_refactor_);
+        std::vector<int> enter, leave;   // columns; basis positions
+        int basics = 0;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD || want[j] != BASIC) continue;
+            ++basics;
+            if (st_[j] != BASIC) {
+                enter.push_back(j);
+                if ((int)enter.size() > budget) return false;
+            }
+        }
+        if (basics != m) return false;   // warm_start's own check: the crash
+        for (int i = 0; i < m; ++i)
+            if (want[head_[i]] != BASIC) leave.push_back(i);
+        if (leave.size() != enter.size()) return false;
+        pivots_before_ = stats_.warm_update_pivots;
+        for (int q : enter) {
+            ftran_alpha(q);
+            double best = 0.0, amax = 0.0;
+            size_t at = leave.size();
+            for (int i : anz_) amax = std::max(amax, std::fabs(alpha_[i]));
+            for (size_t t = 0; t < leave.size(); ++t) {
+                const double a = std::fabs(alpha_[leave[t]]);
+                if (a > best) best = a, at = t;
+            }
+            // a weak pivot loses accuracy for every later solve: refactorise
+            if (at == leave.size() || best < 10 * opt.pivot_tol || best < 1e-8 * amax) return fail_updates();
+            const int r = leave[at];
+            if (!fac_->update(r, alpha_.data())) return fail_updates();
+            head_[r] = q;
+            leave[at] = leave.back(), leave.pop_back();
+            ++since_refactor_, ++stats_.warm_update_pivots;
+        }
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            pos_[j] = -1, w_[j] = 1.0, pl_[j] = pu_[j] = 0.0;
+            if (want[j] == BASIC) continue;
+            char s = want[j] == AT_UB ? AT_UB : AT_LB;
+            if (s == AT_UB && !std::isfinite(M_.ub(j))) s = AT_LB;
+            if (s == AT_LB && !std::isfinite(M_.lb(j))) s = AT_UB;
+            st_[j] = s, x_[j] = rest_value(j, s);
+        }
+        for (int i = 0; i < m; ++i) st_[head_[i]] = BASIC, pos_[head_[i]] = i;
+        for (int j = 0; j < n; ++j)
+            if (st_[j] != DEAD) admit(j);
+        perturbed_ = false;
+        cand_valid_ = false, next_valid_ = false;
+        compute_xb();
+        compute_y();
+        compute_d();
+        ++stats_.warm_updated;
+        return true;
+    }
+    long long pivots_before_ = 0;
+    // a partly updated factor no longer matches any basis
+    bool fail_updates() {
+        basis_valid_ = false;
+        return false;
+    }
+
     void make_factor() {
         const int m = M_.rows();
         if (opt.factor == 3 || (opt.factor == 0 && m > opt.dense_max_rows))
@@ -553,11 +648,18 @@ public:
     // new rows (cuts) keeps its basis with the new logicals basic.
     bool warm_start(const std::vector<char>& want) {
         sync_columns();
-        dse_exact_ = false;
         const int m = M_.rows(), n = M_.cols();
         if ((int)want.size() != n) {
+            dse_exact_ = false;
             crash();
             return false;
+        }
+        // the same basic columns: the factor and the DSE weights stand
+        const bool exact = dse_exact_;
+        dse_exact_ = false;
+        if (warm_by_updates(want)) {
+            dse_exact_ = exact && stats_.warm_update_pivots == pivots_before_;
+            return true;
         }
         head_.clear();
         for (int j = 0; j < n; ++j) {
@@ -580,6 +682,7 @@ public:
         for (int j = 0; j < n; ++j)
             if (st_[j] != DEAD) admit(j);
         perturbed_ = false;
+        ++stats_.warm_refactored;
         make_factor();
         basis_valid_ = refactor();
         if (!basis_valid_) {
@@ -658,6 +761,16 @@ public:
         return false;
     }
     std::chrono::steady_clock::time_point solve_start_ = std::chrono::steady_clock::now();
+    // A fresh factor of the current basis when updates have accumulated
+    // since the last one (a solve may now end on an updated factor, see
+    // residual_tol). Tableau rows read from an updated LU are noisier: on
+    // nursesched-sprint02 Gomory cuts from them took the root's cut loop
+    // from 36 k to 97 k pivots. Positions may reorder: read heads after.
+    bool refresh_factor() {
+        if (!basis_valid_ || since_refactor_ == 0) return basis_valid_;
+        basis_valid_ = refactor();
+        return basis_valid_;
+    }
     // the column basic at position i
     int head(int i) const { return head_[i]; }
     // The nonbasic part of row i of B^-1 A (logicals included), for cut
@@ -734,6 +847,59 @@ private:
         else compute_d_work();
         return true;
     }
+    // The end-of-solve confirmation on the current factor (residual_tol):
+    // x_B afresh and its residual b - A x over every column (logicals are
+    // columns), relative to 1 + max(|b|_inf, |x_B|_inf). False when it is
+    // off: the caller refactorises (which recomputes x_B, y and d again).
+    bool fresh_primal_accurate() {
+        if (!(opt.residual_tol > 0.0)) return false;
+        // nothing moved since the last confirmation (the dual's, then
+        // phase 2 without a pivot): it stands
+        const std::array<long long, 4> key{solves_, stats_.iterations, stats_.cleanups, stats_.dual_flips};
+        if (key == verified_) return true;
+        compute_xb();
+        const int m = M_.rows(), n = M_.cols();
+        res_.assign(M_.rhs().begin(), M_.rhs().end());
+        double scale = 1.0;
+        for (int i = 0; i < m; ++i) scale = std::max({scale, std::fabs(res_[i]), std::fabs(xb_[i])});
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            const double v = value(j);
+            if (v == 0.0) continue;
+            const int* ix = M_.col_idx(j);
+            const double* a = M_.col_val(j);
+            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) res_[ix[k]] -= a[k] * v;
+        }
+        double r = 0.0;
+        for (int i = 0; i < m; ++i) r = std::max(r, std::fabs(res_[i]));
+        const bool ok = r <= opt.residual_tol * scale;
+        ++(ok ? stats_.residual_checks : stats_.residual_refactors);
+        if (ok) verified_ = key;
+        return ok;
+    }
+    long long solves_ = 0;   // solve() calls: tells confirmations of different solves apart
+    std::array<long long, 4> verified_{-1, -1, -1, -1};
+    // the same, then y and every reduced cost afresh with the dual residual
+    // c_B - B'y relative to 1 + max(|c_B|_inf, |y|_inf)
+    bool fresh_solution_accurate() {
+        if (!fresh_primal_accurate()) return false;
+        compute_y();
+        const int m = M_.rows();
+        double r = 0.0, scale = std::max(1.0, ymax_);
+        for (int i = 0; i < m; ++i) {
+            const int j = head_[i];
+            scale = std::max(scale, std::fabs(M_.obj(j)));
+            r = std::max(r, std::fabs(M_.obj(j) - M_.dot(y_.data(), j)));
+        }
+        if (r > opt.residual_tol * scale) {
+            --stats_.residual_checks, ++stats_.residual_refactors;
+            return false;
+        }
+        compute_d();
+        return true;
+    }
+    std::vector<double> res_;
+
     void compute_d_work() {
         for (int j : work_)
             d_[j] = st_[j] == BASIC || st_[j] == DEAD ? 0.0 : M_.obj(j) - M_.dot(y_.data(), j);
@@ -1367,6 +1533,7 @@ private:
                 if (!tiny) return Status::Infeasible;
                 for (int i = 0; i < m; ++i)
                     if (c1[i] != 0.0) xb_[i] = c1[i] < 0 ? lbw(head_[i]) : ubw(head_[i]);
+                verified_[0] = -1;   // x_B moved without a pivot
                 return Status::Optimal;
             }
             const double dir = dq < 0 ? 1.0 : -1.0;
@@ -1510,6 +1677,7 @@ private:
     Status dual_phase_core() {
         const int m = M_.rows(), n = M_.cols();
         const bool ws = dual_ws();
+        long long checked_at = -1;   // x_B confirmed afresh at this iteration count
         const bool rp = m >= opt.dual_row_copy_min_rows;
         if (rp) build_nb_rows();
         all_infeas();
@@ -1599,8 +1767,9 @@ private:
                 // a fresh factor before declaring it (drift over a long
                 // interval would otherwise hand the primal a basis it sees as
                 // infeasible)
-                if (since_refactor_ > 0) {
-                    if (!refactor(!ws)) { stats_.dual_exit = 2; return Status::Numerical; }
+                if (since_refactor_ > 0 && checked_at != stats_.iterations) {
+                    checked_at = stats_.iterations;
+                    if (!fresh_primal_accurate() && !refactor(!ws)) { stats_.dual_exit = 2; return Status::Numerical; }
                     all_infeas();
                     continue;
                 }
@@ -1751,6 +1920,7 @@ private:
                 if (worst <= opt.feas_accept * (1.0 + std::fabs(bound))) {
                     xb_[r] = bound;   // rounding no pivot can fix: accept it
                     infeas_[r] = 0.0;
+                    verified_[0] = -1;
                     nzj.clear();
                     continue;
                 }
@@ -2024,7 +2194,7 @@ private:
             // by big-M costs in c_B, could otherwise hide an improving
             // column), before declaring optimality
             if (since_refactor_ > 0) {
-                if (!refactor()) return Status::Numerical;
+                if (!fresh_solution_accurate() && !refactor()) return Status::Numerical;
                 if (infeasibility() > opt.primal_tol) continue;
             } else {
                 compute_y(), compute_d();

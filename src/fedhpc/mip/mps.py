@@ -27,11 +27,29 @@ import scipy.sparse as sp
 from .problem import INF, MipProblem
 
 
-def read_mps(path: str | Path) -> MipProblem:
+def read_mps(path: str | Path, native: bool = True) -> MipProblem:
+    """``native``: parse with the C++ reader (``_ext/mip/mps.hpp``, the
+    same conventions) when it is built; ``parse_mps`` is its reference."""
     path = Path(path)
     opener = gzip.open if path.suffix == ".gz" else open
+    default = path.name.split(".")[0]
+    if native:
+        from ._native import _fedmip
+        if _fedmip is not None and hasattr(_fedmip, "parse_mps"):
+            with opener(path, "rb") as f:
+                text = f.read()
+            M, cols, rows, name = _fedmip.parse_mps(text, default)
+            return problem_from_model(M, name=name, col_names=cols, row_names=rows)
     with opener(path, "rt") as f:
-        return parse_mps(f, default_name=path.name.split(".")[0])
+        return parse_mps(f, default_name=default)
+
+
+def problem_from_model(M, **kw) -> MipProblem:
+    """A ``_fedmip.Model`` as a MipProblem (its CSR is canonical already)."""
+    d = M.arrays()
+    A = sp.csr_matrix((d["data"], d["indices"], d["indptr"]), shape=(M.m, M.n))
+    return MipProblem(A, d["row_lo"], d["row_hi"], d["lb"], d["ub"], d["c"], d["integer"].astype(bool),
+                      offset=float(d["offset"]), maximize=bool(d["maximize"]), **kw)
 
 
 def parse_mps(lines, default_name: str = "") -> MipProblem:

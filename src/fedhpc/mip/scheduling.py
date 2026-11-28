@@ -50,6 +50,20 @@ import numpy as np
 from .problem import MipProblem
 
 
+def _slope(s, c) -> float:
+    """The least-squares slope of c over s (np.polyfit(s, c, 1)[0]) in the
+    closed form (k sum sc - sum s sum c) / (k sum s^2 - (sum s)^2): exact on
+    integral data, so equal slopes tie exactly (the C++ port computes the
+    same)."""
+    s, c = np.asarray(s, float), np.asarray(c, float)
+    k = len(s)
+    if k < 2 or np.ptp(s) <= 0:
+        return 0.0
+    ss = float(s.sum())
+    den = k * float(s @ s) - ss * ss
+    return (k * float(s @ c) - ss * float(c.sum())) / den if den > 0 else 0.0
+
+
 @dataclass
 class IntervalStructure:
     job_cols: list[np.ndarray]      # per job: its columns with a run, sorted by start
@@ -126,11 +140,7 @@ def detect_interval_structure(P: MipProblem, blocks) -> IntervalStructure | None
             cj = cj[np.lexsort((P.c[cj], start[cj]))]
             job_cols.append(cj)
             ps.append(float(np.mean(end[cj] - start[cj] + 1)))
-            st = start[cj].astype(float)
-            if len(cj) > 1 and np.ptp(st) > 0:
-                ws.append(float(np.polyfit(st, P.c[cj], 1)[0]))
-            else:
-                ws.append(0.0)
+            ws.append(_slope(start[cj], P.c[cj]))
         else:
             return IntervalStructure(job_cols, start, end, coef, lo, hi, P.row_hi[lo:hi + 1].astype(float).copy(),
                                      np.asarray(ps), np.asarray(ws))
@@ -170,6 +180,14 @@ def orders_before_lp(S: IntervalStructure) -> list[np.ndarray]:
     return [smith, release] if n > 1 else [np.arange(n)]
 
 
+def _grid(v: float) -> float:
+    """An LP mean start on a 1e-9 grid: jobs whose means are equal but for
+    rounding tie, and break the tie by index, whatever order the sum took
+    (numpy's and the C++ port's differ in the last bit). As in
+    _ext/mip/scheduling.hpp."""
+    return float(np.rint(v * 1e9) * 1e-9)
+
+
 def orders_from_lp(S: IntervalStructure, x: np.ndarray, alphas=(0.5, 0.2, 0.8)) -> list[np.ndarray]:
     """Jobs by LP mean start, then by alpha-points: the first start at which
     a job's cumulative LP mass reaches alpha."""
@@ -181,7 +199,7 @@ def orders_from_lp(S: IntervalStructure, x: np.ndarray, alphas=(0.5, 0.2, 0.8)) 
         xv = np.clip(x[cj], 0, None)
         tot = xv.sum()
         st = S.start[cj].astype(float)
-        means.append(float(xv @ st / tot) if tot > 0 else float(st[0]))
+        means.append(_grid(float(xv @ st / tot)) if tot > 0 else float(st[0]))
         cum = np.cumsum(xv) / tot if tot > 0 else np.ones(len(cj))
         for a in alphas:
             apts[a].append(float(st[min(np.searchsorted(cum, a - 1e-12), len(cj) - 1)]))
@@ -335,8 +353,7 @@ def detect_flow_structure(P: MipProblem) -> FlowStructure | None:
     for cj in job_cols:
         ln = (head[cj] - tail[cj]).astype(float)
         ps.append(float(ln.mean()))
-        st = tail[cj].astype(float)
-        ws.append(float(np.polyfit(st, P.c[cj], 1)[0]) if len(cj) > 1 and np.ptp(st) > 0 else 0.0)
+        ws.append(_slope(tail[cj], P.c[cj]))
     return FlowStructure(job_cols, job_of, tail, head, np.round(supply), out_jobs, out_idle,
                          np.asarray(ps), np.asarray(ws))
 
@@ -469,7 +486,7 @@ def flow_orders(S: FlowStructure, x: np.ndarray | None) -> list[np.ndarray]:
             o = np.argsort(S.tail[cj], kind="stable")
             st, xv = S.tail[cj][o].astype(float), xv[o]
             tot = xv.sum()
-            means.append(float(xv @ st / tot) if tot > 0 else float(st[0]))
+            means.append(_grid(float(xv @ st / tot)) if tot > 0 else float(st[0]))
             cum = np.cumsum(xv) / tot if tot > 0 else np.ones(len(st))
             a5.append(float(st[min(np.searchsorted(cum, 0.5 - 1e-12), len(st) - 1)]))
         out = [np.lexsort((smith, np.asarray(means))), np.lexsort((np.asarray(means), np.asarray(a5)))] + out

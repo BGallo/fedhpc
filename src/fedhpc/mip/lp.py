@@ -22,7 +22,6 @@ Every solve's iterations and seconds are added to ``stats``.
 from __future__ import annotations
 
 import os
-import sys
 import time as _time
 from dataclasses import dataclass, field
 
@@ -32,14 +31,7 @@ import scipy.sparse as sp
 from .problem import INF, MipProblem
 from .reformulate import detect_interval_blocks, network_form
 
-try:
-    if os.environ.get("FEDLP_DIR"):         # a standalone build (profiling, A/B variants)
-        sys.path.insert(0, os.environ["FEDLP_DIR"])
-        import _fedlp
-    else:
-        from .. import _fedlp
-except ImportError:  # pragma: no cover - the extension is part of the build
-    _fedlp = None
+from ._native import _fedlp
 
 OPTIMAL, INFEASIBLE, UNBOUNDED, ITERATION_LIMIT, NUMERICAL = 0, 1, 2, 3, 5
 STATUS_NAME = {0: "optimal", 1: "infeasible", 2: "unbounded", 3: "iteration_limit", 5: "numerical"}
@@ -412,6 +404,17 @@ class LpRelaxation:
         rhs = np.where(sigma < 0, lo, hi)
         s_ub = np.where(eq, 0.0, np.where(no_lo | no_hi, INF, hi - lo))
         return sigma, rhs, np.zeros(len(lo)), s_ub
+
+    def set_option(self, name: str, value) -> None:
+        """A fedlp option, now and in every rebuild."""
+        self.options[name] = value
+        setattr(self.lp.options, name, value)
+
+    def refresh_factor(self) -> bool:
+        """A fresh factor of the current basis before tableau rows are read:
+        a solve may end on an updated one (fedlp's residual_tol), whose rows
+        are noisier. Basis positions may change: read basic_heads after."""
+        return bool(self.lp.refresh_factor())
 
     def basic_heads(self) -> np.ndarray:
         return np.asarray(self.lp.basic_heads())

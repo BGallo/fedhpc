@@ -200,3 +200,74 @@ def test_tableau_rows_equal_dense_inverse(seed):
             if status[j] == 0:
                 continue
             assert got.get(j, 0.0) == pytest.approx(want[j], abs=1e-8 * (1 + abs(want[j])))
+
+
+
+def _tree_replay(rng, lp, A, lo, hi, c, ub, steps=40):
+    """A branch-and-bound replay on lp: from a stored basis, tighten one
+    column's bounds (chosen by rng alone, so every configuration solves the
+    same LPs), solve, then keep the child (a dive) or restore. Each child's
+    status and objective are checked against a fresh solver's."""
+    n = A.shape[1]
+    lb_now, ub_now = np.zeros(n), np.array(ub, dtype=float)
+    assert lp.solve() == OPT
+    saved = [lp.get_basis()]
+    updated = 0
+    for _ in range(steps):
+        j = rng.randrange(n)
+        cut = rng.uniform(0.0, 2.0)
+        if rng.random() < 0.5:
+            new = (lb_now[j], max(lb_now[j], min(ub_now[j], cut)))
+        else:
+            new = (min(ub_now[j], max(lb_now[j], cut)), ub_now[j])
+        old = (lb_now[j], ub_now[j])
+        lp.set_bounds(j, *new)
+        before = lp.stats()["warm_updated"]
+        assert lp.set_basis(*saved[rng.randrange(len(saved))])
+        updated += lp.stats()["warm_updated"] - before
+        st = lp.solve()
+        ref = fedlp_of(A, lo, hi, c, ub)
+        ref.options.warm_max_updates, ref.options.residual_tol = 0, 0.0
+        for k in range(n):
+            ref.set_bounds(k, float(lb_now[k]), float(ub_now[k]))
+        ref.set_bounds(j, *new)
+        assert st == ref.solve()
+        if st == OPT:
+            assert lp.objective == pytest.approx(ref.objective, abs=1e-7 * (1 + abs(ref.objective)))
+        if st == OPT and rng.random() < 0.6:
+            lb_now[j], ub_now[j] = new
+            saved.append(lp.get_basis())
+        else:
+            lp.set_bounds(j, *old)
+    return updated
+
+
+@pytest.mark.parametrize("factor", [1, 2, 3], ids=["dense", "pfi", "lu"])
+@pytest.mark.parametrize("seed", range(12))
+def test_warm_start_by_updates_and_residual_confirmation(seed, factor):
+    """Restoring bases by factor updates (warm_max_updates) and confirming
+    solves on the updated factor (residual_tol) give, along a
+    branch-and-bound replay, the statuses and objectives of a solver built
+    afresh for each LP; most restores go by updates. And an optimal basis
+    restored after a short excursion re-solves in 0 pivots."""
+    rng = random.Random(900 + seed)
+    m, n = rng.randint(5, 30), rng.randint(8, 40)
+    A, lo, hi, c, ub = random_lp(rng, m, n)
+    ub = np.minimum(ub, 6.0)
+    lp = fedlp_of(A, lo, hi, c, ub)
+    lp.options.factor = factor
+    lp.reset_stats()
+    assert _tree_replay(random.Random(seed), lp, A, lo, hi, c, ub) > 0
+    lp = fedlp_of(A, lo, hi, c, ub)
+    lp.options.factor = factor
+    assert lp.solve() == OPT
+    obj, (rs, cs) = lp.objective, lp.get_basis()
+    j = int(np.argmax(lp.x()))
+    lp.set_bounds(j, 0.0, float(np.floor(lp.x()[j] * 0.5)))
+    lp.solve()
+    lp.set_bounds(j, 0.0, float(ub[j]))
+    assert lp.set_basis(rs, cs)
+    lp.reset_stats()
+    assert lp.solve() == OPT
+    assert lp.stats()["iterations"] == 0
+    assert lp.objective == pytest.approx(obj, abs=1e-9 * (1 + abs(obj)))

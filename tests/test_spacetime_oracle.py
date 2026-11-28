@@ -6,6 +6,7 @@ running jobs — with no flow network, no Gurobi and none of the reductions'
 assumptions. The resulting set of (f1, f2) outcomes gives the exact lex
 optima, weighted optima and Pareto front, which the reduced model must hit.
 """
+import functools
 import math
 import random
 
@@ -61,8 +62,8 @@ def _instance(seed: int, n_jobs: int = 4) -> Instance:
     return inst
 
 
-def _enumerate(inst: Instance, f2_cap: float = math.inf) -> dict[float, float]:
-    """``{f1: min f2}`` over every feasible schedule with f2 <= ``f2_cap``."""
+def _enumerate(inst: Instance) -> dict[float, float]:
+    """``{f1: min f2}`` over every feasible schedule."""
     H = inst.horizon
     cap = {m.id: m.capacity for m in inst.instance_types if m.capacity is not None}
     fixed = {m.id: m.fixed_cost for m in inst.instance_types}
@@ -79,9 +80,8 @@ def _enumerate(inst: Instance, f2_cap: float = math.inf) -> dict[float, float]:
     def dfs(k: int, f1: float, f2: float) -> None:
         if k == len(options):
             total = f2 + sum(fixed[m] for m in set(used))
-            if total <= f2_cap + 1e-9:
-                key = round(f1, 9)
-                best[key] = min(best.get(key, math.inf), total)
+            key = round(f1, 9)
+            best[key] = min(best.get(key, math.inf), total)
             return
         for m, t, end, df1, df2 in options[k]:
             if m in cap:
@@ -124,10 +124,17 @@ def _weighted_value(inst, fmt, a, b, f1_cap=None) -> float | None:
 WEIGHTS = [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 4.0), (4.0, 1.0), (1.0, 20.0)]
 
 
-@pytest.fixture(scope="module", params=range(12))
-def case(request):
-    inst = _instance(request.param)
+@functools.cache
+def _case(seed: int) -> tuple[Instance, dict[float, float]]:
+    """The instance and its enumeration, once per seed (the brute force
+    dominates this module's runtime)."""
+    inst = _instance(seed)
     return inst, _enumerate(inst)
+
+
+@pytest.fixture(params=range(12))
+def case(request):
+    return _case(request.param)
 
 
 def test_oracle_matches_plain_model(case):
@@ -194,8 +201,9 @@ def test_lex_under_f1_cap(case):
 def test_cost_caps(seed, cap):
     """An ε-cap f2 <= cap on top of the reduced model (objective=None, so
     only R1/R2 run): min f1 must still match the oracle."""
-    inst = _instance(seed)
-    outcomes = _enumerate(inst, f2_cap=cap)
+    inst, full = _case(seed)
+    # min f2 per f1 <= cap  <=>  some schedule at that f1 meets the cap
+    outcomes = {f1: f2 for f1, f2 in full.items() if f2 <= cap + 1e-9}
     sol = solve_epsilon_cost(inst, cap, formulation=SpaceTimeFormulation(), MIPGap=0)
     if not outcomes:
         assert sol.status == "infeasible"

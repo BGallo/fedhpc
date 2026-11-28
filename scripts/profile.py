@@ -65,7 +65,7 @@ def build(variant: str, quiet: bool = False) -> Path:
     inc = ["-I" + sysconfig.get_paths()["include"], "-I" + pybind11.get_include()]
     for name, src in (("_fedlp", EXT / "lp" / "lp_module.cpp"), ("_fedmip", EXT / "mip" / "mip_module.cpp")):
         target = out / f"{name}{suffix}"
-        deps = list(src.parent.glob("*"))
+        deps = list((EXT / "lp").glob("*")) + list((EXT / "mip").glob("*"))   # _fedmip includes fedlp's headers
         if target.exists() and target.stat().st_mtime > max(d.stat().st_mtime for d in deps):
             continue
         cmd = ["g++", "-std=c++17", "-shared", "-fPIC", *VARIANTS[variant], *inc, str(src), "-o", str(target),

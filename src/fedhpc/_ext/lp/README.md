@@ -168,10 +168,30 @@ duals, reduced costs and weights carry over.
   pivot can repair, below `feas_accept` = 1e-7, are rounding and get
   snapped. A dual ray hands over to phase 1, which proves infeasibility
   reliably: a tiny violation once looked like a ray.
-- **Final refactorisation.** Optimality is declared from a fresh factor
-  whenever updates have accumulated. With big-M costs in c_B, the updates'
-  rounding could hide an improving column: about 2e-7 relative
-  suboptimality with the LU.
+- **Final confirmation by residuals** (`residual_tol` = 1e-11; 0 restores
+  the old final refactorisation). Before declaring primal feasibility (the
+  dual) or optimality (phase 2) after updates, x_B, y and every reduced
+  cost are recomputed from the current, updated factor. The residuals
+  |b - Ax| and |c_B - B'y| must be within `residual_tol` of
+  1 + max(|b|, |x_B|) and 1 + max(|c_B|, |y|); otherwise the solve
+  refactorises as before. The recomputation is what removes the drift
+  (with big-M costs in c_B the carried d once hid an improving column,
+  2e-7 relative suboptimality with the LU), and a factor gone inaccurate
+  shows in the residuals. The refactorisation was one factorization per
+  node LP in branch and bound, 34 % of gen-ip054's cycles. The factor now
+  lives across solves until its interval, and `refresh_factor()` gives a
+  fresh one on demand: GMI separation calls it, since tableau rows from an
+  updated LU are noisier.
+- **Warm starts by factor updates** (`warm_max_updates` = 50; 0 always
+  refactorises). `set_basis` reaches a basis that differs from the current
+  one in k columns, k within `warm_max_updates` and the interval left, by k
+  FTRANs and updates: each entering column takes the leaving position with
+  the largest |alpha|. A weak pivot (below 10 `pivot_tol` or 1e-8 of the
+  column) or a refused update falls back to the refactorisation. Positions
+  are kept, so an identical basis also keeps exact DSE weights. Branch and
+  bound restores the parent after each strong-branching child and dive.
+  Stats: `warm_updated`, `warm_update_pivots`, `warm_refactored`,
+  `residual_checks`, `residual_refactors`.
 - **Crash hint** (`Solver.set_crash_hint`). Columns of a known feasible
   solution take equality rows first in the crash. lpfirst passes its
   incumbent, a feasible start without artificials: pos_congestion's anchor

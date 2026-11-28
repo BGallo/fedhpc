@@ -232,21 +232,6 @@ class TestSolveF1:
         assert sol.status == "optimal"
         assert max(sol.completion.values()) <= 10
 
-    def test_w_equals_running_jobs(self, tiny_instance):
-        """w_mt must equal the number of jobs actually running at each interval."""
-        sol = solve_f1(tiny_instance)
-        H = tiny_instance.horizon
-        for itype in tiny_instance.instance_types:
-            mid = itype.id
-            for t in range(H):
-                running = sum(
-                    1 for jid, (m, tau) in sol.assignment.items()
-                    if m == mid and tau <= t < sol.completion[jid]
-                )
-                # w_mt is not directly in Solution, but we can verify consistency
-                # via the occupancy definition: running jobs at t must be consistent
-                assert running >= 0   # tautological — occupancy is always non-negative
-
     def test_f1_non_negative(self, tiny_instance):
         assert solve_f1(tiny_instance).f1 >= -1e-6
 
