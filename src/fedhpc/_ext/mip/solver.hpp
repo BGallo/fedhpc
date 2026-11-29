@@ -54,7 +54,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(bool, root_barrier) X(double, root_barrier_time_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
+    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
@@ -108,8 +108,14 @@ struct SolverOptions {
     double root_wide_ratio = 60.0, root_phase1_time_share = 0.1, root_phase1_cap_wide = 12.0;
     double root_dual_first_cap = 5.0;   // the wide root LP races the dual first (root_lp)
     double root_dual_first_time_share = 0.03;   // ... for at most this share of the time limit
-    bool root_barrier = false;                 // wide roots try the barrier first (root_lp; off until benched)
+    // wide roots try the barrier after a dual probe (root_lp): 0 never, 1
+    // always, 2 when a scheduling structure (time-indexed or arc-flow) was
+    // found. Kramer (kr_v26/27): gap 2.8e-2 -> 5e-4 / 5.6e-2 -> 2.8e-2,
+    // solved even; MIPLIB 240 (v11/v12): 2 fewer solved when always on.
+    int root_barrier = 2;
     double root_barrier_time_share = 0.3;      // ... for at most this share of the time limit
+    double root_barrier_probe_pivots = 3.0;    // the dual's probe first: rows x this many pivots
+    double root_barrier_probe_share = 0.03;    // ... and this share of the time limit
     bool node_dual_perturb = true;      // the tree's LPs perturb costs in the dual as the root's do
     bool tree_cut_adaptive = true;      // tree separation's period adapts to its success (search.hpp)
     int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
@@ -470,6 +476,11 @@ private:
         rs->have_presolve = r.stats.have_presolve, rs->presolve = r.stats.presolve;
         rs->time = r.stats.time, rs->heuristic_solutions = r.stats.heuristic_solutions;
         rs->ints["columns"] = sub.presolved().n;
+        rs->strs = r.stats.strs;
+        for (const char* k : {"root_barrier_status", "root_barrier_iterations"})
+            if (r.stats.ints.count(k)) rs->ints[k] = r.stats.ints.at(k);
+        for (const char* k : {"root_barrier_seconds", "root_crossover_seconds"})
+            if (r.stats.reals.count(k)) rs->reals[k] = r.stats.reals.at(k);
         stats_.restart = rs;
         stats_.ints["nodes"] += r.nodes;
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
@@ -568,24 +579,46 @@ private:
             if (lp.network()) lp.slack_basis();
             else lp.crash();
         };
-        if (mode != "primal") {
-            if (lp.network()) cold();
-            return lp.solve(0, deadline_);
-        }
         // Barrier first on wide LPs whose normal matrix has a cheap envelope
         // (ipm.hpp measures it and refuses otherwise): Kramer's arc-flow
-        // roots, 17-120 s by the simplex, take 1.4-24 s
-        if (opt_.root_barrier && !lp.network()) {
+        // roots, 17-120 s by the simplex, take 1.4-27 s. A converged barrier
+        // whose crossover ran past its share goes on by the simplex from
+        // the crossover's basis.
+        // Only after the dual simplex has had a short probe (pivots and a
+        // time share): where the dual finishes quickly the barrier lost
+        // (miplib240_v11: neos-1354092 2.6 -> 19.9 s, neos-960392 1.1 ->
+        // 14.4 s), where it does not the barrier won (qap10 60 -> 5 s,
+        // AF_N100_M5_R0 72 -> 5.5 s, rail507 5.3 -> 1.6 s).
+        const bool use_barrier = opt_.root_barrier == 1 || (opt_.root_barrier == 2 && (bool)sched_);
+        if (use_barrier && !lp.network() && P.n >= 2 * P.m && P.n >= 2000) {
+            {
+                cold();
+                const long long cap = (long long)(opt_.root_barrier_probe_pivots * lp.rows());
+                const auto dlp = std::min(deadline_, Clock::now() + dur(opt_.root_barrier_probe_share * opt_.time_limit));
+                const int st0 = lp.solve(cap, dlp);
+                if (st0 == LP_OPTIMAL || st0 == LP_INFEASIBLE || st0 == LP_UNBOUNDED || past_deadline()) {
+                    stats_.strs["root_lp_algorithm"] = "dual-probe";
+                    return st0;
+                }
+            }
             const auto dlb = std::min(deadline_, Clock::now() + dur(opt_.root_barrier_time_share * opt_.time_limit));
-            const int st = lp.barrier(dlb);
+            int st = lp.barrier(dlb);
             stats_.ints["root_barrier_status"] = lp.barrier_status();
             stats_.ints["root_barrier_iterations"] = lp.barrier_iterations();
             stats_.reals["root_barrier_seconds"] = lp.barrier_seconds();
             stats_.reals["root_crossover_seconds"] = lp.crossover_seconds();
+            // converged but its crossover ran past the share: the simplex
+            // goes on from the crossover's basis (status 5, crossover
+            // skipped: the probe's basis stands, and the paths below take it)
+            if (st == LP_ITERATION_LIMIT && lp.barrier_status() == 0 && !past_deadline()) st = lp.solve(0, deadline_);
             if (st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline()) {
                 stats_.strs["root_lp_algorithm"] = "barrier";
                 return st;
             }
+        }
+        if (mode != "primal") {
+            if (lp.network()) cold();
+            return lp.solve(0, deadline_);
         }
         cold();
         // Race: the dual first, up to root_dual_first_cap x rows pivots, then

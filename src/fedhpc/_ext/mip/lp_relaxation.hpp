@@ -194,7 +194,7 @@ public:
         dual_iterations_ += S_.stats().dual_iterations;
         phase1_ += S_.stats().phase1_iterations;
         cleanups_ += S_.stats().cleanups;
-        barrier_status_ = S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;
+        barrier_status_ = S_.crossover_skipped_ ? 5 : S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;
         barrier_seconds_ = S_.last_ipm().seconds, crossover_seconds_ = S_.crossover_seconds();
         status_ = (int)st;
         return status_;

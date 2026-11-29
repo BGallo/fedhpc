@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <vector>
 
@@ -350,6 +352,27 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int i = 0; i < m; ++i) rhs[i] += rb[i];
         DY = rhs;
         ch.solve(DY);
+        // iterative refinement against the unregularised A D^-1 A': as mu
+        // falls D spreads over many decades and one solve leaves residuals
+        // the primal infeasibility then stalls at (AF_N100_M2_R0: 8e-7)
+        {
+            // the residual is rb - A dx: small against rb (not against the
+            // right-hand side, whose A D^-1 g part grows like 1/mu)
+            std::vector<double> q(n), res_(m);
+            double rbn = 0.0;
+            for (double v : rb) rbn = std::max(rbn, std::fabs(v));
+            const double target = 1e-3 * rbn + 1e-13 * (1.0 + bnorm);
+            for (int pass = 0; pass < 6; ++pass) {
+                ATy(DY, q);
+                for (int k = 0; k < n; ++k) q[k] *= dinv[k];
+                Ax(q, res_);
+                double rn = 0.0;
+                for (int i = 0; i < m; ++i) res_[i] = rhs[i] - res_[i], rn = std::max(rn, std::fabs(res_[i]));
+                if (!(rn > target)) break;
+                ch.solve(res_);
+                for (int i = 0; i < m; ++i) DY[i] += res_[i];
+            }
+        }
         ATy(DY, t);
         for (int k = 0; k < n; ++k) {
             DX[k] = dinv[k] * (t[k] - g[k]);
@@ -368,6 +391,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
     };
     std::vector<double> rl(n), ru(n);
+    const bool log = std::getenv("FEDLP_IPM_LOG") != nullptr;
+    double last_pinf = INFINITY;
     res.status = IpmResult::kIterationLimit;
     for (int it = 0; it < o.max_iter; ++it) {
         if (secs() > o.time_limit) {
@@ -394,14 +419,20 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             break;
         }
         const double mu = mu_of();
+        // stalled: complementarity gone and no feasibility left to win
+        if (mu < 1e-13 * (1.0 + std::fabs(pobj)) && it > 10 && res.pinf >= 0.5 * last_pinf) break;
+        last_pinf = res.pinf;
+        if (log)
+            std::fprintf(stderr, "ipm %3d pobj %.10e dobj %.10e pinf %.2e dinf %.2e mu %.2e\n", it, pobj, dobj, res.pinf,
+                         res.dinf, mu);
         for (int k = 0; k < n; ++k) {
             double dk = 0.0;
             if (hl[k]) dk += zl[k] / (x[k] - l[k]);
             if (hu[k]) dk += zu[k] / (u[k] - x[k]);
             dinv[k] = 1.0 / (dk + 1e-12);
         }
-        assemble(dinv, 1e-12);
-        ch.factor(1e-30 * (1.0 + maxdiag));
+        assemble(dinv, 1e-15);
+        const int nbad = ch.factor(1e-30 * (1.0 + maxdiag));
         // predictor
         for (int k = 0; k < n; ++k) {
             rl[k] = hl[k] ? -(x[k] - l[k]) * zl[k] : 0.0;
@@ -426,6 +457,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         double ap, ad;
         steps(dx, dzl, dzu, ap, ad);
         ap = std::min(1.0, 0.995 * ap), ad = std::min(1.0, 0.995 * ad);
+        if (log) std::fprintf(stderr, "    ap %.3e ad %.3e sigma %.2e bad %d\n", ap, ad, sigma, nbad);
         // a non-finite step (near the end, as a gap reaches a few ulps of
         // a bound) leaves the last iterate standing
         bool bad = !std::isfinite(ap) || !std::isfinite(ad);

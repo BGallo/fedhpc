@@ -244,6 +244,8 @@ PYBIND11_MODULE(_fedlp, mod) {
             d["dense_rows"] = r.dense_rows, d["primal_obj"] = r.primal_obj, d["dual_obj"] = r.dual_obj;
             d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
             d["crossover_fixed"] = S.crossover_fixed_;
+            d["crossover_skipped"] = S.crossover_skipped_;
+            d["face_pivots"] = S.crossover_face_pivots_, d["face_seconds"] = S.crossover_face_seconds_;
             return d;
         })
         .def("solve_counted", &solve_counted, py::arg("max_iter"), py::arg("time_limit"))

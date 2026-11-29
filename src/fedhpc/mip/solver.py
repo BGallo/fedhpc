@@ -160,8 +160,10 @@ class MipOptions:
     # (0: primal policy only); Kramer AF_N50_M2_R4 13.6 -> 3.3 s, R0 5.5 -> 5.9 s
     root_dual_first_cap: float = 5.0
     root_dual_first_time_share: float = 0.03
-    root_barrier: bool = False
+    root_barrier: int = 2   # 0 never, 1 always, 2 with a scheduling structure (solver.hpp)
     root_barrier_time_share: float = 0.3
+    root_barrier_probe_pivots: float = 3.0
+    root_barrier_probe_share: float = 0.03
     # the tree's LPs perturb costs in the dual (as the root's do)
     node_dual_perturb: bool = True
     # cut rows slack at this many node LPs in a row leave the tree's LP for a

@@ -196,6 +196,12 @@ struct Options {
     // barrier's crossover fixes the columns strict complementarity puts at
     // a bound, solves the optimal face, then restores them (Solver::barrier)
     bool crossover_fix_face = true;
+    double crossover_ztol = 1e-6;   // a column is fixed when its reduced cost passes this (x (1 + max |z|))
+    // the next solve flips a primal-feasible start's dual infeasibilities to
+    // the other bound and runs the dual (barrier's crossover after the face)
+    bool force_flip_start = false;
+    double crossover_min_fixed_share = 0.5;   // fewer structurals fixed: no crossover (Solver::barrier)
+    bool crossover_flip = false;  // Solver::barrier uses force_flip_start after restoring the face's bounds (AF_N100_M2_R0: 363 k pivots vs 45 k without)
     int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them
     bool bfrt = true;
@@ -2317,8 +2323,12 @@ private:
         // TI_N50_M2_R0's node LPs to long dual phases.
         const bool infeasible_start = infeasibility() > opt.primal_tol;
         const bool try_flip = opt.dual_flip && M_.rows() >= opt.flip_min_rows() &&
-                              (infeasible_start || M_.rows() >= 3000);
+                              (infeasible_start || M_.rows() >= 3000 || opt.force_flip_start);
         if (opt.dual && (try_flip || infeasible_start)) {
+            if (opt.force_flip_start && !infeasible_start) {   // flip, then the dual on what it leaves
+                compute_y(), compute_d();
+                if (!dual_feasible()) flip_to_dual_feasible();
+            }
             compute_y(), compute_d();
             bool df = dual_feasible();
             if (!df && try_flip) df = flip_to_dual_feasible();

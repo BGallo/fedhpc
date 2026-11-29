@@ -459,3 +459,21 @@ Presolved sizes on the 16 instances HiGHS loses without presolve showed the gaps
   152); Kramer 24 / 36 both.
 - Still open: bobin (HiGHS 591k -> 33k rows, not probing or enumeration), neos-787933 (HiGHS's
   probing finds implications ours does not), propagation speed (ex10).
+
+## Round 15 (2026-11-29): barrier for scheduling roots
+
+- `lp/ipm.hpp`: Mehrotra predictor-corrector; profile Cholesky (RCM, dense rows last, the dense
+  threshold picked by flops); iterative refinement against r_b (the stall at pinf 8e-7 on
+  AF_N100_M2_R0 was the refinement test measured against the whole RHS and a 1e-12 x max-diag
+  regularisation).
+- `Solver::barrier` crossover: fix the columns strict complementarity puts at a bound, simplex on
+  the face, restore. Skipped (basis untouched) when it would fix < 50 % of the structurals
+  (dual degenerate: neos-1354092 fixed 13 columns, 24 k pivots). Flip-start dual after the
+  restore tried: worse (363 k pivots vs 45 k), off.
+- Root LPs (alone): AF_N50_M2_R0 27 -> 1.4 s, AF_N100_M5_R0 72 -> 2.2 s, AF_N100_M2_R0 >120 ->
+  27 s (crossover's second phase is 25 s of it: the face's degenerate duals price restored columns
+  negative; a real primal/dual push crossover is the fix), qap10 60 -> 5 s.
+- MIP root: a dual probe (3 x rows pivots, 3 % of the limit) first, then the barrier.
+  v11 (no probe) / v12 (probe), barrier always on vs off: MIPLIB 25 vs 27 / 27 vs 29 solved;
+  Kramer 24 vs 25 / 24 vs 24 solved, mean gap 5e-4 vs 2.8e-2 / 2.8e-2 vs 5.6e-2.
+- Default `root_barrier = 2`: only with a detected scheduling structure (Flow / Interval).
