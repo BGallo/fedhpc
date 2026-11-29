@@ -103,6 +103,8 @@ class MipOptions:
     rens: bool = True
     rens_node_limit: int = 300
     rens_time_share: float = 0.2
+    rens_rounded: bool = True             # RENS rounds the least fractional integers up to rens_rounded_target
+    rens_rounded_target: float = 0.6
     # RINS at the root once there is an incumbent, then every
     # rins_frequency nodes after the incumbent changed (or 4x that), all
     # sub-MIPs together within rins_total_share of the time limit

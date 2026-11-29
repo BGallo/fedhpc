@@ -329,6 +329,49 @@ inline bool rens_bounds(const MipModel& P, const std::vector<double>& x, const s
     return open > 0 && (double)fixed / open >= min_fixed;
 }
 
+// RENS when too few integers are integral at the LP point (as HiGHS's RENS,
+// which fixes towards a target rate rather than refusing): the open
+// integers fixed to their rounded LP value, the least fractional first,
+// each fixing propagated (one that empties the domain is skipped), until
+// target of them are fixed; the propagated domain is the sub-MIP's.
+// drayage-25-23: 30 % integral at the root, RENS refused, the first good
+// incumbent came at 21 s where HiGHS's root sub-MIP had one at 0.5 s.
+inline bool rens_bounds_rounded(const MipModel& P, Propagator& prop, const std::vector<double>& x,
+                                const std::vector<double>& lb, const std::vector<double>& ub,
+                                std::vector<double>& nl, std::vector<double>& nu, double target = 0.5) {
+    prop.reset(lb.data(), ub.data());
+    std::vector<int> order;
+    for (int j : P.int_idx)
+        if (lb[j] < ub[j]) order.push_back(j);
+    const long long open = (long long)order.size();
+    if (open == 0) return false;
+    auto frac = [&](int j) { return std::fabs(x[j] - std::nearbyint(x[j])); };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return frac(a) < frac(b); });
+    auto count_fixed = [&]() {
+        long long f = 0;
+        for (int j : order) f += prop.lb()[j] == prop.ub()[j];
+        return f;
+    };
+    long long since = 0;
+    for (int j : order) {
+        if (prop.lb()[j] == prop.ub()[j]) continue;
+        const double v = std::min(std::max(std::nearbyint(x[j]), prop.lb()[j]), prop.ub()[j]);
+        const size_t lvl = prop.level();
+        if (!prop.change(&j, &v, &v, 1, 20)) {
+            prop.undo(lvl);
+            continue;
+        }
+        if (++since >= 64) {
+            since = 0;
+            if ((double)count_fixed() >= target * open) break;
+        }
+    }
+    const long long fixed = count_fixed();
+    if ((double)fixed < target * open || fixed == open) return false;
+    nl = prop.lb(), nu = prop.ub();
+    return true;
+}
+
 // heuristics.rins_problem: the integers on which the LP point and the
 // incumbent agree fixed at the incumbent's value; false when fewer than
 // min_fixed of the open integers agree, or all do

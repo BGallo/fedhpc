@@ -1,0 +1,118 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,booktabs,longtable,array,geometry,hyperref}
+\geometry{margin=1in}
+\emergencystretch=3em
+\hypersetup{colorlinks=true,urlcolor=blue,linkcolor=blue}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\title{Solver architecture and comparison in FED-HPC}
+\author{Repository architecture study}
+\date{29 November 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+This document describes the solver stack in the repository, distinguishes the scheduling algorithms from their LP and MIP engines, and assesses their trade-offs against general-purpose optimizers. It is a source-based architecture review, not a new performance study. Numerical results quoted below are historical measurements documented in the repository; they should not be interpreted as universal rankings or as measurements of the current working tree.
+\end{abstract}
+
+\section{Problem and evaluation target}
+FED-HPC schedules jobs on heterogeneous on-premises and cloud resources over discrete time. A placement chooses a resource type and a start time. Capacity, release, compatibility and horizon restrictions determine feasibility. The two objectives in \code{README.md} are weighted total turnaround time and monetary cost:
+\begin{align*}
+f_1(x)&=\sum_{j,m,t} w_j(t+p^{\mathrm{occ}}_{jm}-a_j)x_{jmt},\\
+f_2(x,z)&=\sum_{j,m,t}c^{\mathrm{proc}}_{jm}x_{jmt}+\sum_m U_m z_m.
+\end{align*}
+Here $x_{jmt}$ assigns job $j$ to type $m$ at time $t$, and $z_m$ represents activation where relevant. The repository supports weighted sums, lexicographic objectives and bounded-objective (epsilon-constraint) solves. A weighted sum samples supported trade-offs and does not in general enumerate every nondominated integer solution. Box and epsilon searches in \code{pareto.py} can enumerate a complete discrete frontier when their constituent solves are certified and all boxes are resolved; a time limit can leave a partial frontier. Evolutionary methods instead approximate it.
+
+General-purpose LP/MIP solvers optimize the mathematical model supplied to them; they are not intrinsically optimizing a different economic objective. The distinction is in the formulation, domain-specific reductions, orchestration and proof strategy. Comparing objective values requires the same instance, time discretization, activation costs, normalization, bounds, feasibility tolerances and termination criteria. A lower value from a relaxation is a bound, not a feasible schedule. For minimization, an incumbent $U$ is an upper bound and a valid dual or Lagrangian bound $L$ is a lower bound; only the appropriate closed gap certifies optimality.
+
+\section{Architecture and dependencies}
+\begin{verbatim}
+Instance + placements + schedule validation       data.py, model.py
+                      |
+  +-------------------+-------------------+-----------------+
+  |                   |                   |                 |
+Compact formulations  LP-first            BPC               Heuristics
+formulations.py       lpfirst.py           bpc.py            moea.py,
+  |                   |                   |                 baselines.py
+Gurobi                LP backend          path pricing C++       |
+                      + MIP backend       + master LP/MIP    candidate schedules
+  |                   |                   |
+  +-------------------+-------------------+
+                      |
+              Pareto orchestration: pareto.py
+
+Native generic MILP: mip/solver.py -> _fedmip C++ -> fedlp C++
+LP backend choices: Gurobi, HiGHS, or fedlp for LP masters;
+                    Gurobi or HiGHS for LP-first MIP subproblems.
+External branch-cut-and-price: vrpsolver.py -> Julia, BaPCod and VRPSolver
+\end{verbatim}
+The diagram describes principal paths, not a mandatory call sequence: native \code{fedmip} is a separate general MIP entry point and is not the default MIP backend of LP-first. Python provides instance handling, formulation and orchestration; C++ extensions implement computationally intensive pricing, LP/MIP and evolutionary kernels. The compact model uses Gurobi directly. The VRPSolver integration is an external engine and requires its own installation. The current working tree contains ongoing native LP/MIP changes; this report describes the checked-out source and its documented behavior, which may evolve.
+
+\section{Native LP engine: fedlp}
+The \code{_fedlp} C++ engine was designed for repeatedly solving sparse, degenerate restricted masters as columns arrive. Its bounded primal simplex maintains a basis across column additions; the implementation also provides dual simplex for bound and row changes. Pricing uses Devex, working-set sifting followed by full pricing before declaring optimality, and numerical safeguards. Basis representations include a dense inverse and sparse LU with Forrest--Tomlin updates; the implementation selects factors according to options and size. The native API exposes column additions, basis and dual information and, for MIP integration, row and tableau operations (\code{src/fedhpc/_ext/lp/README.md}, \code{solver.hpp}).
+
+Its advantage is close integration with column generation and branch-and-cut: a persistent basis avoids rebuilding the relaxation, and tableau access permits cut generation. It offers implementation control and avoids requiring a commercial LP engine in these paths. Its original design target is much narrower than the broad workload of a mature general-purpose optimizer; behavior and performance on arbitrary large, numerically difficult LPs should be independently evaluated. The LP-first \code{FedlpBackend} adapter is more restrictive than the native API: it buffers rows before adding columns, accepts only one-sided or equality rows, and solves LPs only. It cannot itself solve an integer subproblem; LP-first selects its MIP backend separately (\code{lp_backend.py}).
+
+\section{Native MIP engine: fedmip}
+\code{fedhpc.mip.solve} converts a \code{MipProblem} to the C++ \code{_fedmip} model. The representation is a linear objective, bounded linear rows and columns, and integrality. MPS input and maximization conversion are supported. The pipeline described in \code{src/fedhpc/mip/README.md} combines presolve and postsolve, propagation, root relaxation, cut separation, primal heuristics and a branch-and-cut tree. Native fedlp supplies LP relaxations, bases, reduced costs and tableau rows. Modules provide clique reasoning, Gomory mixed-integer, cover, zero-half and c-MIR cuts, reliability pseudocosts and strong branching, and scheduling-aware heuristics. Root reduced-cost fixing and restarts can eliminate variables that cannot participate in an improving solution. Options govern several techniques; their existence does not imply every technique is enabled on every solve.
+
+A distinctive specialization detects interval-row structure and can difference suitable blocks into sparse network-form rows for the LP. This preserves the represented feasible set with explicit slack and dual mapping while potentially reducing nonzeros. Scheduling detection also supports list scheduling and start-time branching. These mechanisms can exploit time-indexed and arc-flow models while preserving a generic linear-MIP interface. The costs are additional detection and maintenance complexity, numerical sensitivity, and potentially weaker coverage or performance on model families outside its target. The project tests individual components and small problems against reference implementations and other solvers, but tests cannot establish general numerical reliability or competitiveness over all MIPs.
+
+\section{LP-first scheduling engine}
+\code{lpfirst.py} uses a time-indexed placement master: one coverage row per job and capacity rows per bounded type and time slot, with optional objective-cap rows. A column is one $(j,m,t)$ placement. The time-indexed capacity representation is equivalent to the compact space-time flow formulation under the stated start sets and assumptions. Start reductions are inherited from BPC preprocessing; fixed activation costs are unsupported. The principal LP master can use Gurobi, HiGHS or fedlp, while integer subproblems use Gurobi or HiGHS. The default options select Gurobi unless changed.
+
+Pricing evaluates placements using row duals and prefix sums over capacity duals, adding selected negative-reduced-cost columns to the restricted master. Sign-feasible duals give a Lagrangian lower bound $L$ even before the full LP has converged. With a feasible incumbent $U$ and a valid objective grid step $s$, $L>U-s$ proves the incumbent optimal, subject to numerical tolerances. Otherwise the algorithm can improve the incumbent with a restricted-master MIP and solve an \emph{eligible-placement} MIP: for each job subtract its minimum reduced cost, and retain placements whose nonnegative excess can fit within $U-L$. Any strictly improving schedule must use only such placements. Thus an exact solve of that restricted model, or a proof of no improvement under the cutoff, can certify the original problem; a time-limited or otherwise inconclusive subsolve cannot. Objective scaling and the validity of the grid and bound are essential to that argument.
+
+For near-integral large instances, the small bound gap can make the eligible MIP much smaller than the full placement model. Alpha-point scheduling, fix-and-solve and time-window large-neighborhood search help find incumbents; an early proof attempt can avoid expensive heuristics. Identical jobs may be aggregated exactly when their relevant attributes and feasible placements coincide. If the eligible set is too large, an optional placement branch-and-price tree provides a fallback, at the cost of more LP solves and potentially weak branching for interchangeable jobs. A weak bound, poor incumbent, large eligible set, unsupported fixed charges or numerical misclassification can undermine the approach. A heuristic incumbent alone is never a proof.
+
+\section{Path branch-price-and-cut}
+\code{bpc.py} implements a Dantzig--Wolfe reformulation: a column represents a resource-instance lifetime path in a space-time network, rather than a single placement. The master enforces job coverage, fleet limits, objective caps and, when needed, activation links. Running resources are represented by release groups; placements on effectively unbounded types are handled as static columns. Pricing searches for attractive paths, primarily with a compiled label-setting dynamic program; placement-based type/time branching restricts the arcs available to descendants. Reduced-cost fixing, primal seeds, optional cuts and Lagrangian bounds complement the search.
+
+Path columns encode resource-level combinatorial structure and can produce a stronger bound than an elementary placement relaxation, but require a harder pricing problem and careful integration of branching, cuts and fixed costs. The ng-route relaxation reduces pricing memory at the cost of potentially repeated jobs in relaxed paths; dynamic neighborhood expansion addresses cycles when necessary. Pricing limits matter: the module explicitly notes that capped Python pricing can miss columns, and compiled pricing can also exhaust its label budget. Therefore a restricted master value is not by itself a valid full-problem certificate: use the bound and solve status actually established by the pricing/search code. Optional subset-row cuts may invoke the Python pricer, so configurations must be assessed individually. Compared with LP-first, BPC targets instances where path structure helps more than a near-integral placement LP; it supports activation costs, but may spend much more effort per pricing round.
+
+\section{Other solving paths}
+\begin{description}
+\item[Compact MIP.] \code{SpaceTimeFormulation} and \code{OccupancyFormulation} build Gurobi models directly. This is a useful general-purpose baseline and avoids implementing a pricing algorithm, but enumerating placement variables and associated constraints can consume considerable memory and time. Model variants and reductions must be matched before comparing performance.
+\item[Pareto and multiobjective search.] \code{pareto.py} calls compact, BPC or LP-first lexicographic solves, manages boxes and checkpoints, and offers parallel and hybrid methods. Exact frontier claims require completed certified subproblems; the hybrid front can contain individually certified points without being complete. Integral job weights and discretized cost resolution support the objective-grid logic documented in \code{README.md}.
+\item[Evolutionary and constructive methods.] \code{moea.py} wraps C++ NSGA-II, NSGA-III, MOEA/D, and weighted and scheduling heuristics; \code{baselines.py} provides constructive schedules. They can quickly supply diverse feasible candidates or seeds but do not generally produce a global optimality bound. Check each entry point's support for fixed costs and resource configurations.
+\item[ILS-SP.] \code{ilssp.py} combines C++ iterated local search with a Gurobi set-partitioning MIP over harvested machine job sets for the $R_m\|TWCT+TMUC$ benchmark. Exact optimization over a restricted pool does not establish global optimality unless completeness is independently proven.
+\item[VRPSolver integration.] \code{vrpsolver.py} exports a related path model to the external Julia, BaPCod and VRPSolver stack. It is useful as a specialized branch-cut-and-price comparator; it is not shipped as a self-contained general solver and requires the external dependencies and appropriate license described in \code{docs/vrpsolver_integration.md}.
+\end{description}
+
+\section{Comparison and selection}
+\small
+\begin{longtable}{p{.15\textwidth}p{.23\textwidth}p{.25\textwidth}p{.26\textwidth}}
+\toprule
+Approach & Principal strength & Main limitation & Appropriate use \\
+\midrule\endhead
+fedlp & Warm LP reoptimization and access to bases/duals & LP only; specialized and adapter-dependent & Column-generation masters and native MIP relaxations \\
+fedmip & General linear MIP interface with scheduling-aware structure & Less established breadth and robustness than mature solvers & Research on scheduling/packing MIPs and controlled comparisons \\
+LP-first & Cheap placement pricing and proof from a tight LP gap & No fixed activation costs; depends on valid bound and manageable eligible MIP & Large near-integral FED-HPC traces \\
+BPC & Resource-path structure and fixed-cost support & Complex and potentially expensive pricing; exactness depends on pricing & Instances benefiting from path-level bounds \\
+Compact Gurobi & Direct model and mature general MIP machinery & Large explicitly enumerated models; commercial dependency & Baseline and general supported formulations \\
+MOEA / ILS-SP & Incumbents and trade-off exploration & Generally no global proof; restricted pool for ILS-SP & Time-limited exploration and primal seeds \\
+\bottomrule
+\end{longtable}
+\normalsize
+HiGHS provides open-source sparse LP, MIP and QP algorithms \cite{highs}; SCIP provides MIP/MINLP solving and a customizable branch-cut-and-price framework \cite{scip}. Gurobi supports blended and hierarchical linear multiobjective models \cite{gurobi}. These are broad optimizer capabilities; neither a weighted blend nor a hierarchy automatically enumerates all nondominated integer points. The repository's advantage is access to domain-specific formulation, pricing and frontier orchestration; mature general-purpose solvers offer broad interfaces and extensive algorithmic infrastructure. License, supported model class, numerical behavior and reproducibility must be evaluated for the chosen deployment. Performance superiority cannot be inferred from architecture alone.
+
+\section{Evidence and reproducible comparison}
+The LP-first module documents a November 2026 five-lexicographic-solve benchmark reporting 7.0 seconds for the 964-job trace versus 107 seconds for a compact Gurobi model, and 16.7 versus 421 seconds for the 3340-job trace. These are repository-reported measurements, not independently rerun here; the specialized approach itself uses a general-purpose backend. Consult \code{scripts/lpfirst_bench.py} and its exact settings before interpreting them. Similarly, the fedmip README reports historical one-thread, 120-second tests on 28 Kramer and MIPLIB scheduling/packing instances: a particular v4 configuration solved 14, HiGHS 15 and Gurobi 22. Versions, hardware, settings and instance mix affect the result, and the figures do not characterize current development changes.
+
+For a defensible new study, record the commit and local changes, machine, solver versions, licensing, threads, seeds, limits, model generation and preprocessing time, objective scaling and tolerances. Compare the same feasible set and objective, validate each schedule independently, and report incumbent, valid bound, gap, status, memory and wall time including setup. Record unsolved and failed cases rather than silently dropping them; compare frontier coverage separately from per-point certification. Use multiple representative families and fixed limits, and distinguish performance improvements due to modeling from those due to the backend.
+
+\section{Source map}
+\begin{itemize}
+\item \code{src/fedhpc/data.py}, \code{model.py}, \code{formulations.py}: instance, objectives and compact models.
+\item \code{src/fedhpc/lpfirst.py}, \code{lp_backend.py}: placement master, proof strategy and backend adapters.
+\item \code{src/fedhpc/bpc.py}, \code{_ext/bpc_pricing.cpp}: path master and compiled pricing.
+\item \code{src/fedhpc/_ext/lp/}, \code{src/fedhpc/mip/}, \code{src/fedhpc/_ext/mip/}: native LP and branch-and-cut engines.
+\item \code{src/fedhpc/pareto.py}, \code{moea.py}, \code{ilssp.py}, \code{vrpsolver.py}: frontier orchestration, heuristics and external integration.
+\item \code{tests/test_lpfirst.py}, \code{test_fedlp.py}, \code{test_mip_solver.py}, \code{test_bpc_pricing.py}: representative verification; see related tests for options and components.
+\end{itemize}
+\begin{thebibliography}{9}
+\bibitem{highs} HiGHS project, \emph{HiGHS: linear optimization software}, \url{https://highs.dev/}, accessed 29 November 2026.
+\bibitem{scip} SCIP project, \emph{SCIP optimization suite}, \url{https://scipopt.org/}, accessed 29 November 2026.
+\bibitem{gurobi} Gurobi Optimization, \emph{Multiple Objectives}, \url{https://docs.gurobi.com/projects/optimizer/en/current/features/multiobjective.html}, accessed 29 November 2026.
+\end{thebibliography}
+\end{document}

@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -47,7 +48,7 @@ namespace fedmip {
     X(int, cut_stall_rounds) X(int, cut_stall_rounds_cheap) X(double, cut_gain_share) X(double, cut_frac_drop)  \
     X(double, cut_move) X(double, cut_cheap_lp_seconds) X(int, cut_rounds_expensive) X(long long, cut_cheap_max_nnz) \
     X(double, cut_min_improvement) X(double, cut_time_share) X(bool, heuristics) X(bool, rens)                  \
-    X(long long, rens_node_limit) X(double, rens_time_share) X(bool, rins) X(int, rins_frequency)               \
+    X(long long, rens_node_limit) X(double, rens_time_share) X(bool, rens_rounded) X(double, rens_rounded_target) X(bool, rins) X(int, rins_frequency)               \
     X(long long, rins_node_limit) X(double, rins_total_share) X(int, dive_frequency) X(double, fp_time_share)   \
     X(bool, schedule_heuristic) X(double, schedule_root_share) X(int, schedule_frequency)                       \
     X(double, dive_budget_ratio) X(long long, dive_budget_start) X(int, reliability) X(int, strong_candidates)  \
@@ -86,6 +87,10 @@ struct SolverOptions {
     bool heuristics = true, rens = true;
     long long rens_node_limit = 300;
     double rens_time_share = 0.2;
+    // RENS with too few integral LP values rounds the least fractional
+    // ones until this share is fixed (heuristics.hpp rens_bounds_rounded)
+    bool rens_rounded = true;
+    double rens_rounded_target = 0.6;   // HiGHS's first target
     bool rins = true;
     int rins_frequency = 50;
     long long rins_node_limit = 500;
@@ -956,15 +961,45 @@ private:
         }
         poll();
         if (o.rens && !o.sub_mip) {
+            // rens_rounded: HiGHS's RENS - a target share of the open
+            // integers fixed by rounding (least fractional first, each
+            // propagated), lowered after a sub-MIP that found nothing
+            // quickly; else every integral LP value fixed at once (that
+            // fixing left drayage-25-23's sub-MIP infeasible at once)
             std::vector<double> nl, nu;
-            if (rens_bounds(P, x, root_lb_, root_ub_, nl, nu)) {
-                const double left = std::chrono::duration<double>(deadline_ - Clock::now()).count();
+            const double share_end = o.rens_time_share * std::chrono::duration<double>(deadline_ - Clock::now()).count();
+            const auto t_rens = Clock::now();
+            double target = o.rens_rounded_target;
+            for (int attempt = 0; attempt < (o.rens_rounded ? 3 : 1); ++attempt, target *= 0.6) {
+                bool ok;
+                if (o.rens_rounded) {
+                    ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target);
+                    prop_->reset(root_lb_.data(), root_ub_.data());
+                } else
+                    ok = rens_bounds(P, x, root_lb_, root_ub_, nl, nu);
+                if (!ok) continue;
+                const double used = std::chrono::duration<double>(Clock::now() - t_rens).count();
+                const double budget = share_end - used;
+                if (budget < 0.2) break;
                 SolverOptions so;
-                so.time_limit = std::max(1.0, o.rens_time_share * left);
+                so.time_limit = std::max(0.2, budget);
                 so.node_limit = o.rens_node_limit, so.sub_mip = true, so.verbose = false, so.rens = false;
                 so.cut_rounds = 3, so.lp_options = o.lp_options;
-                Timed t(*this, "rens");
-                if (sub_mip(nl, nu, so, y)) try_solution(y, "rens");
+                if (have_inc_) so.cutoff = inc_obj_;
+                bool got;
+                {
+                    Timed t(*this, "rens");
+                    got = sub_mip(nl, nu, so, y);
+                }
+                if (std::getenv("FEDMIP_HEUR_TRACE"))
+                    std::fprintf(stderr, "rens target %.2f found %d (%.2fs)\n", target, (int)got,
+                                 std::chrono::duration<double>(Clock::now() - t_rens).count() - used);
+                if (got) {
+                    try_solution(y, "rens");
+                    break;
+                }
+                // a sub-MIP that ran its budget out: fewer fixings would not be cheaper
+                if (std::chrono::duration<double>(Clock::now() - t_rens).count() - used > 0.5 * budget) break;
             }
         }
         rins(x, root_lb_, root_ub_);
