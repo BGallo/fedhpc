@@ -22,6 +22,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -45,6 +46,10 @@ struct Postsolve {
         std::vector<int> cols;   // original column ids
         std::vector<double> coef;
         double cst;
+        // 0: x_j = cst + coef' x[cols]. 1: parallel columns merged, x_t +
+        // x_j became x_t (t = cols[0]; coef = t's and j's bounds before):
+        // split back, t as far as its bounds allow after j's lower bound
+        int kind = 0;
     };
     std::vector<Sub> stack;   // substitutions in the order applied
 
@@ -61,6 +66,13 @@ struct Postsolve {
         std::vector<double> x = fixed_value;
         for (size_t k = 0; k < kept_cols.size(); ++k) x[kept_cols[k]] = xr[k];
         for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+            if (it->kind == 1) {
+                const int t = it->cols[0];
+                const double z = x[t];
+                const double xt = std::min(it->coef[1], std::max(it->coef[0], z - it->coef[2]));
+                x[t] = xt, x[it->j] = z - xt;
+                continue;
+            }
             double v = 0.0;
             for (size_t t = 0; t < it->cols.size(); ++t) v += it->coef[t] * x[it->cols[t]];
             x[it->j] = it->cst + v;
@@ -68,16 +80,21 @@ struct Postsolve {
         return x;
     }
     std::vector<double> restrict_(const std::vector<double>& x) const {
+        // merged columns: the kept one holds their sum (in the order merged:
+        // a column merged into another was never a target itself afterwards)
+        std::vector<double> y(x);
+        for (const Sub& s : stack)
+            if (s.kind == 1) y[s.cols[0]] += y[s.j];
         std::vector<double> r(kept_cols.size());
-        for (size_t k = 0; k < kept_cols.size(); ++k) r[k] = x[kept_cols[k]];
+        for (size_t k = 0; k < kept_cols.size(); ++k) r[k] = y[kept_cols[k]];
         return r;
     }
 };
 
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
-    X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(probed) X(probe_fixed)      \
-    X(probe_tightened)
+    X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(aggregated) X(probed) X(probe_fixed)      \
+    X(probe_tightened) X(probe_substituted) X(parallel_cols)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -90,15 +107,18 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, probing) X(long long, probe_budget)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(long long, probe_budget)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
-    int max_rounds = 20;
+    int max_rounds = 200;   // rounds are cheap; doubletons chain over many (physiciansched6-2: 52)
     double feas_tol = 1e-9;
     bool tighten_coefficients = true, parallel_rows = true, doubletons = true, free_singletons = true;
+    bool aggregate = true;   // implied-free continuous columns in a few rows (aggregate())
     bool probing = true;
     long long probe_budget = 2000000;   // propagator entry visits
+    bool probe_substitute = true;
+    bool parallel_cols = true;          // identical columns of equal cost merged       // binaries probing ties together substituted out
     double max_ratio = 1e3;             // largest |a_i / a_j| a doubleton substitution accepts
 };
 
@@ -300,6 +320,13 @@ public:
                 }
                 if (k) st_.parallel_rows += k, changed = true;
             }
+            // --- 7b. parallel columns (identical, of equal cost and type):
+            //         merged into one with the bounds summed (HiGHS's
+            //         parallel columns; krka: 6435, physiciansched6-2: 30191)
+            if (o_.parallel_cols && !changed) {
+                const long long k = parallel_cols();
+                if (k) st_.parallel_cols += k, changed = true;
+            }
             // --- 8. doubleton equations
             if (o_.doubletons && !changed) {
                 const long long k = doubletons();
@@ -313,6 +340,16 @@ public:
             if (o_.free_singletons && !changed) {
                 const long long k = free_singletons();
                 if (k) st_.free_singletons += k, changed = true;
+            }
+            // --- 9b. implied-free continuous columns in a few rows,
+            //         substituted out through an equality (aggregation)
+            if (o_.aggregate && !changed) {
+                const long long k = aggregate();
+                if (k < 0) {
+                    status = "infeasible";
+                    break;
+                }
+                if (k) st_.aggregated += k, changed = true;
             }
             // --- 10. probing on binaries, once the rest is done
             if (o_.probing && !changed && !probed_once) {
@@ -584,6 +621,79 @@ private:
         return (long long)subs.size();
     }
 
+    // HiGHS's aggregator / free column substitution (HPresolve), for
+    // continuous columns in at most 4 rows: x_j = (b_i - sum_k a_ik x_k) /
+    // a_ij from an equality row i whose other columns imply x_j's bounds
+    // (so they can be dropped), replaced in j's other rows, row i dropped.
+    // A batch keeps substitutions apart: a pivot row unmodified so far, no
+    // substituted column in another's pivot row; a stable pivot (|a_ij| at
+    // least 1 % of the row's largest) and a bounded fill.
+    // neos-1445765: 19.6 k two-row columns.
+    long long aggregate() {
+        std::vector<std::vector<std::pair<int, double>>> rows_of(n_);
+        for (int i = 0; i < m_; ++i)
+            if (row_alive_[i])
+                for (const Entry& e : cur_[i]) rows_of[e.first].push_back({i, e.second});
+        std::vector<char> dirty(m_, 0), pinned(n_, 0), is_sub(n_, 0);
+        std::vector<Postsolve::Sub> subs;
+        std::vector<int> drop;
+        for (int j = 0; j < n_; ++j) {
+            if (!col_alive_[j] || int_[j] || pinned[j] || is_sub[j]) continue;
+            const auto& rj = rows_of[j];
+            if (rj.size() < 2 || rj.size() > 4) continue;
+            int best = -1;
+            double best_a = 0.0;
+            size_t best_len = SIZE_MAX;
+            for (auto [i, a] : rj) {
+                if (dirty[i] || !(row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i]))) continue;
+                if (cur_[i].size() < 2 || cur_[i].size() > 64) continue;
+                double amax = 0.0;
+                for (const Entry& e : cur_[i]) amax = std::max(amax, std::fabs(e.second));
+                if (std::fabs(a) < 0.01 * amax) continue;
+                if (cur_[i].size() < best_len) best = i, best_a = a, best_len = cur_[i].size();
+            }
+            if (best < 0) continue;
+            const int i = best;
+            const double aj = best_a;
+            // fill: each other row of j gets row i's other entries
+            if ((long long)(rj.size() - 1) * (long long)(cur_[i].size() - 1) > 64) continue;
+            std::vector<int> oc;
+            std::vector<double> oa;
+            bool clash = false;
+            double mn = 0.0, mx = 0.0;
+            for (const Entry& e : cur_[i]) {
+                if (e.first == j) continue;
+                if (is_sub[e.first]) clash = true;
+                oc.push_back(e.first), oa.push_back(e.second);
+                const double l = lb_[e.first], u = ub_[e.first];
+                mn += e.second > 0 ? e.second * l : e.second * u;
+                mx += e.second > 0 ? e.second * u : e.second * l;
+            }
+            if (clash || !std::isfinite(mn) || !std::isfinite(mx)) continue;
+            // no other substitution of this batch may run through j's rows
+            bool busy = false;
+            for (auto [r, a] : rj) busy |= dirty[r];
+            if (busy) continue;
+            const double b = row_hi_[i];
+            double lo = (b - mx) / aj, hi = (b - mn) / aj;
+            if (aj < 0) std::swap(lo, hi);
+            const double tol = 1e-9;
+            if (lo < lb_[j] - tol * (1 + std::fabs(lb_[j])) || hi > ub_[j] + tol * (1 + std::fabs(ub_[j]))) continue;
+            is_sub[j] = 1;
+            for (auto [r, a] : rj) dirty[r] = 1;
+            for (int k : oc) pinned[k] = 1;
+            std::vector<double> cf(oa.size());
+            for (size_t t = 0; t < oa.size(); ++t) cf[t] = -oa[t] / aj;
+            subs.push_back({j, std::move(oc), std::move(cf), b / aj});
+            drop.push_back(i);
+        }
+        if (subs.empty()) return 0;
+        substitute(subs);
+        for (const auto& sb : subs) col_alive_[sb.j] = 0, stack_.push_back(sb);
+        for (int i : drop) row_alive_[i] = 0;
+        return (long long)subs.size();
+    }
+
     long long free_singletons() {
         std::vector<int> cnt(n_, 0), row_of(n_, -1);
         std::vector<double> a_of(n_, 0.0);
@@ -628,6 +738,52 @@ private:
         return (long long)subs.size();
     }
 
+    long long parallel_cols() {
+        std::vector<std::vector<Entry>> C(n_);
+        for (int i = 0; i < m_; ++i)
+            for (const Entry& e : cur_[i]) C[e.first].push_back({i, e.second});
+        std::vector<std::pair<uint64_t, int>> h;
+        for (int j = 0; j < n_; ++j) {
+            if (!col_alive_[j] || C[j].empty() || lb_[j] == ub_[j]) continue;
+            uint64_t x = 1469598103934665603ULL ^ (uint64_t)int_[j];
+            auto mix = [&](uint64_t v) { x = (x ^ v) * 1099511628211ULL; };
+            double cj = c_[j];
+            uint64_t cb;
+            std::memcpy(&cb, &cj, 8);
+            mix(cb);
+            for (const Entry& e : C[j]) {
+                uint64_t vb;
+                double v = e.second;
+                std::memcpy(&vb, &v, 8);
+                mix((uint64_t)e.first), mix(vb);
+            }
+            h.push_back({x, j});
+        }
+        std::sort(h.begin(), h.end());
+        std::vector<char> target(n_, 0);
+        long long merged = 0;
+        for (size_t a = 0; a < h.size();) {
+            size_t b = a;
+            while (b < h.size() && h[b].first == h[a].first) ++b;
+            for (size_t p = a; p < b; ++p) {
+                const int t = h[p].second;
+                if (!col_alive_[t]) continue;
+                for (size_t q = p + 1; q < b; ++q) {
+                    const int k = h[q].second;
+                    if (!col_alive_[k] || target[k] || int_[k] != int_[t] || c_[k] != c_[t] || C[k] != C[t]) continue;
+                    if (int_[t] && (!std::isfinite(lb_[t]) || !std::isfinite(lb_[k]))) continue;
+                    Postsolve::Sub s{k, {t}, {lb_[t], ub_[t], lb_[k], ub_[k]}, 0.0, 1};
+                    lb_[t] += lb_[k], ub_[t] += ub_[k];
+                    col_alive_[k] = 0, target[t] = 1;
+                    stack_.push_back(std::move(s));
+                    ++merged;
+                }
+            }
+            a = b;
+        }
+        return merged;
+    }
+
     // --------------------------------------------------------------- probing
     long long probe() {
         Sub sub = make_sub();
@@ -643,6 +799,11 @@ private:
             if (sub.integer[k] && prop.lb()[k] == 0 && prop.ub()[k] == 1) order.push_back(k);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return cn[a] > cn[b]; });
         long long changes = 0, work = 0;
+        // binaries probing ties to j both ways (x_a = x_j or x_a = 1 - x_j)
+        // are substituted out (HiGHS's probing substitutions; bobin: 2904 ->
+        // 792 columns there)
+        std::vector<char> substituted(sub.n, 0), representative(sub.n, 0);
+        std::vector<Postsolve::Sub> equiv;
         std::vector<int> c0, c1;
         std::vector<double> l0, u0, l1, u1;
         for (int j : order) {
@@ -678,6 +839,13 @@ private:
                 if (a < b) ++p;
                 else if (b < a) ++q;
                 else {
+                    const double va = l0[o0[p]], vb = l1[o1[q]];
+                    if (o_.probe_substitute && sub.integer[a] && a != j && !substituted[a] && !representative[a] &&
+                        !substituted[j] && va == u0[o0[p]] && vb == u1[o1[q]] && prop.lb()[a] == 0.0 &&
+                        prop.ub()[a] == 1.0 && ((va == 0.0 && vb == 1.0) || (va == 1.0 && vb == 0.0))) {
+                        substituted[a] = 1, representative[j] = 1;
+                        equiv.push_back({sub.cols[a], {sub.cols[j]}, {vb - va}, va});
+                    }
                     const double nl = std::min(l0[o0[p]], l1[o1[q]]), nu = std::max(u0[o0[p]], u1[o1[q]]);
                     if (nl > prop.lb()[a] + 1e-9 || nu < prop.ub()[a] - 1e-9) tc.push_back(a), tl.push_back(nl), tu.push_back(nu);
                     ++p, ++q;
@@ -694,6 +862,20 @@ private:
                 const int j = sub.cols[k];
                 lb_[j] = std::max(lb_[j], prop.lb()[k]), ub_[j] = std::min(ub_[j], prop.ub()[k]);
             }
+        // a substituted column fixed later on (or its representative) needs
+        // no substitution: drop those
+        {
+            std::vector<Postsolve::Sub> keep;
+            for (auto& e : equiv)
+                if (lb_[e.j] < ub_[e.j] && lb_[e.cols[0]] < ub_[e.cols[0]]) keep.push_back(std::move(e));
+            equiv.swap(keep);
+        }
+        if (!equiv.empty()) {
+            substitute(equiv);
+            for (const auto& e : equiv) col_alive_[e.j] = 0, stack_.push_back(e);
+            st_.probe_substituted += (long long)equiv.size();
+            changes += (long long)equiv.size();
+        }
         return changes;
     }
     static void snapshot(Propagator& prop, size_t lev, std::vector<int>& c, std::vector<double>& l,

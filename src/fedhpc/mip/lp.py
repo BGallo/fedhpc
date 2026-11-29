@@ -89,6 +89,7 @@ class LpRelaxation:
         self.n_lp = k
         self.options = dict(options or {})
         self.options.setdefault("scale", 1)   # fedlp scales the MIP's LPs unless told not to (as lp_relaxation.hpp)
+        self.options.setdefault("dual_flip_min_rows", 0)   # bound flips at any size (as lp_relaxation.hpp)
         # sum fedlp's full stats over solves (scripts/profile.py turns it on)
         self.collect_stats = bool(os.environ.get("FEDHPC_LP_STATS"))
         self.deadline = float("inf")        # perf_counter time no solve may pass

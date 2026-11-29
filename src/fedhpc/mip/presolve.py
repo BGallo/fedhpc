@@ -59,12 +59,21 @@ class Postsolve:
     def expand(self, x_reduced: np.ndarray) -> np.ndarray:
         x = self.fixed_value.copy()
         x[self.kept_cols] = x_reduced
-        for j, cols, coef, const in reversed(self.stack):
+        for j, cols, coef, const, *kind in reversed(self.stack):
+            if kind and kind[0] == 1:   # parallel columns merged into cols[0] (presolve.hpp)
+                t = cols[0]
+                xt = min(coef[1], max(coef[0], x[t] - coef[2]))
+                x[t], x[j] = xt, x[t] - xt
+                continue
             x[j] = const + float(np.dot(coef, x[cols]))
         return x
 
     def restrict(self, x_original: np.ndarray) -> np.ndarray:
-        return x_original[self.kept_cols]
+        y = np.array(x_original, dtype=float)
+        for j, cols, coef, const, *kind in self.stack:
+            if kind and kind[0] == 1:
+                y[cols[0]] += y[j]
+        return y[self.kept_cols]
 
 
 @dataclass

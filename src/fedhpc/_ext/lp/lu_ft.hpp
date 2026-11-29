@@ -43,7 +43,9 @@ public:
         m_ = m;
         clear();
         spike_.assign(m, 0.0);
+        spike_nz_.clear();
         tmp_.assign(m, 0.0);
+        ftmp_.assign(m, 0.0);
         rowbuf_.assign(m, 0.0);
         w_.assign(m, 0.0);
     }
@@ -53,8 +55,17 @@ public:
         clear();
         diag_.assign(m, 0.0);
         prow_.assign(m, -1);
-        ucol_.assign(m, {});
-        urow_.assign(m, {});
+        // cleared, not reassigned: each column keeps its capacity (the
+        // reallocations were 6 % of a cut-heavy tree search's cycles)
+        ucol_.resize(m), urow_.resize(m);
+        for (auto& v : ucol_) v.clear();
+        for (auto& v : urow_) v.clear();
+        if (markowitz_) {
+            eta_of_row_.assign(m, -1);
+            singular_.clear();
+            if (!factor_markowitz(M, head)) return false;
+            return finish_factor(m);
+        }
         std::vector<int> rcount(m, 0);
         for (int c = 0; c < m; ++c) {
             const int j = head[c];
@@ -123,6 +134,11 @@ public:
                 if (!taken[r]) singular_.push_back({sing_pos[k++], r});
             return false;
         }
+        return finish_factor(m);
+    }
+
+    // after either factorization: U by rows, the row -> position map, L by rows
+    bool finish_factor(int m) {
         for (int c = 0; c < m; ++c)
             for (auto [p, x] : ucol_[c]) urow_[p].push_back({c, x});
         rowcol_.assign(m, -1);
@@ -146,29 +162,303 @@ public:
         return true;
     }
 
+    // Right-looking Markowitz LU of the basis (as HiGHS's HFactor builds):
+    // column singletons, then row singletons, then the pivot of least
+    // (r - 1)(c - 1) among the shortest columns and rows, at least 0.1 of
+    // its column's largest entry; the active submatrix updated by columns.
+    // It yields L as column etas in pivot order and U by columns, the forms
+    // the left-looking code produced. The left-looking one solved L for
+    // every column through a heap: with dense cut rows in the basis that was
+    // most of a tree search's time (mc11 with cuts in the tree: 2.6 ms a
+    // pivot).
+    // Off by default: on cvs16r128-89 and ns1208400 its U columns carry
+    // entries large against their diagonals, and the Forrest-Tomlin updates
+    // refuse the growth (89 refactorisations, 10x the dual pivots); pivots
+    // penalised against the whole column fixed one and not the other
+    bool markowitz_ = false;
+    void set_markowitz(bool on) { markowitz_ = on; }
+    struct Buckets {   // items 0..n-1 in doubly linked lists by count
+        std::vector<int> head, next, prev, cnt;
+        void init(int n, int maxc) {
+            head.assign(maxc + 2, -1), next.assign(n, -1), prev.assign(n, -1), cnt.assign(n, -1);
+        }
+        void insert(int i, int c) {
+            if (c >= (int)head.size()) head.resize(c + 2, -1);
+            cnt[i] = c, prev[i] = -1, next[i] = head[c];
+            if (head[c] >= 0) prev[head[c]] = i;
+            head[c] = i;
+        }
+        void remove(int i) {
+            const int c = cnt[i];
+            if (c < 0) return;
+            if (prev[i] >= 0) next[prev[i]] = next[i];
+            else head[c] = next[i];
+            if (next[i] >= 0) prev[next[i]] = prev[i];
+            cnt[i] = -1;
+        }
+        void move(int i, int c) {
+            remove(i);
+            insert(i, c);
+        }
+    };
+    std::vector<std::vector<int>> mk_cr_, mk_rc_;   // active: rows by column, columns by row
+    std::vector<std::vector<double>> mk_cv_;
+    std::vector<int> mk_pos_;
+    Buckets mk_cb_, mk_rb_;
+
+    bool factor_markowitz(const Model& M, std::vector<int>& head) {
+        const int m = m_;
+        auto& cr = mk_cr_;
+        auto& cv = mk_cv_;
+        auto& rc = mk_rc_;
+        cr.resize(m), cv.resize(m), rc.resize(m);
+        for (int i = 0; i < m; ++i) rc[i].clear();
+        if ((int)mk_pos_.size() != m) mk_pos_.assign(m, -1);
+        for (int c = 0; c < m; ++c) {
+            cr[c].clear(), cv[c].clear();
+            const int j = head[c];
+            const int* ix = M.col_idx(j);
+            const double* val = M.col_val(j);
+            // a column may hold a row twice: entries merged (a duplicate in
+            // the row lists corrupted memory on cvs16r128-89)
+            for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
+                if (val[k] == 0.0) continue;
+                const int r = ix[k];
+                if (mk_pos_[r] >= 0) {
+                    cv[c][mk_pos_[r]] += val[k];
+                } else {
+                    mk_pos_[r] = (int)cr[c].size();
+                    cr[c].push_back(r), cv[c].push_back(val[k]), rc[r].push_back(c);
+                }
+            }
+            for (int r : cr[c]) mk_pos_[r] = -1;
+        }
+        Buckets& cb = mk_cb_;
+        Buckets& rb = mk_rb_;
+        cb.init(m, m), rb.init(m, m);
+        for (int c = 0; c < m; ++c) cb.insert(c, (int)cr[c].size());
+        for (int i = 0; i < m; ++i) rb.insert(i, (int)rc[i].size());
+        std::vector<char> col_done(m, 0), row_done(m, 0);
+        std::vector<int>& pos = mk_pos_;
+        auto colmax = [&](int c) {
+            double mx = 0.0;
+            for (double v : cv[c]) mx = std::max(mx, std::fabs(v));
+            return mx;
+        };
+        auto value = [&](int r, int c) {
+            for (size_t t = 0; t < cr[c].size(); ++t)
+                if (cr[c][t] == r) return cv[c][t];
+            return 0.0;
+        };
+        auto erase_int = [](std::vector<int>& v, int key) {
+            for (size_t t = 0; t < v.size(); ++t)
+                if (v[t] == key) {
+                    v[t] = v.back(), v.pop_back();
+                    return;
+                }
+        };
+        std::vector<int> lrows;
+        std::vector<double> lmul;
+        std::vector<int> sing_cols;
+        // a dependent column (empty, or no entry above 1e-11, in the active
+        // submatrix) leaves without a pivot, as in the left-looking code: only
+        // those are offered to the basis repair
+        auto drop_col = [&](int c) {
+            for (int i : cr[c]) {
+                erase_int(rc[i], c);
+                rb.move(i, (int)rc[i].size());
+            }
+            cr[c].clear(), cv[c].clear();
+            cb.remove(c), col_done[c] = 2;
+            sing_cols.push_back(c);
+        };
+        int done = 0;
+        while (done + (int)sing_cols.size() < m) {
+            int pc = -1, pr = -1;
+            if (cb.head.size() > 0 && cb.head[0] >= 0) {
+                drop_col(cb.head[0]);
+                continue;
+            }
+            if (cb.head.size() > 1 && cb.head[1] >= 0) {
+                pc = cb.head[1], pr = cr[pc][0];
+                if (std::fabs(cv[pc][0]) <= 1e-11) {
+                    drop_col(pc);
+                    continue;
+                }
+            } else if (rb.head.size() > 1 && rb.head[1] >= 0) {
+                for (int r = rb.head[1]; r >= 0 && pc < 0; r = rb.next[r]) {
+                    const int c = rc[r][0];
+                    const double a = std::fabs(value(r, c));
+                    if (a >= 0.1 * colmax(c) && a > 1e-11) pc = c, pr = r;
+                }
+            }
+            if (pc < 0) {   // Markowitz search
+                double best = INFINITY;
+                const int maxc = (int)std::max(cb.head.size(), rb.head.size());
+                for (int k = 2; k < maxc; ++k) {
+                    if (k < (int)cb.head.size()) {
+                        int seen = 0;
+                        for (int c = cb.head[k]; c >= 0 && seen < 4; c = cb.next[c], ++seen) {
+                            const double mx = colmax(c);
+                            for (size_t t = 0; t < cr[c].size(); ++t) {
+                                const double a = std::fabs(cv[c][t]);
+                                if (a < 0.1 * mx || a <= 1e-11) continue;
+                                const double mk = (double)(k - 1) * (double)(rc[cr[c][t]].size() - 1);
+                                if (mk < best) best = mk, pc = c, pr = cr[c][t];
+                            }
+                        }
+                        if (pc >= 0 && best <= (double)(k - 1) * (k - 1)) break;
+                    }
+                    if (k < (int)rb.head.size()) {
+                        int seen = 0;
+                        for (int r = rb.head[k]; r >= 0 && seen < 4; r = rb.next[r], ++seen)
+                            for (int c : rc[r]) {
+                                const double a = std::fabs(value(r, c));
+                                if (a < 0.1 * colmax(c) || a <= 1e-11) continue;
+                                const double mk = (double)(k - 1) * (double)(cr[c].size() - 1);
+                                if (mk < best) best = mk, pc = c, pr = r;
+                            }
+                        if (pc >= 0 && best <= (double)(k - 1) * k) break;
+                    }
+                }
+            }
+            if (pc < 0) {   // the limited search found nothing: every active column
+                double best = INFINITY;
+                std::vector<int> dead;
+                for (int c = 0; c < m; ++c) {
+                    if (col_done[c]) continue;
+                    const double mx = colmax(c);
+                    if (mx <= 1e-11) {
+                        dead.push_back(c);
+                        continue;
+                    }
+                    for (size_t t = 0; t < cr[c].size(); ++t) {
+                        const double a = std::fabs(cv[c][t]);
+                        if (a < 0.1 * mx || a <= 1e-11) continue;
+                        const double mk = (double)(cr[c].size() - 1) * (double)(rc[cr[c][t]].size() - 1);
+                        if (mk < best) best = mk, pc = c, pr = cr[c][t];
+                    }
+                }
+                for (int c : dead) drop_col(c);
+                if (pc < 0) break;
+            }
+            // eliminate: pivot (pr, pc)
+            double piv = 0.0;
+            lrows.clear(), lmul.clear();
+            for (size_t t = 0; t < cr[pc].size(); ++t)
+                if (cr[pc][t] == pr) piv = cv[pc][t];
+            for (size_t t = 0; t < cr[pc].size(); ++t) {
+                const int i = cr[pc][t];
+                if (i == pr) continue;
+                lrows.push_back(i), lmul.push_back(cv[pc][t] / piv);
+            }
+            lpiv_.push_back(pr);
+            eta_of_row_[pr] = (int)lpiv_.size() - 1;
+            for (size_t t = 0; t < lrows.size(); ++t)
+                if (std::fabs(lmul[t]) > 1e-14) lidx_.push_back(lrows[t]), lval_.push_back(lmul[t]);
+            lstart_.push_back((int)lidx_.size());
+            // the pivot column leaves its rows
+            for (int i : lrows) {
+                erase_int(rc[i], pc);
+                rb.move(i, (int)rc[i].size());
+            }
+            col_done[pc] = 1, cb.remove(pc);
+            cr[pc].clear(), cv[pc].clear();
+            // the pivot row: U entries, and the update of its columns
+            for (int c2 : rc[pr]) {
+                if (c2 == pc) continue;
+                std::vector<int>& R = cr[c2];
+                std::vector<double>& V = cv[c2];
+                for (size_t t = 0; t < R.size(); ++t) pos[R[t]] = (int)t;
+                double apc = 0.0;
+                if (pos[pr] < 0) {   // not in this column (cannot happen with merged entries)
+                    for (int i : R) pos[i] = -1;
+                    continue;
+                }
+                {
+                    const int t = pos[pr];
+                    apc = V[t];
+                    // remove row pr from column c2
+                    const int last = (int)R.size() - 1;
+                    pos[R[last]] = t, R[t] = R[last], V[t] = V[last];
+                    R.pop_back(), V.pop_back();
+                    pos[pr] = -1;
+                }
+                if (apc != 0.0) ucol_[c2].push_back({pr, apc});
+                for (size_t t = 0; t < lrows.size(); ++t) {
+                    const int i = lrows[t];
+                    const double d = -lmul[t] * apc;
+                    if (d == 0.0) continue;
+                    if (pos[i] >= 0) {
+                        V[pos[i]] += d;
+                    } else {
+                        pos[i] = (int)R.size();
+                        R.push_back(i), V.push_back(d);
+                        rc[i].push_back(c2);
+                        rb.move(i, (int)rc[i].size());
+                    }
+                }
+                for (int i : R) pos[i] = -1;
+                cb.move(c2, (int)R.size());
+            }
+            row_done[pr] = 1, rb.remove(pr);
+            rc[pr].clear();
+            diag_[pc] = piv, prow_[pc] = pr;
+            ord_.push_back(pc);
+            ++done;
+        }
+        if (done < m) {
+            std::vector<int> pcs = sing_cols, rows;
+            for (int c = 0; c < m; ++c)
+                if (!col_done[c]) pcs.push_back(c);
+            for (int r = 0; r < m; ++r)
+                if (!row_done[r]) rows.push_back(r);
+            for (size_t k = 0; k < pcs.size() && k < rows.size(); ++k) singular_.push_back({pcs[k], rows[k]});
+            return false;
+        }
+        return true;
+    }
+
     void ftran(const Model& M, int j, double* out) override {
         std::vector<double>& v = spike_;
-        std::fill(v.begin(), v.end(), 0.0);
+        for (int i : spike_nz_) v[i] = 0.0;   // the last spike's entries: v is zero elsewhere
         const int* ix = M.col_idx(j);
         const double* val = M.col_val(j);
         nzf_.clear();
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
-            v[ix[k]] = val[k];
-            if (!seenf_[ix[k]]) seenf_[ix[k]] = 1, nzf_.push_back(ix[k]);
-        }
-        apply_L_sparse(v.data(), nzf_, seenf_);
-        apply_R_pattern(v.data(), nzf_, seenf_);
-        for (int i : nzf_) seenf_[i] = 0;
-        // keep the spike (M a_j) for update(); solve U into out
-        std::copy(v.begin(), v.end(), tmp_.begin());
-        out_nz_.clear();
-        if (hyper() && (int)nzf_.size() * kSparseU < m_) {
-            std::fill(out, out + m_, 0.0);
-            solve_U_sparse(tmp_.data(), out, nzf_, out_nz_);
+        if (l_col_dense_ >= kHyperDensity) {
+            // the spike (L and R applied) has been dense: plain passes, then
+            // its pattern by one scan (the heap of the sparse L solve paid
+            // per entry it reached: with dense cut rows in the basis it was
+            // 37 % of a tree search's cycles, mc11)
+            for (int k = 0, n = M.col_nnz(j); k < n; ++k) v[ix[k]] = val[k];
+            apply_L(v.data());
+            apply_R(v.data());
+            for (int i = 0; i < m_; ++i)
+                if (v[i] != 0.0) nzf_.push_back(i);
         } else {
-            solve_U(tmp_.data(), out, &out_nz_);
+            for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
+                v[ix[k]] = val[k];
+                if (!seenf_[ix[k]]) seenf_[ix[k]] = 1, nzf_.push_back(ix[k]);
+            }
+            apply_L_sparse(v.data(), nzf_, seenf_);
+            apply_R_pattern(v.data(), nzf_, seenf_);
+            for (int i : nzf_) seenf_[i] = 0;
         }
+        l_col_dense_ = 0.9 * l_col_dense_ + 0.1 * (double)nzf_.size() / m_;
+        spike_nz_.assign(nzf_.begin(), nzf_.end());   // the spike (M a_j) is zero outside it
+        // keep the spike for update(); solve U into out from a copy in
+        // ftmp_, which the solves leave all zero (clear_rows), so only the
+        // spike's entries are copied
+        for (int i : nzf_) ftmp_[i] = v[i];
+        out_nz_.clear();
+        if (hyper() && (int)nzf_.size() * kSparseU < m_ && col_dense_ < kHyperDensity) {
+            std::fill(out, out + m_, 0.0);
+            solve_U_sparse(ftmp_.data(), out, nzf_, out_nz_, true);
+        } else {
+            solve_U(ftmp_.data(), out, &out_nz_, true);
+        }
+        col_dense_ = 0.9 * col_dense_ + 0.1 * (double)out_nz_.size() / m_;
         have_spike_ = true;
     }
     void ftran_inplace(double* x) override {
@@ -186,26 +476,31 @@ public:
     // columns it reaches; nzf_ holds x's pattern on entry
     void ftran_pattern(double* x) {
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        if (hyper() && (int)nzf_.size() * kSparse < m_) {
+        if (hyper() && (int)nzf_.size() * kSparse < m_ && l_inplace_dense_ < kHyperDensity) {
             for (int i : nzf_) seenf_[i] = 1;
             apply_L_sparse(x, nzf_, seenf_);
             apply_R_pattern(x, nzf_, seenf_);
             for (int i : nzf_) seenf_[i] = 0;
-            if ((int)nzf_.size() * kSparseU < m_) {
-                std::copy(x, x + m_, tmp_.begin());
-                std::fill(x, x + m_, 0.0);
-                inplace_nz_.clear();
-                solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
-                inplace_valid_ = true;
-                return;
-            }
+            l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
+            inplace_nz_.clear();
             std::copy(x, x + m_, tmp_.begin());
-            solve_U(tmp_.data(), x);
-            inplace_valid_ = false;
+            if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity) {
+                std::fill(x, x + m_, 0.0);
+                solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
+            } else {
+                solve_U(tmp_.data(), x, &inplace_nz_);
+            }
+            inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)inplace_nz_.size() / m_;
+            inplace_valid_ = true;
             return;
         }
         apply_L(x);
         apply_R(x);
+        if (hyper()) {   // the spike's density, for the next call's choice
+            int c = 0;
+            for (int i = 0; i < m_; ++i) c += x[i] != 0.0;
+            l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)c / m_;
+        }
         std::copy(x, x + m_, tmp_.begin());
         solve_U(tmp_.data(), x);
         inplace_valid_ = false;
@@ -353,7 +648,10 @@ public:
         }
         urow_[pk].clear();
         // 3. the spike becomes column c: its entry at pk joins w, the rest U
-        for (int p = 0; p < m_; ++p) {
+        // the spike is zero outside its pattern: walk that, in row order
+        // (the order the U entries are appended in, so solves sum as before)
+        std::sort(spike_nz_.begin(), spike_nz_.end());
+        for (int p : spike_nz_) {
             const double x = spike_[p];
             if (std::fabs(x) <= 1e-14) continue;
             if (p == pk) {
@@ -416,6 +714,8 @@ private:
     std::vector<int> prow_, ord_;
     std::vector<std::vector<std::pair<int, double>>> ucol_, urow_;
     std::vector<double> spike_, tmp_, rowbuf_, w_;
+    std::vector<double> ftmp_;     // ftran(M, j)'s U work vector, all zero between calls
+    std::vector<int> spike_nz_;    // spike_'s pattern (zero outside it)
     std::vector<int> eta_of_row_, nzf_;   // L eta pivoting on each row; ftran's pattern
     std::vector<int> out_nz_;             // last ftran(M, j, out)'s nonzero positions
     std::vector<char> seenf_;
@@ -430,6 +730,15 @@ private:
     // sparse paths below these densities (1/k of m): L and R by pattern,
     // U by its reach (DFS) - which pays off to about a quarter of m
     static constexpr int kSparse = 4, kSparseU = 4;
+    // Predicted result density of FTRAN's U solve, per kind (the entering
+    // column; in-place solves: DSE's tau, flips), as HiGHS predicts it: the
+    // reach DFS costs several times the plain loop per column it visits, so
+    // it runs only while recent results stayed under kHyperDensity of m. A
+    // sparse right-hand side can fill in: on ex10 (m 70 k) rho is 0.5 %
+    // dense and tau 23 %, and the DFS took two thirds of the root LP.
+    static constexpr double kHyperDensity = 0.10;
+    double col_dense_ = 0.0, inplace_dense_ = 0.0;
+    double l_col_dense_ = 0.0, l_inplace_dense_ = 0.0;   // the same for the spike after L and R
     // below this many rows the dense loops win (the reach DFS, heaps and
     // pattern upkeep cost more than they skip): masters of a few hundred
     // rows keep the plain solves, and their pivot paths
@@ -572,13 +881,17 @@ private:
         std::reverse(topo.begin(), topo.end());
     }
     // U x = v over the reach of v's rows (rows); x zero on entry
-    void solve_U_sparse(double* v, double* x, const std::vector<int>& rows, std::vector<int>& nz) {
+    // clear_rows: zero each pivot row of v once read, leaving v all zero
+    // (every row v can hold or receive is a pivot row of the reach)
+    void solve_U_sparse(double* v, double* x, const std::vector<int>& rows, std::vector<int>& nz,
+                        bool clear_rows = false) {
         startf_.clear();
         for (int p : rows)
             if (v[p] != 0.0) startf_.push_back(rowcol_[p]);
         reach(startf_, false, topo_);
         for (int c : topo_) {
             const double xc = v[prow_[c]] / diag_[c];
+            if (clear_rows) v[prow_[c]] = 0.0;
             if (xc == 0.0) continue;
             x[c] = xc;
             nz.push_back(c);
@@ -587,10 +900,11 @@ private:
     }
 
     // U x = v (v by rows, consumed), x by position; nz collects x's pattern
-    void solve_U(double* v, double* x, std::vector<int>* nz = nullptr) const {
+    void solve_U(double* v, double* x, std::vector<int>* nz = nullptr, bool clear_rows = false) const {
         for (int i = (int)ord_.size() - 1; i >= 0; --i) {
             const int c = ord_[i];
             const double xc = v[prow_[c]] / diag_[c];
+            if (clear_rows) v[prow_[c]] = 0.0;
             x[c] = xc;
             if (xc == 0.0) continue;
             if (nz) nz->push_back(c);

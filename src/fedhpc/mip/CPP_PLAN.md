@@ -44,6 +44,47 @@ Every C++ component mirrors a Python one that exists and is tested today,
 so each can be checked against its reference (as `Propagator` is against
 `PyPropagator`): same inputs, same outputs up to tie-breaking.
 
+## Round 12 (2026-11-29): towards HiGHS on MIPLIB, Gurobi on scheduling
+
+Goal: parity with HiGHS on general MIP (MIPLIB 2017, all 240) and with Gurobi
+on scheduling, arc-flow first. HiGHS's source is the reference; ports
+follow it with attribution (MIT).
+
+Measured, MIPLIB 240 at 60 s (same-run A/Bs, `results/mip_bench/miplib240_v*.jsonl`):
+
+| | solved | incumbent |
+|---|---:|---:|
+| round 11 (`v2`) | 21 | 147 |
+| fedlp per-pivot work (`v3`) | 25 | 153 |
+| + path cuts, dual-first root, root-dive cap (`v5`) | 23 / 21 without path cuts | 150 |
+| + bound flips at any size on infeasible starts (`v6`) | 26 / 22 without | 151 |
+| HiGHS | 66 | 194 |
+| Gurobi | 109 | 222 |
+
+What went in:
+- **fedlp per pivot:**
+  - LuFT predicts FTRAN result density (U, and L+R for the spike) and solves densely above 10 %; the reach DFS had been taking two thirds of ex10's root LP;
+  - the dual's row choice scans a list of violated rows;
+  - rho, tau, the flip vector and the spike are copied and cleared by pattern.
+
+  neos-5049753-cuanza: 8.7 -> 2.0 ms a pivot, ahead of HiGHS's 2.3; ex10 1.2 ms (HiGHS 2.4).
+- **Path cuts** (`cutgen.hpp`): HiGHS's path aggregation separator with its transformed LP (variable-bound substitution, row slacks) and cut generation (lifted knapsack, mixed-binary and mixed-integer covers, c-MIR with scale and complementation search, integral postprocessing). Root bounds: mc11 980 -> 10308, p200x1188c 7367 -> 12214 (HiGHS 11640), sp150x300d 56 -> 67. Validity tests by enumeration, and with an LP per integer assignment.
+- **Root LP:** wide LPs race the dual first (5 x rows pivots, 3 % of the limit), then the primal policy: AF_N50_M2_R4 13.6 -> 2.6 s, AF_N100_M10_R9 6.3 -> 0.19 s.
+- **Root dive** within 5 % of the limit (it took 25 of 120 s on AF_N50_M2_R4).
+- **Bound flips at any size** on primal-infeasible starts (fedmip's LPs; fedlp keeps 3000 for lpfirst). Node LPs had restarted in primal phase 1: binkar10_1 460 k pivots, timtab1 1.66 M.
+- **Incumbents checked on the original model after postsolve.** sp150x300d's was 2.4e-6 off a row.
+- **Cuts in the tree:** path cuts added, DSE weights carried through appended rows, and cut ageing with a stash (`cut_age_limit`). Neutral across the 240 (25 vs 26 solved), so off by default. The cost is LP row changes: every append or removal rebuilds the model and refactorises with the left-looking LU (mc11: 2.6 ms a pivot with cuts in the LP).
+
+Diagnosed, not yet fixed:
+1. **Presolve:** HiGHS without presolve loses 16 of the 47 instances it solves and fedmip does not. Missing in fedmip:
+   - aggregation of implied-free columns (neos-1445765: 20.6 k -> 2.1 k columns);
+   - probing with substitutions (neos-787933: 63.7 k -> 1.7 k columns; ex9 and ex10 solved in presolve);
+   - parallel rows beyond duplicates (neos-3402294-bobin: 586 k -> 33 k rows);
+   - dominated columns.
+2. **Cut separation at nodes:** HiGHS without it loses 9 of the other 31 (beasleyC3, binkar10_1, mc11, timtab1, ...). This needs cheap row changes in fedlp (in-place append, ageing without rebuild) and a faster factorisation (right-looking Markowitz, as HFactor).
+3. **Pivot counts on degenerate LPs** (trento1 23x, qap10 7x HiGHS's). The cost perturbation is chaotic: HiGHS's base (`dual_perturb_mode=1`) and a fixed value per column were both mixed.
+4. **Scheduling** (Kramer N = 50/100: 24-25 of 36 against Gurobi's 28): node LPs take 2.6-4x Gurobi's pivots per node; strong branching takes 19 %.
+
 ## Round 11 (2026-11-28): Python solve retired, LP correctness
 
 **The Python solve is retired.** `solver.py` is now `MipOptions`,
@@ -370,3 +411,28 @@ and on neos859080 / neos17 / bppc4-08 the node LP is the bound now
 - Tests port with the code: the enumeration-based validity tests (cuts,
   cliques, propagation, presolve) call the C++ components through the
   module, the Gurobi-checked end-to-end tests stay as they are.
+
+## Round 13 (2026-11-29): right-looking Markowitz LU — negative, off by default
+
+- `LuFT::factor_markowitz` (fedlp option `lu_markowitz`, default false): right-looking
+  Markowitz LU (column singletons, row singletons, least (r-1)(c-1) among the shortest
+  columns/rows, threshold 0.1), output in LuFT's existing form so FTRAN/BTRAN/FT updates are
+  unchanged. Dependent columns are skipped and only they are offered to the basis repair
+  (the first version stopped at the first one and handed every unpivoted column over: the
+  repair then gave up and a failed factor was used — heap overflow on cvs16r128-89 and
+  traininstance6, both killed in the v8 bench).
+- v8 (240 @ 60 s, same run, Markowitz on vs off): 26 vs 25 solved, 145 vs 151 with an
+  incumbent (2 of the 6 the crashes), faster on 7 / slower on 16 of 23 both solved; Kramer
+  24/36 both.
+- Cause: U columns with entries large against their diagonal; the FT update's growth check
+  (kMaxGrowth 1e4) refuses them — cvs16r128-89: 89 growth failures, 404 refactorisations,
+  73 k dual pivots vs 7.5 k left-looking; ns1208400 148 k vs 17 k. Penalising pivots below
+  0.01 of the whole column (U part included) fixed ns1208400 (24 k) and made cvs worse (310 k).
+- What it did buy: mc11 with tree cuts went from 17-50 nodes to ~60 (factorisation no
+  longer dominant: ftran/btran/dual now are).
+- Tree cuts (still off by default): `tree_cut_max_rows` now caps cut rows *in the LP*
+  (ageing keeps separation going); aged rows leave in batches only at separation nodes;
+  stashed rows come back only at separation nodes and only when violated by efficacy 1e-5.
+  9 HiGHS-only instances: binkar10_1 and neos-1582420 now solve (28-32 s) with
+  freq 1-2/age 10, the rest unchanged or worse (neos5, timtab1, ns1208400 lose throughput).
+  Needs per-instance gating before it can be a default.

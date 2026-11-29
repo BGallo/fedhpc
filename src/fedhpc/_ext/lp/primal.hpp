@@ -184,7 +184,16 @@ struct Options {
     // cheap and the dual lost the bench (0.87 vs 0.53 s). Branch and price's
     // columns are unbounded, so its masters keep the primal regardless.
     bool dual_flip = true;
-    int dual_flip_min_rows = 3000;
+    // -1 (unset): 3000. fedmip's LPs use 0: after branching, restores and
+    // perturbation, MIP node LPs start dual infeasible only in boxed columns
+    // often enough that without flips binkar10_1 spent 460 k pivots in primal
+    // phase 1 (34.8 k nodes with flips against 23.3 k, timtab1 50 k against 17 k)
+    int dual_flip_min_rows = -1;
+    // true: the sparse LU factorises right-looking with Markowitz pivoting
+    // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
+    // default); false: the left-looking one (sparsest column first)
+    bool lu_markowitz = false;
+    int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them
     bool bfrt = true;
     // the dual simplex perturbs costs against dual degeneracy
@@ -209,6 +218,9 @@ struct Options {
     // FTRAN's R etas growing)
     int dual_refactor_interval = 200;
     double dual_perturb_scale = 1e-6;
+    // 0: perturbations dual_perturb_scale (1 + |c_j|) U[0.5, 1.5); 1: HiGHS's
+    // base from the largest cost (dual_phase)
+    int dual_perturb_mode = 0;
     int work_min = 500;
     double work_per_row = 3.0;
     // warm_start reaches a basis that differs from the current one in at
@@ -354,6 +366,25 @@ private:
     std::vector<double> alpha_, rho_, acc_;
     std::vector<int> anz_, rnz_;   // nonzero positions of alpha_ and rho_
     std::vector<double> dse_, tau_;   // dual steepest-edge weights per basis position
+    // rho_ / tau_ copied by pattern: each zero outside its *_pat_ unless
+    // *_dense_ (a full write since, so the next copy clears it all)
+    std::vector<int> rho_pat_, tau_pat_, flip_pat_;
+    bool rho_dense_ = true, tau_dense_ = true, flip_dense_ = true;
+    // dst = src where src is zero outside pat (length m), with dst zero
+    // outside dst_pat (or dst_dense) on entry; afterwards dst_pat = pat
+    static void copy_by_pattern(std::vector<double>& dst, std::vector<int>& dst_pat, bool& dst_dense, const double* src,
+                                const std::vector<int>& pat, int m) {
+        if ((int)dst.size() != m) {
+            dst.assign(m, 0.0);
+        } else if (dst_dense) {
+            std::fill(dst.begin(), dst.end(), 0.0);
+        } else {
+            for (int k : dst_pat) dst[k] = 0.0;
+        }
+        dst_dense = false;
+        dst_pat.assign(pat.begin(), pat.end());
+        for (int k : pat) dst[k] = src[k];
+    }
     // DSE weights stay finite, nothing more: an infinite weight scores its
     // row zero, and a dual that cannot see a violated row stops short of
     // feasibility (AF_N100_M10: "optimal" with rows violated by 32). Capping
@@ -641,8 +672,11 @@ private:
 
     void make_factor() {
         const int m = M_.rows();
-        if (opt.factor == 3 || (opt.factor == 0 && m > opt.dense_max_rows))
-            fac_ = std::make_unique<LuFT>();
+        if (opt.factor == 3 || (opt.factor == 0 && m > opt.dense_max_rows)) {
+            auto lu = std::make_unique<LuFT>();
+            lu->set_markowitz(opt.lu_markowitz);
+            fac_ = std::move(lu);
+        }
         else if (opt.factor == 2) fac_ = std::make_unique<SparsePFI>();
         else fac_ = std::make_unique<DenseFactor>();
         fac_->reset(m);
@@ -790,6 +824,7 @@ public:
         const int m = M_.rows(), n = M_.cols();
         const double* rr = fac_->row(i);
         rho_.assign(rr, rr + m);
+        rho_dense_ = true;
         for (int j = 0; j < n; ++j) {
             const char sj = st_[j];
             if (sj == BASIC || sj == DEAD) continue;
@@ -1208,6 +1243,7 @@ private:
                 FEDLP_TIME(t_btran);
                 const double* rr = fac_->row(r);
                 rho_.assign(rr, rr + m);
+                rho_dense_ = true;
                 rho_pattern();
             }
             const double td = d_[q] / arq;
@@ -1624,12 +1660,33 @@ private:
         const int n = M_.cols();
         std::vector<std::pair<int, double>> saved;
         unsigned long long h = 0x9E3779B97F4A7C15ull;
+        // the base: dual_perturb_scale (mode 0), or HiGHS's rule (mode 1):
+        // 5e-7 bigc with bigc the largest |c_j|, its fourth root above 100,
+        // at most 1 with under 1 % boxed columns. On costs far from 1 the
+        // fixed base is tens of times smaller, and the dual crawls in steps
+        // of its size (trento1, qap10: 7-20x HiGHS's pivots)
+        double base = opt.dual_perturb_scale, rlo = 0.5;
+        if (opt.dual_perturb_mode == 1) {
+            double bigc = 0.0;
+            int boxed = 0, live = 0;
+            for (int j = M_.rows(); j < n; ++j) {
+                if (st_[j] == DEAD) continue;
+                ++live;
+                bigc = std::max(bigc, std::fabs(M_.obj(j)));
+                if (std::isfinite(M_.lb(j)) && std::isfinite(M_.ub(j)) && M_.lb(j) != M_.ub(j)) ++boxed;
+            }
+            if (bigc > 100.0) bigc = std::sqrt(std::sqrt(bigc));
+            if (live > 0 && boxed < 0.01 * live) bigc = std::min(bigc, 1.0);
+            base = 5e-7 * bigc, rlo = 1.0;   // (1 + U[0, 1))
+        }
+        // (a fixed hashed value per column, as HiGHS draws one per column,
+        // was mixed: binkar10_1 +19 % nodes, mc11 -13 %, timtab1 -46 %)
         for (int j = M_.rows(); j < n; ++j) {   // structurals (slacks have no cost)
             const char sj = st_[j];
             if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
             h ^= h << 13, h ^= h >> 7, h ^= h << 17;
-            const double r = 0.5 + (double)(h >> 11) * (1.0 / 9007199254740992.0);
-            const double c = M_.obj(j), dl = opt.dual_perturb_scale * (1.0 + std::fabs(c)) * r;
+            const double r = rlo + (double)(h >> 11) * (1.0 / 9007199254740992.0);
+            const double c = M_.obj(j), dl = base * (1.0 + std::fabs(c)) * r;
             saved.push_back({j, c});
             const double sh = sj == AT_LB ? dl : -dl;
             M_.set_obj(j, c + sh);
@@ -1655,7 +1712,26 @@ private:
     void all_infeas() {
         const int m = M_.rows();
         infeas_.resize(m);
-        for (int i = 0; i < m; ++i) infeas_[i] = infeas_of(i);
+        inf_at_.assign(m, -1);
+        inf_list_.clear();
+        for (int i = 0; i < m; ++i) set_inf(i, infeas_of(i));
+    }
+    // infeas_[i] = v, keeping inf_list_ (the rows with a violation; inf_at_
+    // their places in it) current: the dual's row choice scans that list
+    // only, not every row (ex10, neos-631710: m 70-170 k, a few hundred
+    // violated rows near the end)
+    std::vector<int> inf_list_, inf_at_;
+    void set_inf(int i, double v) {
+        infeas_[i] = v;
+        int& at = inf_at_[i];
+        if (v != 0.0) {
+            if (at < 0) at = (int)inf_list_.size(), inf_list_.push_back(i);
+        } else if (at >= 0) {
+            const int last = inf_list_.back();
+            inf_list_[at] = last, inf_at_[last] = at;
+            inf_list_.pop_back();
+            at = -1;
+        }
     }
 
     bool dual_ws() const { return opt.dual_sift && opt.sifting; }
@@ -1779,12 +1855,13 @@ private:
             {
                 const double* inf = infeas_.data();
                 const double* w = dse_.data();
-                for (int i = 0; i < m; ++i) {
+                // the violated rows only; ties go to the lowest index, as a
+                // scan in index order gives
+                for (int i : inf_list_) {
                     const double v = inf[i];
-                    if (v == 0.0) continue;
                     any = true;
                     const double sc = dse ? v * v / w[i] : std::fabs(v);
-                    if (sc > best) best = sc, worst = std::fabs(v), r = i, below = v < 0;
+                    if (sc > best || (sc == best && sc > 0.0 && i < r)) best = sc, worst = std::fabs(v), r = i, below = v < 0;
                 }
             }
             if (r < 0 && any) {
@@ -1833,7 +1910,13 @@ private:
             // pivot row over the nonbasic columns
             {
                 const double* rr = fac_->row(r);
-                rho_.assign(rr, rr + m);
+                const std::vector<int>* rz = fac_->row_nz();
+                if (rz && (int)rz->size() * 8 < m) {
+                    copy_by_pattern(rho_, rho_pat_, rho_dense_, rr, *rz, m);   // no O(m) copy
+                } else {
+                    rho_.assign(rr, rr + m);
+                    rho_dense_ = true;
+                }
                 rho_pattern();
             }
             FEDLP_LAP(t_dbtran);
@@ -1966,7 +2049,7 @@ private:
                 const double bound = below ? lbw(l) : ubw(l);
                 if (worst <= opt.feas_accept * (1.0 + std::fabs(bound))) {
                     xb_[r] = bound;   // rounding no pivot can fix: accept it
-                    infeas_[r] = 0.0;
+                    set_inf(r, 0.0);
                     verified_[0] = -1;
                     nzj.clear();
                     continue;
@@ -2079,7 +2162,8 @@ private:
             const size_t k0 = flipped_.size();
             if (k0 > 0) {
                 // the flips' effect on x_B: one FTRAN of their combined column
-                flipv_.assign(m, 0.0);
+                if ((int)flipv_.size() != m || flip_dense_) flipv_.assign(m, 0.0);
+                else for (int k : flip_pat_) flipv_[k] = 0.0;   // zero outside the last result's pattern
                 fnz_.clear();
                 for (const int j : flipped_) {
                     const double nx = st_[j] == AT_LB ? ubw(j) : lbw(j);
@@ -2095,8 +2179,10 @@ private:
                 }
                 fac_->ftran_inplace(flipv_.data(), fnz_);
                 if (const std::vector<int>* nz = fac_->inplace_nz()) {
-                    for (int i : *nz) xb_[i] -= flipv_[i], infeas_[i] = infeas_of(i);
+                    for (int i : *nz) xb_[i] -= flipv_[i], set_inf(i, infeas_of(i));
+                    flip_pat_.assign(nz->begin(), nz->end()), flip_dense_ = false;
                 } else {
+                    flip_dense_ = true;
                     for (int i = 0; i < m; ++i) xb_[i] -= flipv_[i];
                     all_infeas();
                 }
@@ -2118,8 +2204,18 @@ private:
             if (dse) {
                 // tau = B^-1 rho_r, then the Forrest-Goldfarb update over
                 // the rows alpha touches
-                tau_.assign(rho_.begin(), rho_.end());
+                if (!rho_dense_) {
+                    copy_by_pattern(tau_, tau_pat_, tau_dense_, rho_.data(), rho_pat_, m);
+                } else {
+                    tau_.assign(rho_.begin(), rho_.end());
+                }
                 fac_->ftran_inplace(tau_.data(), rnz_);
+                if (const std::vector<int>* tz = fac_->inplace_nz()) {
+                    tau_pat_.assign(tz->begin(), tz->end());   // tau_ is zero outside it
+                    tau_dense_ = false;
+                } else {
+                    tau_dense_ = true;
+                }
                 stats_.d_alpha_nnz += (long long)anz_.size();
                 stats_.d_tau_nnz += fac_->inplace_nz() ? (long long)fac_->inplace_nz()->size() : (long long)m;
                 FEDLP_LAP(t_dftran);
@@ -2159,8 +2255,8 @@ private:
             FEDLP_LAP(t_dupdate);
             bool ok = fac_->update(r, alpha_.data());
             head_[r] = q, pos_[q] = r, st_[q] = BASIC, xb_[r] = xq, d_[q] = 0.0;
-            for (int i : anz_) infeas_[i] = infeas_of(i);
-            infeas_[r] = infeas_of(r);
+            for (int i : anz_) set_inf(i, infeas_of(i));
+            set_inf(r, infeas_of(r));
             ++stats_.iterations, ++stats_.dual_iterations;
             const int interval = fac_->name()[0] == 'l' ? opt.dual_refactor_interval : refactor_interval();
             if (!stable || !ok) ++stats_.stability_refactors;
@@ -2211,11 +2307,18 @@ private:
             if (!basis_valid_) return Status::Numerical;
         }
         // a warm basis that lost only primal feasibility: dual simplex
-        const bool try_flip = opt.dual_flip && M_.rows() >= opt.dual_flip_min_rows;
-        if (opt.dual && (try_flip || infeasibility() > opt.primal_tol)) {
+        // flips: at any size when the LP is primal infeasible anyway (the
+        // dual's case), and from 3000 rows also on a primal-feasible start
+        // (lpfirst's flip-start dual). A primal-feasible start with a few
+        // dual infeasibilities is a primal phase 2's: flipping it handed
+        // TI_N50_M2_R0's node LPs to long dual phases.
+        const bool infeasible_start = infeasibility() > opt.primal_tol;
+        const bool try_flip = opt.dual_flip && M_.rows() >= opt.flip_min_rows() &&
+                              (infeasible_start || M_.rows() >= 3000);
+        if (opt.dual && (try_flip || infeasible_start)) {
             compute_y(), compute_d();
             bool df = dual_feasible();
-            if (!df && opt.dual_flip && M_.rows() >= opt.dual_flip_min_rows) df = flip_to_dual_feasible();
+            if (!df && try_flip) df = flip_to_dual_feasible();
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
                 stats_.post_dual_infeas = infeasibility();

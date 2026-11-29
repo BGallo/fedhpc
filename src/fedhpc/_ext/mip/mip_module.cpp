@@ -8,6 +8,7 @@
 
 #include "cliques.hpp"
 #include "cuts.hpp"
+#include "cutgen.hpp"
 #include "fj.hpp"
 #include "mps.hpp"
 #include "presolve.hpp"
@@ -421,6 +422,26 @@ void bind_components(py::module_& mod) {
         py::arg("variable_bounds") = true, py::arg("max_rows") = 300, py::arg("max_aggr") = 5,
         py::arg("seconds") = 1e9);
     mod.def(
+        "path_cuts",
+        [](const fedmip::MipModel& P, arr<double> x, arr<double> lb, arr<double> ub, bool use_vb, int max_path,
+           int max_cuts, double seconds) {
+            auto xv = sized_vec(x, P.n, "x"), l = sized_vec(lb, P.n, "lb"), u = sized_vec(ub, P.n, "ub");
+            fedmip::VarBounds vb;
+            if (use_vb) vb = fedmip::variable_bounds(P);
+            const auto dl = fedmip::Clock::now() + std::chrono::duration_cast<fedmip::Clock::duration>(
+                                                        std::chrono::duration<double>(std::min(seconds, 1e9)));
+            std::vector<fedmip::Cut> cuts;
+            {
+                py::gil_scoped_release nogil;
+                cuts = fedmip::path_cuts(P, xv.data(), l.data(), u.data(), use_vb ? &vb : nullptr,
+                                         fedmip::PathCutOptions{max_path, max_cuts}, dl);
+            }
+            return cuts_full(cuts);
+        },
+        py::arg("model"), py::arg("x"), py::arg("lb"), py::arg("ub"), py::arg("variable_bounds") = true,
+        py::arg("max_path") = 6, py::arg("max_cuts") = 400, py::arg("seconds") = 1e9,
+        "cutgen.hpp: HiGHS-style path aggregation cuts (coef'x >= rhs)");
+    mod.def(
         "select_cuts",
         [](py::list cuts, arr<double> x, int max_cuts, py::dict params) {
             std::vector<fedmip::Cut> v = cuts_in(cuts);
@@ -614,7 +635,7 @@ py::dict post_out(const fedmip::Postsolve& p) {
     d["n_original"] = p.n_original, d["kept_cols"] = out_int(p.kept_cols), d["kept_rows"] = out_int(p.kept_rows);
     d["fixed_value"] = out(p.fixed_value);
     py::list st;
-    for (const auto& s : p.stack) st.append(py::make_tuple(s.j, out_int(s.cols), out(s.coef), s.cst));
+    for (const auto& s : p.stack) st.append(py::make_tuple(s.j, out_int(s.cols), out(s.coef), s.cst, s.kind));
     d["stack"] = st;
     return d;
 }

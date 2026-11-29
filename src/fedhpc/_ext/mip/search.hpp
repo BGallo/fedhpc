@@ -56,7 +56,7 @@ namespace fedmip {
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows)
+    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive)
 
 struct SearchOptions {
     double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
@@ -96,6 +96,9 @@ struct SearchOptions {
     // nodes (0: never) at depth <= tree_cut_max_depth, until the LP holds
     // tree_cut_max_rows of them; the node LP is re-solved with them
     int tree_cut_frequency = 0;
+    // cut rows slack at this many node LPs in a row leave the LP (0: never)
+    int cut_age_limit = 0;
+    bool tree_cut_adaptive = true;
     int tree_cut_max_depth = 10;
     long long tree_cut_max_rows = 1000;
 };
@@ -128,7 +131,9 @@ struct SearchStats {
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
     long long time_branches = 0;
+    long long tree_cut_period = 0;   // the adaptive separation period at the end
     long long tree_cuts = 0, tree_cut_calls = 0;   // rows added in the tree, separation calls
+    long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
     double strong_seconds = 0.0;
     // phase -> (seconds, LP pivots)
     std::map<std::string, std::pair<double, long long>> time;
@@ -152,6 +157,9 @@ struct Callbacks {
     // globally valid cuts at the node LP point x (rows to append), for the
     // cuts in the tree; may return none
     std::function<std::vector<LpRow>(const std::vector<double>& x)> separate;
+    // a last check on a candidate feasible here (the solver's: feasible in
+    // the original model after postsolve); false rejects it
+    std::function<bool(const std::vector<double>& x)> accept;
 };
 
 // root reduced costs for reduced-cost fixing (MipSolver._save_root_duals)
@@ -225,6 +233,7 @@ public:
         if (!P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol)) return false;
         const double v = P_.objective(y.data());
         if (!(v < inc_obj_ - 1e-9)) return false;
+        if (cb_.accept && !cb_.accept(y)) return false;
         inc_obj_ = v, inc_ = std::move(y);
         ++stats_.solutions[source];
         if (cb_.incumbent) cb_.incumbent(inc_, inc_obj_, source);
@@ -293,6 +302,7 @@ private:
     bool have_rc_ = false, rc_closed_ = false;
     long long fixed_before_rc_ = 0;
     double lost_bound_ = INFINITY;
+    std::vector<LpRow> stash_;   // cut rows the LP shed by age (they come back when violated)
 
     // the propagator: level 0 is the root domain when prop_base_ok_, and
     // the segments of stack_ are applied above it (each from its level)
@@ -307,6 +317,26 @@ private:
 
     static double secs(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
     LpRelaxation& lp() const { return *lpp_; }
+
+    // Tree cuts adapt (structure detection by measurement: the root's closed
+    // gap did not tell binkar10_1, where they win, from neos5, where they
+    // lose): every 16 separations, the period doubles when fewer than a
+    // quarter of them raised the node bound noticeably (or pruned it) or the
+    // cut LPs took over 30 % of the search's time, and halves back towards
+    // tree_cut_frequency when over half did
+    long long cut_period_ = 1;
+    int cut_tries_ = 0, cut_gains_ = 0;
+    double cut_seconds_ = 0.0;
+    void adapt_cut_period(bool gained) {
+        if (!opt_.tree_cut_adaptive) return;
+        ++cut_tries_, cut_gains_ += gained;
+        if (cut_tries_ < 16) return;
+        const double spent = cut_seconds_ / std::max(1e-3, secs(Clock::now() - start_));
+        if (4 * cut_gains_ < cut_tries_ || spent > 0.3) cut_period_ = std::min<long long>(cut_period_ * 2, 1 << 16);
+        else if (2 * cut_gains_ > cut_tries_) cut_period_ = std::max<long long>(opt_.tree_cut_frequency, cut_period_ / 2);
+        stats_.tree_cut_period = cut_period_;
+        cut_tries_ = cut_gains_ = 0;
+    }
 
     struct Timer {   // seconds and pivots under stats_.time[key]
         TreeSearch& s;
@@ -728,27 +758,80 @@ private:
                 try_solution(x, "node_lp");
                 continue;
             }
-            // cuts in the tree: globally valid rows appended to the LP, the
-            // node re-solved (a failed re-solve keeps the cut-free values,
-            // still a valid bound)
-            if (cb_.separate && opt_.tree_cut_frequency && node.depth <= opt_.tree_cut_max_depth &&
-                nodes % opt_.tree_cut_frequency == 0 && stats_.tree_cuts < opt_.tree_cut_max_rows) {
+            // cut rows age while slack; aged ones leave the LP in batches
+            // (HiGHS's LP ageing: node LPs stay near the model's size) into
+            // a stash, from which violated ones come back
+            if (cut_period_ < opt_.tree_cut_frequency) cut_period_ = opt_.tree_cut_frequency;
+            const bool separate_here = cb_.separate && opt_.tree_cut_frequency && node.depth <= opt_.tree_cut_max_depth &&
+                                       nodes % cut_period_ == 0;
+            if (opt_.cut_age_limit > 0 && lp().cut_count() > 0) {
+                lp().age_cuts();
+                // in batches, and only where cuts are separated: every row
+                // change rebuilds the LP and refactorises
+                if ((separate_here || nodes % 64 == 0) &&
+                    lp().aged_count(opt_.cut_age_limit) >= std::max(32, lp().cut_count() / 20)) {
+                    std::vector<LpRow> gone = lp().remove_aged(opt_.cut_age_limit);
+                    stats_.cuts_aged += (long long)gone.size();
+                    for (LpRow& r : gone) stash_.push_back(std::move(r));
+                    if (stash_.size() > 20000) stash_.erase(stash_.begin(), stash_.begin() + (stash_.size() - 20000));
+                }
+            }
+            // cuts in the tree: globally valid rows appended to the LP (the
+            // stash's violated ones, and new ones every tree_cut_frequency
+            // nodes), the node re-solved (a failed re-solve keeps the
+            // cut-free values, still a valid bound)
+            // (tree_cut_max_rows bounds the cut rows in the LP at a time: with
+            // ageing the LP sheds slack ones and separation goes on; without,
+            // it ends once that many are in). The stash is looked at only
+            // there too: checked at every node it churned rows in and out
+            // (neos5: 148 k each way in 60 s).
+            if (separate_here && (long long)lp().cut_count() < opt_.tree_cut_max_rows) {
                 std::vector<LpRow> rows;
+                const auto ts0 = Clock::now();
                 {
                     Timer t(*this, "tree_cuts");
-                    rows = cb_.separate(x);
-                    ++stats_.tree_cut_calls;
+                    // stashed rows violated at x come back first
+                    for (size_t k = 0; k < stash_.size() && rows.size() < 50;) {
+                        const LpRow& r = stash_[k];
+                        double act = 0.0, nrm = 0.0;
+                        for (size_t t = 0; t < r.cols.size(); ++t) act += r.coef[t] * x[r.cols[t]], nrm += r.coef[t] * r.coef[t];
+                        // back only when clearly violated (efficacy): rows hovering at
+                        // their bound went out and in again every few nodes (neos5)
+                        const double viol = std::max(r.lo - act, act - r.hi);
+                        if (viol > 1e-5 * std::sqrt(std::max(nrm, 1e-12)) + 1e-9) {
+                            rows.push_back(std::move(stash_[k]));
+                            stash_[k] = std::move(stash_.back());
+                            stash_.pop_back();
+                            ++stats_.cuts_readded;
+                        } else {
+                            ++k;
+                        }
+                    }
+                    {
+                        std::vector<LpRow> fresh = cb_.separate(x);
+                        ++stats_.tree_cut_calls;
+                        const long long room = opt_.tree_cut_max_rows - (long long)lp().cut_count() - (long long)rows.size();
+                        if ((long long)fresh.size() > room) fresh.resize(std::max(0LL, room));
+                        stats_.tree_cuts += (long long)fresh.size();
+                        for (LpRow& r : fresh) rows.push_back(std::move(r));
+                    }
                 }
-                const long long room = opt_.tree_cut_max_rows - stats_.tree_cuts;
-                if ((long long)rows.size() > room) rows.resize(room);
+                cut_seconds_ += secs(Clock::now() - ts0);
+                if (rows.empty()) adapt_cut_period(false);
                 if (!rows.empty()) {
                     lp().add_rows(rows);
-                    stats_.tree_cuts += (long long)rows.size();
                     int st2;
+                    const auto tc0 = Clock::now();
                     {
-                        Timer t(*this, "node_lp");
+                        Timer t(*this, "tree_cut_lp");
                         st2 = lp().solve(0, deadline_);
                     }
+                    cut_seconds_ += secs(Clock::now() - tc0);
+                    const double before = lp_obj;
+                    const bool gained = st2 == LP_INFEASIBLE ||
+                                        (st2 == LP_OPTIMAL && (lp().objective() >= cutoff() ||
+                                                               lp().objective() - before > 1e-4 * (1.0 + std::fabs(before))));
+                    adapt_cut_period(gained);
                     if (st2 == LP_INFEASIBLE) {
                         ++stats_.infeasible_nodes;
                         continue;

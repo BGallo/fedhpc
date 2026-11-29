@@ -24,6 +24,7 @@
 
 #include "cliques.hpp"
 #include "cuts.hpp"
+#include "cutgen.hpp"
 #include "fj.hpp"
 #include "heuristics.hpp"
 #include "lp_relaxation.hpp"
@@ -40,7 +41,7 @@ namespace fedmip {
 #define FEDMIP_SOLVER_OPTION_FIELDS(X)                                                                         \
     X(double, time_limit) X(long long, node_limit) X(double, gap_rel) X(double, gap_abs) X(double, int_tol)     \
     X(double, feas_tol) X(bool, presolve) X(int, cut_rounds) X(int, cuts_per_round) X(bool, gomory)             \
-    X(bool, covers) X(bool, cmir) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(bool, time_branching)   \
+    X(bool, covers) X(bool, cmir) X(bool, path_cuts) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(bool, time_branching)   \
     X(double, time_branch_min_spread) X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size)   \
     X(int, conflict_batch) X(bool, cliques) X(long long, clique_probe_budget) X(bool, clique_propagation)       \
     X(int, cut_stall_rounds) X(int, cut_stall_rounds_cheap) X(double, cut_gain_share) X(double, cut_frac_drop)  \
@@ -53,7 +54,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
+    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
@@ -66,6 +67,8 @@ struct SolverOptions {
     bool presolve = true;
     int cut_rounds = 80, cuts_per_round = 200;
     bool gomory = true, covers = true, cmir = true, zerohalf = true;
+    // HiGHS's path aggregation with lifted covers and c-MIR (cutgen.hpp)
+    bool path_cuts = true;
     bool fj = true;
     long long fj_work = 20000000;
     bool time_branching = false;
@@ -103,6 +106,10 @@ struct SolverOptions {
     bool network_lp = true;
     double root_primal_ratio = 20.0, root_phase1_cap = 3.0, root_phase1_cap_network = 10.0;
     double root_wide_ratio = 60.0, root_phase1_time_share = 0.1, root_phase1_cap_wide = 12.0;
+    double root_dual_first_cap = 5.0;   // the wide root LP races the dual first (root_lp)
+    bool node_dual_perturb = true;      // the tree's LPs perturb costs in the dual as the root's do
+    bool tree_cut_adaptive = true;      // tree separation's period adapts to its success (search.hpp)
+    int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
     bool verbose = true;
     double log_interval = 5.0;
     bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
@@ -351,6 +358,15 @@ private:
     // ------------------------------------------------------- incumbents
     // MipSolver._try: rounded on the integers, clipped to the bounds, taken
     // when feasible and strictly better (the tree search's own while it runs)
+    // A point feasible in the presolved model can violate the original by
+    // more than feas_tol once postsolve expands it (substitutions scale the
+    // error: sp150x300d's incumbent was 2.4e-6 off a row): checked there
+    bool feasible_in_original(const std::vector<double>& y) {
+        const std::vector<double> x0 = post_.expand(y);
+        if (P0_.feasible(x0.data(), opt_.feas_tol, opt_.int_tol)) return true;
+        ++stats_.ints["rejected_postsolve"];
+        return false;
+    }
     bool try_solution(const std::vector<double>& x, const char* source) {
         if ((int)x.size() != P_.n) return false;
         if (tree_) return tree_->try_solution(x, source);
@@ -360,6 +376,7 @@ private:
         if (!P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol)) return false;
         const double v = P_.objective(y.data());
         if (!(v < inc_obj_ - 1e-9)) return false;
+        if (!feasible_in_original(y)) return false;
         inc_obj_ = v, inc_ = std::move(y), have_inc_ = true;
         ++stats_.heuristic_solutions[source];
         char buf[160];
@@ -551,6 +568,24 @@ private:
             return lp.solve(0, deadline_);
         }
         cold();
+        // Race: the dual first, up to root_dual_first_cap x rows pivots, then
+        // the primal policy from the slack basis. Which one wins is not
+        // predictable from the shape (Kramer's arc-flow, 2.4 k rows, 100 k
+        // columns: R4 2.8 s dual / 13.6 s primal, N100_M10_R9 0.22 / 6.3 s,
+        // but R0 40 s dual / 5.5 s primal); the dual's budget bounds the
+        // loss to about one primal phase where it loses.
+        if (opt_.root_dual_first_cap > 0) {
+            const long long cap = (long long)(opt_.root_dual_first_cap * lp.rows());
+            // and within 3 % of the limit: TI_N100_M2_R0's dual pivots cost
+            // enough that the budget alone left no time for an incumbent
+            const auto dl = std::min(deadline_, Clock::now() + dur(0.03 * opt_.time_limit));
+            const int st = lp.solve(cap, dl);
+            if (st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline()) {
+                stats_.strs["root_lp_algorithm"] = "dual-first";
+                return st;
+            }
+            cold();
+        }
         fedlp::Options& o = lp.options();
         const bool sd = o.dual;
         const int spm = o.partial_min_cols;
@@ -680,6 +715,20 @@ private:
                 take(cmir_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par, &vb, CmirOptions{},
                                std::min(Clock::now() + dur(0.02 * o.time_limit), sep_deadline)));
             }
+            if (o.path_cuts) {
+                Timed t(*this, "path_cuts");
+                std::vector<Cut> pc = path_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr,
+                                                PathCutOptions{},
+                                                std::min(Clock::now() + dur(0.03 * o.time_limit), sep_deadline));
+                for (Cut& c : pc) {   // fedmip's form: scaled to a largest |coefficient| of 1
+                    double amax = 0.0;
+                    for (double a : c.coef) amax = std::max(amax, std::fabs(a));
+                    if (!(amax > 0) || !std::isfinite(amax)) continue;
+                    for (double& a : c.coef) a /= amax;
+                    c.rhs /= amax;
+                    cuts.push_back(std::move(c));
+                }
+            }
             std::vector<Cut> sel = pool.select(cuts, x, o.cuts_per_round);
             if (sel.empty()) break;
             std::vector<LpRow> rows;
@@ -776,7 +825,10 @@ private:
         dop.max_depth = 400, dop.iteration_limit = 2000;
         {
             Timed t(*this, "root_dive");
-            if (root_dive(dop, end, y)) try_solution(y, "dive");
+            // within 5 % of the limit, as the nearest-rounding dive below
+            // (with the root heuristics' 30 % it took 25 s of AF_N50_M2_R4's
+            // 120 for one guided dive)
+            if (root_dive(dop, std::min(end, Clock::now() + dur(0.05 * o.time_limit)), y)) try_solution(y, "dive");
         }
         if (!have_inc_) {
             Timed t(*this, "root_dive");
@@ -915,6 +967,8 @@ private:
         so.user_frequency = cb_.user_heuristic ? o.callback_frequency : 0;
         so.tree_cut_frequency = o.tree_cut_frequency, so.tree_cut_max_depth = o.tree_cut_max_depth;
         so.tree_cut_max_rows = o.tree_cut_max_rows;
+        so.cut_age_limit = o.cut_age_limit;
+        so.tree_cut_adaptive = o.tree_cut_adaptive;
         return so;
     }
 
@@ -934,6 +988,18 @@ private:
             take(zerohalf_cuts(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(), P.row_hi.data(),
                                impint_.data(), x.data(), root_lb_.data(), root_ub_.data(), par, ZeroHalfOptions{}, dl));
         if (o.cmir) take(cmir_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par, &vb_, CmirOptions{}, dl));
+        if (o.path_cuts) {   // over the root domain: globally valid
+            std::vector<Cut> pc = path_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), o.cmir ? &vb_ : nullptr,
+                                            PathCutOptions{}, dl);
+            for (Cut& c : pc) {
+                double amax = 0.0;
+                for (double a : c.coef) amax = std::max(amax, std::fabs(a));
+                if (!(amax > 0) || !std::isfinite(amax)) continue;
+                for (double& a : c.coef) a /= amax;
+                c.rhs /= amax;
+                cuts.push_back(std::move(c));
+            }
+        }
         std::vector<LpRow> rows;
         for (const Cut& c : pool_.select(cuts, x, o.tree_cuts_per_round)) rows.push_back({c.cols, c.coef, c.rhs, INFINITY, c.rank});
         return rows;
@@ -944,6 +1010,7 @@ private:
     SolveResult branch_and_bound(double root_obj) {
         if (rc_closed_) return result("optimal", have_inc_, inc_obj_);
         lp_->options().residual_tol = opt_.lp_options.residual_tol;   // see solve()
+        if (!opt_.node_dual_perturb) lp_->options().dual_perturb = false;
         TreeSearch tree(P_, *prop_, lp_, search_options());
         tree.set_root_domain(root_lb_, root_ub_);
         if (have_inc_) tree.set_incumbent(inc_, inc_obj_);
@@ -982,6 +1049,7 @@ private:
         cb.log = [this](const std::string& msg) { log(msg, true); };
         cb.poll = cb_.poll;
         if (opt_.tree_cut_frequency > 0) cb.separate = [this](const std::vector<double>& x) { return separate_in_tree(x); };
+        cb.accept = [this](const std::vector<double>& x) { return feasible_in_original(x); };
         tree_ = &tree;
         SearchResult sr;
         try {
@@ -1005,7 +1073,8 @@ private:
         add("strong_branches", es.strong_branches), add("strong_iterations", es.strong_iterations);
         add("dive_iterations", es.dive_iterations), add("lp_failures", es.lp_failures);
         add("conflict_rows", es.conflict_rows), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
-        add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls);
+        add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period);
+        add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;
@@ -1022,7 +1091,13 @@ private:
         if (lp_) {
             stats_.ints["lp_iterations"] = lp_->iterations() + sub_lp_iterations_;
             stats_.reals["lp_seconds"] = lp_->seconds() + sub_lp_seconds_;
+            stats_.ints["lp_dual_iterations"] = lp_->dual_iterations();
+            stats_.ints["lp_cleanups"] = lp_->cleanups();
+            stats_.ints["lp_uncertified"] = lp_->uncertified();
+            stats_.ints["lp_phase1_iterations"] = lp_->phase1_iterations();
+            stats_.ints["lp_dual_gaveup"] = lp_->dual_gaveup();
             stats_.ints["lp_restores_updated"] = lp_->restores_updated();
+            stats_.ints["lp_restore_failures"] = lp_->restore_failures();
             stats_.ints["lp_restores_refactored"] = lp_->restores_refactored();
         }
         if (have_x && std::isfinite(inc_obj_)) {

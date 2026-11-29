@@ -58,6 +58,9 @@ class MipOptions:
     gomory: bool = True
     covers: bool = True
     cmir: bool = True
+    # HiGHS's path aggregation separator with lifted covers and c-MIR
+    # (_ext/mip/cutgen.hpp): mc11 root bound 980 -> 10308, p200x1188c 7367 -> 12214
+    path_cuts: bool = True
     zerohalf: bool = True
     # clique table (cliques.py): cliques from rows and from probing
     # implications (within clique_probe_budget propagator entry visits),
@@ -153,6 +156,15 @@ class MipOptions:
     root_wide_ratio: float = 60.0
     root_phase1_time_share: float = 0.1  # of the time limit, for the primal's phase 1
     root_phase1_cap_wide: float = 12.0
+    # the wide root LP races the dual first, up to this many pivots per row
+    # (0: primal policy only); Kramer AF_N50_M2_R4 13.6 -> 3.3 s, R0 5.5 -> 5.9 s
+    root_dual_first_cap: float = 5.0
+    # the tree's LPs perturb costs in the dual (as the root's do)
+    node_dual_perturb: bool = True
+    # cut rows slack at this many node LPs in a row leave the tree's LP for a
+    # stash, and come back when violated (HiGHS's LP ageing; 0: never)
+    cut_age_limit: int = 0
+    tree_cut_adaptive: bool = True
     verbose: bool = True
     log_interval: float = 5.0
     sub_mip: bool = False                 # a heuristic's sub-MIP: no recursion, quiet

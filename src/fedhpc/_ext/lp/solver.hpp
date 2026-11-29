@@ -43,7 +43,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, lu_markowitz)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -492,6 +492,19 @@ private:
         for (int r : keep) want[newrow[r]] = S_->var_status(r);
         for (int r = m2 - (int)nr.lo.size(); r < m2; ++r) want[r] = 0;
         for (int id = 0; id < ns; ++id) want[id + m2] = S_->var_status(id + m);
+        // DSE weights by variable carry over, the new rows' logicals at 1
+        // (HiGHS does the same): an exact initialisation (a BTRAN per row)
+        // after every append made cuts in the tree cost O(m^2) per call
+        std::vector<double> wnew;
+        if (had) {
+            const std::vector<double> wold = S_->dual_weights();
+            if (!wold.empty()) {
+                wnew.assign(m2 + ns, 0.0);
+                for (int r : keep) wnew[newrow[r]] = wold[r];
+                for (int r = m2 - (int)nr.lo.size(); r < m2; ++r) wnew[r] = 1.0;
+                for (int id = 0; id < ns; ++id) wnew[id + m2] = wold[id + m];
+            }
+        }
         auto S2 = std::make_unique<PrimalSimplex>(*M2);
         for (int id = 0; id < ns; ++id)
             if (!M2->alive(id + m2)) S2->column_removed(id + m2);
@@ -500,7 +513,7 @@ private:
         S_.swap(S2);   // the old simplex (and its reference to the old model) goes first
         S2.reset();
         M2.reset();
-        if (had) S_->warm_start(want);
+        if (had && S_->warm_start(want) && !wnew.empty()) S_->set_dual_weights(wnew);
     }
 };
 

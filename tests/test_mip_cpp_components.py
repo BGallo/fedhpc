@@ -446,9 +446,13 @@ def test_feasibility_pump_points_are_feasible(seed):
 # ---------------------------------------------------------------- presolve
 def _cpp_presolve(P, **opts):
     from fedhpc.mip.presolve import Postsolve
+    opts.setdefault("aggregate", False)   # C++ only: parity with presolve.py leaves it out
+    opts.setdefault("probe_substitute", False)   # likewise
+    opts.setdefault("parallel_cols", False)      # likewise
+    opts.setdefault("max_rounds", 20)            # presolve.py's
     Q, post, st = _fedmip.presolve(cpp(P), {k: float(v) for k, v in opts.items()})
     p = Postsolve(post["n_original"], post["kept_cols"], post["fixed_value"], post["kept_rows"],
-                  [(j, c, k, v) for j, c, k, v in post["stack"]])
+                  [tuple(t) for t in post["stack"]])
     if Q is not None:
         d = Q.arrays()
         Q = MipProblem(sp.csr_matrix((d["data"], d["indices"], d["indptr"]), shape=(Q.m, Q.n)), d["row_lo"],
@@ -515,3 +519,227 @@ def test_presolve_matches_python_mixed(seed):
     rng = random.Random(2700 + seed)
     P, _ = random_ip(rng, rng.randint(4, 14), rng.randint(5, 20), box=rng.choice([1, 2, 5]), mixed=True)
     _same_presolve(P)
+
+
+# ------------------------------------------------------------- path cuts
+class _C:
+    """A (cols, coef, rhs, ...) tuple as the object _check_mixed_cuts reads."""
+
+    def __init__(self, t):
+        self.cols, self.coef, self.rhs = np.asarray(t[0]), np.asarray(t[1]), float(t[2])
+
+
+def fixed_charge_network(rng, nodes=4, arcs=7):
+    """Flows on a small digraph: node balances (supplies at one node,
+    demands elsewhere), x_a <= u_a y_a, binaries y; the multi-row path
+    aggregation's setting (mc11, p200x1188c)."""
+    pairs = set()
+    while len(pairs) < arcs:
+        i, j = rng.sample(range(nodes), 2)
+        pairs.add((i, j))
+    pairs = sorted(pairs)
+    a = len(pairs)
+    n = 2 * a
+    dem = [0.0] + [float(rng.randint(0, 4)) for _ in range(nodes - 1)]
+    dem[0] = -sum(dem[1:])
+    rows, lo, hi = [], [], []
+    for v in range(nodes):   # inflow - outflow = demand
+        r = [0.0] * n
+        for k, (i, j) in enumerate(pairs):
+            if j == v:
+                r[k] += 1.0
+            if i == v:
+                r[k] -= 1.0
+        rows.append(r), lo.append(dem[v]), hi.append(dem[v])
+    u = [float(rng.randint(2, 9)) for _ in range(a)]
+    for k in range(a):
+        r = [0.0] * n
+        r[k], r[a + k] = 1.0, -u[k]
+        rows.append(r), lo.append(-INF), hi.append(0.0)
+    c = [float(rng.randint(1, 3)) for _ in range(a)] + [float(rng.randint(4, 20)) for _ in range(a)]
+    lb = np.zeros(n)
+    ub = np.array(u + [1.0] * a)
+    integer = np.array([False] * a + [True] * a)
+    return MipProblem(sp.csr_matrix(np.array(rows)), np.array(lo), np.array(hi), lb, ub, np.array(c), integer)
+
+
+def _path_rounds(P, check, rounds=3, use_vb=True):
+    from fedhpc.mip.lp import OPTIMAL, LpRelaxation
+    lp = LpRelaxation(P)
+    total = 0
+    for _round in range(rounds):
+        if lp.solve() != OPTIMAL:
+            break
+        x = lp.x()
+        cuts = _fedmip.path_cuts(cpp(P), x, P.lb, P.ub, use_vb)
+        if not cuts:
+            break
+        for cols, coef, rhs, origin, _rank in cuts:
+            assert origin == "path"
+            assert rhs - np.asarray(coef) @ x[np.asarray(cols)] > 0   # cuts the LP point off
+        check(cuts)
+        total += len(cuts)
+        lp.add_rows([(np.asarray(c[0]), np.asarray(c[1]), float(c[2]), INF) for c in cuts])
+    return total
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_path_cuts_never_cut_off_an_integer_point(seed):
+    """Pure integer problems: every feasible point satisfies every path cut
+    (aggregations, lifted covers, c-MIR), through rounds of cuts."""
+    rng = random.Random(9100 + seed)
+    P, _ = random_ip(rng, rng.randint(2, 6), rng.randint(3, 7), box=1 if seed % 2 else 3)
+    pts = list(integer_points(P))
+
+    def check(cuts):
+        for cols, coef, rhs, _o, _r in cuts:
+            for pt in pts:
+                assert np.asarray(coef) @ pt[np.asarray(cols)] >= rhs - 1e-7
+
+    _path_rounds(P, check)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_path_cuts_valid_on_mixed_problems(seed):
+    """Mixed problems: for every integer assignment the cut's minimum over
+    the continuous part (an LP) is at least its right-hand side."""
+    from test_mip_components import _check_mixed_cuts
+    rng = random.Random(9200 + seed)
+    P, _ = random_ip(rng, rng.randint(2, 5), rng.randint(3, 6), box=2, mixed=True)
+    _path_rounds(P, lambda cuts: _check_mixed_cuts(P, [_C(c) for c in cuts]))
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_path_cuts_on_fixed_charge(seed):
+    """Fixed-charge flows, single node and small networks: variable-bound
+    substitution and lifted mixed-binary covers give valid cuts, and the
+    networks get some."""
+    from test_mip_components import _check_mixed_cuts
+    rng = random.Random(9300 + seed)
+    P = fixed_charge(rng, rng.randint(3, 6)) if seed % 2 else fixed_charge_network(rng, rng.randint(3, 4), rng.randint(4, 6))
+    _path_rounds(P, lambda cuts: _check_mixed_cuts(P, [_C(c) for c in cuts]))
+
+
+def test_path_cuts_found_on_networks():
+    total = 0
+    for seed in range(30):
+        rng = random.Random(9400 + seed)
+        total += _path_rounds(fixed_charge_network(rng, 4, 6), lambda cuts: None, rounds=1)
+    assert total > 0
+
+
+# ------------------------------------------------------------ aggregation
+def _flow_mip(rng, nodes=5, extra=4):
+    """Continuous flows in two balance rows each (+1 at the head, -1 at the
+    tail), integers coupling them in side rows: implied-free two-row
+    columns for presolve's aggregator."""
+    arcs = [(rng.randrange(nodes), rng.randrange(nodes)) for _ in range(nodes + extra)]
+    arcs = [(i, j) for i, j in arcs if i != j]
+    na, ni = len(arcs), rng.randint(2, 4)
+    n = na + ni
+    rows, lo, hi = [], [], []
+    dem = [rng.randint(-3, 3) for _ in range(nodes - 1)]
+    dem.append(-sum(dem))
+    for v in range(nodes):
+        r = [0.0] * n
+        for k, (i, j) in enumerate(arcs):
+            if j == v:
+                r[k] += 1.0
+            if i == v:
+                r[k] -= 1.0
+        rows.append(r), lo.append(float(dem[v])), hi.append(float(dem[v]))
+    for _ in range(ni):   # sum of some flows <= U * y (integers)
+        r = [0.0] * n
+        for k in rng.sample(range(na), min(na, 3)):
+            r[k] = 1.0
+        r[na + rng.randrange(ni)] = -float(rng.randint(2, 6))
+        rows.append(r), lo.append(-INF), hi.append(0.0)
+    lb = np.array([0.0] * na + [0.0] * ni)
+    ub = np.array([float(rng.randint(3, 9)) for _ in range(na)] + [float(rng.randint(1, 3)) for _ in range(ni)])
+    c = np.array([float(rng.randint(-2, 4)) for _ in range(na)] + [float(rng.randint(1, 9)) for _ in range(ni)])
+    integer = np.array([False] * na + [True] * ni)
+    return MipProblem(sp.csr_matrix(np.array(rows)), np.array(lo), np.array(hi), lb, ub, c, integer)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_aggregation_keeps_the_optimum(seed):
+    """Presolve with aggregation: the reduced model has the original's
+    optimum (Gurobi on both), and the reduced optimum, expanded, is
+    feasible in the original with the same objective."""
+    gp = pytest.importorskip("gurobipy")
+    from test_mip_solver import gurobi_opt
+    rng = random.Random(9900 + seed)
+    P = _flow_mip(rng, rng.randint(3, 6), rng.randint(2, 6))
+    want = gurobi_opt(P)
+    Q, post, st = _cpp_presolve(P, aggregate=True)
+    if want is None:
+        assert Q is None or gurobi_opt(Q) is None
+        return
+    if Q is None:
+        assert st["status"] != "infeasible"
+        return
+    from fedhpc import formulations
+    g = gp.Model(env=formulations._shared_env)
+    g.Params.OutputFlag = 0
+    x = g.addMVar(Q.n, lb=Q.lb, ub=Q.ub, vtype=np.where(Q.integer, "I", "C"), obj=Q.c)
+    A = Q.A.toarray()
+    for i in range(Q.m):
+        if np.isfinite(Q.row_lo[i]):
+            g.addConstr(A[i] @ x >= Q.row_lo[i])
+        if np.isfinite(Q.row_hi[i]):
+            g.addConstr(A[i] @ x <= Q.row_hi[i])
+    g.optimize()
+    assert g.Status == 2
+    assert g.ObjVal + Q.offset == pytest.approx(want, abs=1e-6 * max(1, abs(want)))
+    xo = post.expand(np.asarray(x.X))
+    assert P.is_feasible(xo, tol=1e-6)
+    assert P.objective(xo) == pytest.approx(want, abs=1e-6 * max(1, abs(want)))
+
+
+def test_aggregation_fires():
+    total = 0
+    for seed in range(40):
+        rng = random.Random(9900 + seed)
+        _Q, _p, st = _cpp_presolve(_flow_mip(rng, rng.randint(3, 6), rng.randint(2, 6)), aggregate=True)
+        total += st.get("aggregated", 0)
+    assert total > 0
+
+
+def _parallel_mip(seed, dup=3):
+    """A packing/covering MIP whose columns come in identical copies of equal cost."""
+    rng = np.random.default_rng(seed)
+    m, n0 = 6, 5
+    A0 = rng.integers(0, 4, size=(m, n0)).astype(float)
+    c0 = rng.integers(-5, 3, size=n0).astype(float)
+    cols = [j for j in range(n0) for _ in range(dup)]
+    A = A0[:, cols]
+    c = c0[cols]
+    ub = np.array([1.0 if j % 2 == 0 else 3.0 for j in cols])
+    integer = np.array([j != 4 for j in cols])
+    row_hi = A.sum(axis=1) * 0.6 + 1
+    row_lo = np.full(m, -INF)
+    row_lo[0], row_hi[0] = 1.0, INF
+    return MipProblem(sp.csr_matrix(A), row_lo, row_hi, np.zeros(len(cols)), ub, c, integer)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_parallel_columns_merge_and_postsolve(seed):
+    from fedhpc.mip import solve
+    P = _parallel_mip(seed)
+    Q, post, st = _cpp_presolve(P, parallel_cols=True)
+    assert st["parallel_cols"] > 0
+    if Q is None:
+        return
+    assert Q.n < P.n
+    r0 = solve(P, presolve=False, time_limit=20, verbose=False)
+    r1 = solve(P, time_limit=20, verbose=False)
+    assert r0.status == r1.status == "optimal"
+    assert abs(r0.objective - r1.objective) <= 1e-6 * (1 + abs(r0.objective))
+    x = np.asarray(r1.x)
+    act = P.A @ x
+    assert np.all(act >= P.row_lo - 1e-6) and np.all(act <= P.row_hi + 1e-6)
+    assert np.all(x >= P.lb - 1e-9) and np.all(x <= P.ub + 1e-9)
+    assert np.allclose(x[P.integer], np.round(x[P.integer]), atol=1e-6)
+    # restrict then expand gives back a point of the same objective
+    y = post.expand(post.restrict(x))
+    assert abs(P.c @ y - P.c @ x) <= 1e-9 * (1 + abs(P.c @ x))

@@ -38,6 +38,9 @@ enum LpStatus { LP_OPTIMAL = 0, LP_INFEASIBLE = 1, LP_UNBOUNDED = 2, LP_ITERATIO
 struct LpState {
     std::vector<char> status;   // per fedlp variable (logicals first)
     std::vector<float> weight;  // DSE weights of the basic variables in index order; empty: not exact
+    // the ids of the cut rows the state was saved with (shared snapshot):
+    // a state survives rows appended or removed since (set_state maps by id)
+    std::shared_ptr<const std::vector<long long>> cut_ids;
 };
 
 // x_basic + sum_k coef_k v_k = value over nonbasic problem columns (kind
@@ -93,6 +96,7 @@ public:
         S_ = fedlp::Solver::ranged(N ? N->row_lo : P.row_lo, N ? N->row_hi : P.row_hi);
         S_.options() = options;
         if (S_.options().scale < 0) S_.options().scale = 1;   // fedlp scales the MIP's LPs unless told not to
+        if (S_.options().dual_flip_min_rows < 0) S_.options().dual_flip_min_rows = 0;   // flips at any size (primal.hpp)
         // the structural columns, by column (rows ascending)
         Csc C;
         if (N) {
@@ -186,14 +190,25 @@ public:
             S_.solve_counted(iteration_limit > 0 ? iteration_limit : (1LL << 62), std::max(0.01, left));
         ++solves_;
         iterations_ += S_.stats().iterations;
+        dual_iterations_ += S_.stats().dual_iterations;
+        uncertified_ += S_.stats().uncertified_infeasible;
+        phase1_ += S_.stats().phase1_iterations;
+        if (S_.stats().dual_exit >= 2) ++dual_gaveup_;
+        cleanups_ += S_.stats().cleanups;
         seconds_ += S_.stats().seconds;
         status_ = (int)st;
         return status_;
     }
     int status() const { return status_; }
     long long iterations() const { return iterations_; }
+    long long dual_iterations() const { return dual_iterations_; }   // of iterations(), by the dual simplex
+    long long cleanups() const { return cleanups_; }
+    long long uncertified() const { return uncertified_; }
+    long long phase1_iterations() const { return phase1_; }
+    long long dual_gaveup() const { return dual_gaveup_; }
     // basis restores reached by factor updates / by a refactorisation
     long long restores_updated() const { return restores_updated_; }
+    long long restore_failures() const { return restore_failures_; }   // bases fedlp could not take (crashed)
     long long restores_refactored() const { return restores_refactored_; }
     double seconds() const { return seconds_; }
     long long solves() const { return solves_; }
@@ -226,6 +241,7 @@ public:
 
     LpState state() const {
         LpState s;
+        s.cut_ids = cut_ids_;
         s.status = S_.statuses();
         const std::vector<double> w = S_.dual_weights();
         if (!w.empty()) {
@@ -241,6 +257,7 @@ public:
     // (cuts in the tree) gets the new rows' logicals basic, DSE weight 1.
     bool set_state(const LpState& s) {
         const size_t want = (size_t)(S_.rows() + S_.cols());
+        if (s.cut_ids && s.cut_ids != cut_ids_) return set_state_mapped(s);
         if (s.status.size() == want) return install(s.status, s.weight);
         const size_t ns = (size_t)S_.cols();
         if (s.status.size() < ns || s.status.size() > want) return false;
@@ -259,6 +276,88 @@ public:
         }
         return install(st, w);
     }
+    // A state saved with other cut rows: base rows and structurals as saved,
+    // cut rows kept since by their saved status, rows added since basic
+    // (DSE weight 1), rows removed since dropped. A removed row whose
+    // logical was nonbasic leaves one basic too many: a row added since
+    // gives up its basic logical (then any basic cut logical); false when
+    // none can.
+    bool set_state_mapped(const LpState& s) {
+        const std::vector<long long>& old_ids = *s.cut_ids;
+        const int ns = S_.cols(), m = S_.rows();
+        const int m_old = m0_ + (int)old_ids.size();
+        if ((int)s.status.size() != m_old + ns) return false;
+        // saved row -> current row (base rows map to themselves)
+        std::vector<int> cur_of(m_old, -1);
+        for (int r = 0; r < m0_; ++r) cur_of[r] = r;
+        const std::vector<long long>& ids = *cut_ids_;
+        for (size_t a = 0, b = 0; a < old_ids.size() && b < ids.size();) {   // both ascending
+            if (old_ids[a] == ids[b]) cur_of[m0_ + a] = m0_ + (int)b, ++a, ++b;
+            else if (old_ids[a] < ids[b]) ++a;
+            else ++b;
+        }
+        std::vector<char> st(m + ns, 0);   // rows not in the saved state: basic
+        std::vector<char> fresh(m, 1);
+        std::vector<double> wv(m + ns, 1.0);
+        const bool have_w = !s.weight.empty();
+        size_t wk = 0;
+        int excess = 0;
+        for (int r = 0; r < m_old; ++r) {
+            const char sr = s.status[r];
+            const double w = sr == 0 && have_w && wk < s.weight.size() ? s.weight[wk] : 1.0;
+            if (sr == 0) ++wk;
+            const int c = cur_of[r];
+            if (c < 0) {
+                if (sr != 0) ++excess;   // a tight row went away
+                continue;
+            }
+            st[c] = sr, fresh[c] = 0, wv[c] = w;
+        }
+        for (int k = 0; k < ns; ++k) {
+            const char sk = s.status[m_old + k];
+            const double w = sk == 0 && have_w && wk < s.weight.size() ? s.weight[wk] : 1.0;
+            if (sk == 0) ++wk;
+            st[m + k] = sk, wv[m + k] = w;
+        }
+        for (int pass = 0; pass < 2 && excess > 0; ++pass)
+            for (int r = m - 1; r >= m0_ && excess > 0; --r)
+                if (st[r] == 0 && (pass == 1 || fresh[r])) st[r] = 1, --excess;
+        if (excess > 0) return false;
+        std::vector<float> w;
+        if (have_w)
+            for (int k = 0; k < m + ns; ++k)
+                if (st[k] == 0) w.push_back((float)wv[k]);
+        return install(st, w);
+    }
+
+    // ---------------------------------------------------- cut row ageing
+    // after an optimal solve: a cut row whose logical is basic (slack) ages
+    // by one, a tight one starts again at 0
+    void age_cuts() {
+        ages_.resize(cuts_.size(), 0);
+        for (int r = m0_; r < S_.rows(); ++r) {
+            int& a = ages_[r - m0_];
+            a = S_.var_status(r) == 0 ? a + 1 : 0;
+        }
+    }
+    int aged_count(int limit) const {
+        int k = 0;
+        for (int r = m0_; r < S_.rows(); ++r)
+            if (r - m0_ < (int)ages_.size() && ages_[r - m0_] >= limit && S_.var_status(r) == 0) ++k;
+        return k;
+    }
+    // Cut rows aged past limit whose logical is basic now leave the LP (its
+    // basis stays valid, its point unchanged); returned for a pool
+    std::vector<LpRow> remove_aged(int limit) {
+        std::vector<int> rows;
+        for (int r = m0_; r < S_.rows(); ++r)
+            if (r - m0_ < (int)ages_.size() && ages_[r - m0_] >= limit && S_.var_status(r) == 0) rows.push_back(r);
+        std::vector<LpRow> out;
+        for (int r : rows) out.push_back(cuts_[r - m0_]);
+        if (!rows.empty()) remove_rows(rows);
+        return out;
+    }
+
     // fedlp's crash (an unusable basis: every variable at its lower bound)
     void crash() { S_.set_basis(std::vector<char>(S_.rows() + S_.cols(), 1)); }
     // the rows' logicals basic; a reformulated block's slacks in place of
@@ -299,7 +398,12 @@ public:
         }
         const int first = S_.add_rows(nr);
         ++rebuilds_;
-        for (const LpRow& r : rows) cuts_.push_back(r), row_lo_.push_back(r.lo), row_hi_.push_back(r.hi);
+        auto ids = std::make_shared<std::vector<long long>>(*cut_ids_);
+        for (const LpRow& r : rows) {
+            cuts_.push_back(r), row_lo_.push_back(r.lo), row_hi_.push_back(r.hi);
+            ids->push_back(next_id_++), ages_.push_back(0);
+        }
+        cut_ids_ = std::move(ids);
         return first;
     }
     // remove rows (cut rows only: base rows stay); the rest renumber in order
@@ -314,9 +418,13 @@ public:
         std::vector<char> drop(cuts_.size(), 0);
         for (int r : rows) drop[r - m0_] = 1;
         std::vector<LpRow> keep;
+        auto ids = std::make_shared<std::vector<long long>>();
+        std::vector<int> ages;
+        ages_.resize(cuts_.size(), 0);
         for (size_t k = 0; k < cuts_.size(); ++k)
-            if (!drop[k]) keep.push_back(std::move(cuts_[k]));
+            if (!drop[k]) keep.push_back(std::move(cuts_[k])), ids->push_back((*cut_ids_)[k]), ages.push_back(ages_[k]);
         cuts_.swap(keep);
+        cut_ids_ = std::move(ids), ages_.swap(ages);
         row_lo_.resize(m0_), row_hi_.resize(m0_);
         for (const LpRow& r : cuts_) row_lo_.push_back(r.lo), row_hi_.push_back(r.hi);
     }
@@ -392,7 +500,10 @@ private:
         const long long upd = S_.stats().warm_updated;
         const bool ok = S_.set_basis(status);
         (S_.stats().warm_updated > upd ? restores_updated_ : restores_refactored_) += 1;
-        if (!ok) return false;
+        if (!ok) {
+            ++restore_failures_;
+            return false;
+        }
         if (!weight.empty()) {
             std::vector<double> w(status.size(), 0.0);
             size_t t = 0;
@@ -414,10 +525,16 @@ private:
     bool have_rows_ = false;
     std::vector<double> row_lo_, row_hi_;   // problem-space row bounds (base rows, then cuts)
     std::vector<LpRow> cuts_;
+    // stable ids of the cut rows (ascending; a new snapshot at every change,
+    // shared with the states saved meanwhile) and their ages
+    std::shared_ptr<const std::vector<long long>> cut_ids_ = std::make_shared<std::vector<long long>>();
+    long long next_id_ = 0;
+    std::vector<int> ages_;
     std::vector<int> ids_;
     std::vector<double> vals_;
     long long iterations_ = 0, solves_ = 0, rebuilds_ = 0;
-    long long restores_updated_ = 0, restores_refactored_ = 0;
+    long long restores_updated_ = 0, restores_refactored_ = 0, restore_failures_ = 0;
+    long long dual_iterations_ = 0, cleanups_ = 0, uncertified_ = 0, phase1_ = 0, dual_gaveup_ = 0;
     double seconds_ = 0.0;
     int status_ = -1;
 };

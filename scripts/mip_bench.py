@@ -69,6 +69,8 @@ def instances(name: str) -> list[Path]:
         return [MIPLIB / f"{s}.mps.gz" for s in MIPLIB_SETS[name]]
     if name == "miplib_all":   # the whole MIPLIB 2017 benchmark set (240 instances)
         return sorted(MIPLIB.glob("*.mps.gz"))
+    if name.startswith("list:"):   # MIPLIB instances named in a file, one per line
+        return [MIPLIB / f"{s.strip()}.mps.gz" for s in Path(name[5:]).read_text().split() if s.strip()]
     raise SystemExit(f"unknown set {name}")
 
 
@@ -126,13 +128,19 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
                                                   "heuristic_solutions", "root_lp_algorithm", "time",
                                                   "network_rows", "implied_integers",
                                                   "lp_restores_updated", "lp_restores_refactored")})
-    if solver == "highs":
+    if solver.startswith("highs"):
+        # "highs" or "highs[option=value;...]" (HiGHS options, e.g. presolve='off')
+        import ast
         import highspy
         h = highspy.Highs()
         h.setOptionValue("output_flag", False)
         h.setOptionValue("threads", 1)
         h.setOptionValue("time_limit", float(tl))
         h.setOptionValue("mip_rel_gap", gap)
+        if "[" in solver:
+            for kv in solver[solver.index("[") + 1:-1].split(";"):
+                k, v = kv.split("=")
+                h.setOptionValue(k, ast.literal_eval(v))
         h.readModel(path)
         h.run()
         info = h.getInfo()
