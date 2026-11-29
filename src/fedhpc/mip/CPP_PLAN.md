@@ -477,3 +477,24 @@ Presolved sizes on the 16 instances HiGHS loses without presolve showed the gaps
   v11 (no probe) / v12 (probe), barrier always on vs off: MIPLIB 25 vs 27 / 27 vs 29 solved;
   Kramer 24 vs 25 / 24 vs 24 solved, mean gap 5e-4 vs 2.8e-2 / 2.8e-2 vs 5.6e-2.
 - Default `root_barrier = 2`: only with a detected scheduling structure (Flow / Interval).
+
+## Round 16 (2026-11-29): tree cuts measured, crossover deadline, cuts across restarts
+
+- Tree cuts at every node (ageing, row cap 1000, adaptive period) vs off: MIPLIB v13 23 vs 28
+  solved, Kramer kr_v30 24 vs 25. Stay off.
+- Crossover deadline: the barrier's time share bounded the crossover too. Six runs at once
+  (bench load), AF_N100_M2_R4: barrier 9.5 s, crossover cut at 27 s with the face unsolved, the
+  simplex from there 30-80 s more (one run with no root LP in 120 s). Now the share bounds the
+  IPM only, the crossover runs to the deadline: all six roots in ~80 s.
+- `restart_keep_cuts` (default on): the root's cut rows join the restart's problem (HiGHS keeps
+  its pool). Structure detection drops them (`cut_rows_tail`; presolve keeps row order so they stay
+  the last rows): a cut sum x >= 1 reads as an assignment row and list scheduling was lost.
+  AF_N50_M2_R4: second restart rooted at 155673 instead of 155524. kr_v31: 25 vs 24 solved, mean gap
+  5.3e-4 vs 6.1e-4 (AF_N50_M2_R4 reaches Gurobi's 155925, AF_N50_M2_R0 9.8e-4 -> 3.4e-4,
+  TI_N50_M2_R0 solved). MIPLIB v14: 27 vs 28 (tbfp-network, solved at 53-56 s otherwise), 7 vs 3
+  better objectives.
+- Measured, not the bottleneck: fedlp's child re-solves on AF_N50_M2_R4 average 538 pivots vs
+  Gurobi's 641 from the same basis. Gurobi's 134 pivots/node in its tree come from search
+  (898 nodes to the proof). `branch_implied` (branch on implied integers, as Gurobi's presolve
+  makes them integer) and `time_branching`: no change on AF_N50_M2_R4. Off.
+- `FEDMIP_NODE_TRACE=1` prints each node LP's pivots to stderr.

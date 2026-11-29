@@ -187,6 +187,8 @@ class MipOptions:
     # MIP over lpfirst's eligible placements. No better solution there proves
     # the incumbent optimal.
     restart: bool = True
+    restart_keep_cuts: bool = True        # the root's cut rows join the restart's problem
+    branch_implied: bool = False          # the tree branches on implied integers too
     restart_min_fixed: float = 0.3
     # restarts may chain (a restart's sub-solve restarts again) up to
     # restart_max deep, as HiGHS's root does (5 restarts on neos-911970);

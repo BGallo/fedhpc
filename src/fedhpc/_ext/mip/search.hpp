@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -699,7 +700,12 @@ private:
             int st;
             {
                 Timer t(*this, "node_lp");
+                static const bool trace = std::getenv("FEDMIP_NODE_TRACE") != nullptr;
+                const long long i0 = lp().iterations(), d0 = lp().dual_iterations();
                 st = lp().solve(0, deadline_);
+                if (trace)
+                    std::fprintf(stderr, "node %lld depth %d warm %d basis %d st %d its %lld dual %lld\n", nodes, node.depth,
+                                 (int)warm, (int)(bool)node.basis, st, lp().iterations() - i0, lp().dual_iterations() - d0);
             }
             if (st != LP_OPTIMAL && st != LP_INFEASIBLE && past_deadline()) {
                 push(std::move(node));   // still open: its bound stands

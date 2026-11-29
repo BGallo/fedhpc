@@ -55,7 +55,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -124,6 +124,14 @@ struct SolverOptions {
     double log_interval = 5.0;
     bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
     double restart_min_fixed = 0.3;
+    // a restart's problem takes the root's cut rows (HiGHS keeps its cut
+    // pool across restarts; without them AF_N50_M2_R4's second restart
+    // rooted at 155524 where the first root's cuts had reached 155673)
+    bool restart_keep_cuts = true;
+    bool branch_implied = false;   // the tree branches on implied integers too
+    // (internal) the original's last cut_rows_tail rows are a restart's cut
+    // rows: structure detection leaves them out
+    int cut_rows_tail = 0;
     int restart_max = 3, restart_depth = 0;
     long long restart_tree_nodes = 500;
     double cutoff = INFINITY;
@@ -213,6 +221,9 @@ public:
             P_ = P0_;
             post_ = Postsolve::identity(P0_.n, P0_.m);
         }
+        // presolve keeps rows in order: the cut rows stay the last ones
+        cut_tail_ = 0;
+        for (int i : post_.kept_rows) cut_tail_ += i >= P0_.m - o.cut_rows_tail;
         const MipModel& P = P_;
         if (std::isfinite(o.cutoff)) inc_obj_ = o.cutoff;
         log("presolved: " + summary(P), true);
@@ -275,6 +286,8 @@ public:
             Timed t(*this, "root_cuts");
             root_obj = root_cuts(root_obj);
         }
+        root_cut_rows_.clear();
+        for (int r = lp_->rows() - lp_->cut_count(); r < lp_->rows(); ++r) root_cut_rows_.push_back(lp_->cut_row(r));
         save_root_duals();
         stats_.reals["root_bound"] = P.reported(root_obj);
         poll();
@@ -459,6 +472,18 @@ private:
     SolveResult do_restart(double root_obj) {
         MipModel Q = P_;
         Q.lb = root_lb_, Q.ub = root_ub_;
+        int tail = cut_tail_;
+        if (opt_.restart_keep_cuts && !root_cut_rows_.empty()) {
+            tail += (int)root_cut_rows_.size();
+            for (const LpRow& r : root_cut_rows_) {
+                for (size_t k = 0; k < r.cols.size(); ++k) Q.col.push_back(r.cols[k]), Q.val.push_back(r.coef[k]);
+                Q.rstart.push_back((int)Q.col.size());
+                Q.row_lo.push_back(r.lo), Q.row_hi.push_back(r.hi);
+                ++Q.m;
+            }
+            Q.canonicalize();
+            Q.finish();
+        }
         long long nfix = 0;
         for (int j = 0; j < Q.n; ++j) nfix += Q.lb[j] == Q.ub[j];
         log("restart: " + std::to_string(nfix) + " of " + std::to_string(P_.n) + " columns fixed", true);
@@ -468,6 +493,7 @@ private:
         so.restart = opt_.restart_depth + 1 < opt_.restart_max;
         so.restart_depth = opt_.restart_depth + 1;
         so.cutoff = inc_obj_;
+        so.cut_rows_tail = tail;
         MipSolver sub(Q, so, cb_);
         SolveResult r = sub.solve();
         auto rs = std::make_shared<SolveStats>();
@@ -501,16 +527,37 @@ private:
     }
     long long sub_lp_iterations_ = 0;
     double sub_lp_seconds_ = 0.0;
+    std::vector<LpRow> root_cut_rows_;
+    int cut_tail_ = 0;   // P_'s last cut_tail_ rows are cut rows (cut_rows_tail)
+    // M without its last k rows (k > 0: a restart's cut rows)
+    static MipModel without_tail(const MipModel& M, int k) {
+        MipModel R = M;
+        R.m = M.m - k;
+        R.rstart.resize(R.m + 1), R.row_lo.resize(R.m), R.row_hi.resize(R.m);
+        R.col.resize(R.rstart[R.m]), R.val.resize(R.rstart[R.m]);
+        R.finish();
+        return R;
+    }   // the LP's cut rows after the root's rounds
 
     // ------------------------------------------------------ structures
     void detect_schedules() {
         const NetworkForm* N = lp_->network();
-        sched_ = detect_schedule(P_, N ? N->blocks : std::vector<std::pair<int, int>>{});
+        // a restart's cut rows are not part of the shape (a cut sum x >= 1
+        // reads as an assignment row): detection runs without them
+        if (cut_tail_ > 0) {
+            const MipModel S = without_tail(P_, cut_tail_);
+            sched_ = detect_schedule(S, detect_interval_blocks(S).blocks);
+        } else
+            sched_ = detect_schedule(P_, N ? N->blocks : std::vector<std::pair<int, int>>{});
         sched_original_ = false;
         if (!sched_ && opt_.presolve) {
             // presolve can break the shape (a doubleton substitution merging
             // two arcs): detect on the original problem, map schedules back
-            sched_ = detect_schedule(P0_, detect_interval_blocks(P0_).blocks);
+            if (opt_.cut_rows_tail > 0) {
+                const MipModel S = without_tail(P0_, opt_.cut_rows_tail);
+                sched_ = detect_schedule(S, detect_interval_blocks(S).blocks);
+            } else
+                sched_ = detect_schedule(P0_, detect_interval_blocks(P0_).blocks);
             sched_original_ = (bool)sched_;
         }
         if (sched_)
@@ -607,12 +654,21 @@ private:
                     return st0;
                 }
             }
-            const auto dlb = std::min(deadline_, Clock::now() + dur(opt_.root_barrier_time_share * opt_.time_limit));
-            int st = lp.barrier(dlb);
+            // the share bounds the interior point; its crossover goes on to
+            // the deadline: cut at the share (6 runs at once, AF_N100_M2_R4:
+            // barrier 9.5 s, crossover 27 s) the face was left unsolved and
+            // the simplex from its basis took 30-80 s more where the whole
+            // crossover takes 15 s alone
+            const auto dlb = std::min(deadline_, Clock::now() + dur(0.8 * opt_.root_barrier_time_share * opt_.time_limit));
+            int st = lp.barrier(deadline_, dlb);
             stats_.ints["root_barrier_status"] = lp.barrier_status();
             stats_.ints["root_barrier_iterations"] = lp.barrier_iterations();
             stats_.reals["root_barrier_seconds"] = lp.barrier_seconds();
             stats_.reals["root_crossover_seconds"] = lp.crossover_seconds();
+            stats_.reals["root_crossover_face_seconds"] = lp.solver_ref().crossover_face_seconds_;
+            stats_.ints["root_crossover_face_pivots"] = lp.solver_ref().crossover_face_pivots_;
+            stats_.ints["root_crossover_fixed"] = lp.solver_ref().crossover_fixed_;
+            stats_.ints["root_crossover_pivots"] = lp.solver_ref().stats().iterations;
             // converged but its crossover ran past the share: the simplex
             // goes on from the crossover's basis (status 5, crossover
             // skipped: the probe's basis stands, and the paths below take it)
@@ -1070,7 +1126,16 @@ private:
         if (rc_closed_) return result("optimal", have_inc_, inc_obj_);
         lp_->options().residual_tol = opt_.lp_options.residual_tol;   // see solve()
         if (!opt_.node_dual_perturb) lp_->options().dual_perturb = false;
-        TreeSearch tree(P_, *prop_, lp_, search_options());
+        // branch_implied: the implied integers become branching candidates
+        // (Gurobi's presolve makes them integer)
+        MipModel Pb;
+        if (opt_.branch_implied && !impint_.empty()) {
+            Pb = P_;
+            for (int j = 0; j < Pb.n; ++j)
+                if (impint_[j] && !Pb.integer[j]) Pb.integer[j] = 1;
+            Pb.finish();
+        }
+        TreeSearch tree(Pb.n ? Pb : P_, *prop_, lp_, search_options());
         tree.set_root_domain(root_lb_, root_ub_);
         if (have_inc_) tree.set_incumbent(inc_, inc_obj_);
         else if (std::isfinite(inc_obj_)) tree.set_cutoff(inc_obj_);

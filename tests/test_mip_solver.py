@@ -44,6 +44,11 @@ VARIANTS = {
     "no_heuristics": {"heuristics": False},
     "no_rc_fixing": {"rc_fixing": False},
     "no_restart": {"restart": False},
+    # a restart after every root with an incumbent: the root's cut rows go
+    # down the chain of restarts (restart_keep_cuts), or do not
+    "eager_restart": {"restart_min_fixed": 0.0},
+    "eager_restart_no_cuts": {"restart_min_fixed": 0.0, "restart_keep_cuts": False},
+    "branch_implied": {"branch_implied": True},
     "no_cliques": {"cliques": False},
     "no_conflicts": {"conflicts": False},
     "no_fj": {"fj": False},

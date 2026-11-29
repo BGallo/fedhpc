@@ -185,10 +185,12 @@ public:
     // barrier, crossover and the simplex (fedlp::Solver::barrier) within
     // the deadline; ITERATION_LIMIT with the basis untouched when it refused
     // or did not converge (barrier_status() tells which: 2 refused)
-    int barrier(Clock::time_point deadline) {
+    // ipm_deadline bounds the interior point alone, the crossover runs to deadline
+    int barrier(Clock::time_point deadline, Clock::time_point ipm_deadline) {
         const double left = std::chrono::duration<double>(deadline - Clock::now()).count();
+        const double ipm_left = std::chrono::duration<double>(ipm_deadline - Clock::now()).count();
         S_.reset_stats();
-        const fedlp::Status st = S_.barrier(std::max(0.01, left));
+        const fedlp::Status st = S_.barrier(std::max(0.01, left), 1LL << 62, std::max(0.01, ipm_left));
         ++solves_;
         iterations_ += S_.stats().iterations;
         dual_iterations_ += S_.stats().dual_iterations;
@@ -203,6 +205,7 @@ public:
     int barrier_iterations() const { return barrier_iterations_; }
     double barrier_seconds() const { return barrier_seconds_; }
     double crossover_seconds() const { return crossover_seconds_; }
+    const fedlp::Solver& solver_ref() const { return S_; }
 
     // one solve, at most iteration_limit pivots (0: none) and not past the
     // deadline; ITERATION_LIMIT also when the deadline passes mid-solve
