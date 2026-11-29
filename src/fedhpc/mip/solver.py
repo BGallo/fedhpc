@@ -161,6 +161,7 @@ class MipOptions:
     root_dual_first_cap: float = 5.0
     root_dual_first_time_share: float = 0.03
     root_barrier: int = 2   # 0 never, 1 always, 2 with a scheduling structure (solver.hpp)
+    root_barrier_network: bool = True
     root_barrier_time_share: float = 0.3
     root_barrier_probe_pivots: float = 3.0
     root_barrier_probe_share: float = 0.03

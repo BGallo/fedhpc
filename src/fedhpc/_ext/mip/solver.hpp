@@ -54,7 +54,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
+    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
@@ -113,6 +113,7 @@ struct SolverOptions {
     // found. Kramer (kr_v26/27): gap 2.8e-2 -> 5e-4 / 5.6e-2 -> 2.8e-2,
     // solved even; MIPLIB 240 (v11/v12): 2 fewer solved when always on.
     int root_barrier = 2;
+    bool root_barrier_network = true;        // also on a network-form LP (time-indexed blocks)
     double root_barrier_time_share = 0.3;      // ... for at most this share of the time limit
     double root_barrier_probe_pivots = 3.0;    // the dual's probe first: rows x this many pivots
     double root_barrier_probe_share = 0.03;    // ... and this share of the time limit
@@ -488,8 +489,13 @@ private:
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
         if (r.have_x) try_solution(r.x, "restart");
-        if (r.status == "optimal" || r.status == "infeasible") return result("optimal", have_inc_, inc_obj_);
         const double sub_bound = std::isfinite(r.bound) ? Q.reported(r.bound) : -INFINITY;
+        // infeasible under the cutoff: the incumbent is proven. Optimal: the
+        // restart closed the gap to its tolerance, and its own bound is the
+        // one to report (TI_N100_M10_R0: 103114 with bound 103107, not a
+        // proof of 103114; the optimum is 103109)
+        if (r.status == "infeasible") return result("optimal", have_inc_, inc_obj_);
+        if (r.status == "optimal") return result("optimal", have_inc_, std::min(inc_obj_, std::max(root_obj, sub_bound)));
         const double bound = std::max(root_obj, sub_bound);
         return result(r.status, have_inc_, std::min(bound, inc_obj_));
     }
@@ -590,7 +596,7 @@ private:
         // 14.4 s), where it does not the barrier won (qap10 60 -> 5 s,
         // AF_N100_M5_R0 72 -> 5.5 s, rail507 5.3 -> 1.6 s).
         const bool use_barrier = opt_.root_barrier == 1 || (opt_.root_barrier == 2 && (bool)sched_);
-        if (use_barrier && !lp.network() && P.n >= 2 * P.m && P.n >= 2000) {
+        if (use_barrier && (opt_.root_barrier_network || !lp.network()) && P.n >= 2 * P.m && P.n >= 2000) {
             {
                 cold();
                 const long long cap = (long long)(opt_.root_barrier_probe_pivots * lp.rows());
