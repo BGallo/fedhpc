@@ -48,7 +48,7 @@ namespace fedmip {
     X(int, cut_stall_rounds) X(int, cut_stall_rounds_cheap) X(double, cut_gain_share) X(double, cut_frac_drop)  \
     X(double, cut_move) X(double, cut_cheap_lp_seconds) X(int, cut_rounds_expensive) X(long long, cut_cheap_max_nnz) \
     X(double, cut_min_improvement) X(double, cut_time_share) X(bool, heuristics) X(bool, rens)                  \
-    X(long long, rens_node_limit) X(double, rens_time_share) X(bool, rens_rounded) X(double, rens_rounded_target) X(bool, rins) X(int, rins_frequency)               \
+    X(long long, rens_node_limit) X(double, rens_time_share) X(bool, rens_rounded) X(double, rens_rounded_target) X(bool, rins) X(bool, rins_before_rens) X(int, rins_frequency)               \
     X(long long, rins_node_limit) X(double, rins_total_share) X(int, dive_frequency) X(double, fp_time_share)   \
     X(bool, schedule_heuristic) X(double, schedule_root_share) X(int, schedule_frequency)                       \
     X(double, dive_budget_ratio) X(long long, dive_budget_start) X(int, reliability) X(int, strong_candidates)  \
@@ -92,6 +92,10 @@ struct SolverOptions {
     bool rens_rounded = true;
     double rens_rounded_target = 0.6;   // HiGHS's first target
     bool rins = true;
+    // root RINS around an incumbent found before RENS runs first: RINS after a
+    // RENS incumbent searches a neighbourhood inside the one RENS just searched
+    // (drayage-100-23: FJ incumbent, then RINS 110097 vs a RENS 114727 and a stuck tree)
+    bool rins_before_rens = true;
     int rins_frequency = 50;
     long long rins_node_limit = 500;
     double rins_total_share = 0.15;
@@ -960,6 +964,8 @@ private:
             if (feasibility_pump(P, lp, x, root_lb_, root_ub_, end, prop_.get(), y)) try_solution(y, "feasibility_pump");
         }
         poll();
+        const bool rins_first = o.rins_before_rens && have_inc_;
+        if (rins_first) rins(x, root_lb_, root_ub_);
         if (o.rens && !o.sub_mip) {
             // rens_rounded: HiGHS's RENS - a target share of the open
             // integers fixed by rounding (least fractional first, each
@@ -1002,7 +1008,7 @@ private:
                 if (std::chrono::duration<double>(Clock::now() - t_rens).count() - used > 0.5 * budget) break;
             }
         }
-        rins(x, root_lb_, root_ub_);
+        if (!rins_first) rins(x, root_lb_, root_ub_);
     }
 
     // heuristics.guided_dive from the root: the propagator reset to the root

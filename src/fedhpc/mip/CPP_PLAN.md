@@ -498,3 +498,18 @@ Presolved sizes on the 16 instances HiGHS loses without presolve showed the gaps
   (898 nodes to the proof). `branch_implied` (branch on implied integers, as Gurobi's presolve
   makes them integer) and `time_branching`: no change on AF_N50_M2_R4. Off.
 - `FEDMIP_NODE_TRACE=1` prints each node LP's pivots to stderr.
+
+## Round 17 (2026-11-29): rounded RENS, root RINS before RENS
+
+- `rens_rounded` (default on): HiGHS's RENS fixing - open integers rounded least fractional
+  first, each propagated, up to a target share (0.6, then x0.6 twice after a quick failure);
+  before, every integral LP value was fixed at once (drayage-25-23's sub-MIP infeasible at
+  once). MIPLIB v15 (240, 60 s): 25 vs 26 solved, 157 vs 153 feasible, 39 vs 23 better
+  objectives. Eager restarts (`restart_min_fixed=0.1`, no tree-node limit): 24 solved, 14 / 14
+  better objectives. Off.
+- `rins_before_rens` (default on): the root RINS around an incumbent found before RENS runs
+  first. After a RENS incumbent, RINS searched a neighbourhood inside RENS's own:
+  drayage-100-23 got a RENS 114727, no root RINS, and a tree stuck at the optimal bound
+  for 60 s; RINS on the feasibility-jump incumbent gives 110097 and the proof in 7.9 s.
+  MIPLIB v16: 24 vs 25 solved (+drayage-100-23, mas76; -air05, nursesched-sprint02,
+  h80x6320d), 156 vs 157 feasible, 27 vs 16 better objectives, 14 vs 8 faster.

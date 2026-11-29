@@ -109,6 +109,8 @@ class MipOptions:
     # rins_frequency nodes after the incumbent changed (or 4x that), all
     # sub-MIPs together within rins_total_share of the time limit
     rins: bool = True
+    # root RINS before RENS when an incumbent exists already
+    rins_before_rens: bool = True
     rins_frequency: int = 50
     rins_node_limit: int = 500
     rins_total_share: float = 0.15
