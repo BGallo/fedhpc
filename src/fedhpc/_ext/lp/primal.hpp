@@ -193,6 +193,9 @@ struct Options {
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
     bool lu_markowitz = false;
+    // barrier's crossover fixes the columns strict complementarity puts at
+    // a bound, solves the optimal face, then restores them (Solver::barrier)
+    bool crossover_fix_face = true;
     int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them
     bool bfrt = true;

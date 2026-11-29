@@ -450,6 +450,7 @@ def _cpp_presolve(P, **opts):
     opts.setdefault("probe_substitute", False)   # likewise
     opts.setdefault("parallel_cols", False)      # likewise
     opts.setdefault("max_rounds", 20)            # presolve.py's
+    opts.setdefault("enumerate", False)          # C++ only
     Q, post, st = _fedmip.presolve(cpp(P), {k: float(v) for k, v in opts.items()})
     p = Postsolve(post["n_original"], post["kept_cols"], post["fixed_value"], post["kept_rows"],
                   [tuple(t) for t in post["stack"]])

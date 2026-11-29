@@ -1,0 +1,44 @@
+"""fedlp's barrier (ipm.hpp) with crossover reaches the simplex's optimum."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import scipy.sparse as sp
+
+from fedhpc.mip.lp import LpRelaxation
+from fedhpc.mip.problem import MipProblem
+
+
+def _random_lp(seed, m=40, n=150):
+    rng = np.random.default_rng(seed)
+    A = sp.random(m, n, density=0.12, random_state=seed, format="csr")
+    x0 = rng.random(n)
+    act = A @ x0
+    lo = act - rng.random(m)
+    hi = np.where(rng.random(m) > 0.4, act + rng.random(m), np.inf)
+    eq = rng.random(m) < 0.2
+    lo[eq] = hi[eq] = act[eq]
+    ub = np.where(rng.random(n) > 0.2, 1.0 + rng.random(n), np.inf)
+    c = rng.normal(size=n)
+    c[~np.isfinite(ub)] = np.abs(c[~np.isfinite(ub)])   # bounded below
+    return MipProblem(A, lo, hi, np.zeros(n), ub, c, np.zeros(n, bool))
+
+
+@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("fix_face", [True, False])
+def test_barrier_matches_simplex(seed, fix_face):
+    P = _random_lp(seed)
+    a = LpRelaxation(P, {"threads": 1}, network=False)
+    sa = a.lp.solve()
+    b = LpRelaxation(P, {"threads": 1, "crossover_fix_face": fix_face}, network=False)
+    sb = b.lp.barrier(60.0)
+    info = b.lp.ipm_info()
+    assert sa == 0
+    if info["status"] == 2:   # refused: nothing to compare
+        return
+    assert sb == 0, info
+    assert abs(a.objective - b.objective) <= 1e-6 * (1 + abs(a.objective))
+    x = b.x()
+    act = P.A @ x
+    assert np.all(act >= P.row_lo - 1e-6) and np.all(act <= P.row_hi + 1e-6)
+    assert np.all(x >= P.lb - 1e-7) and np.all(x <= P.ub + 1e-7)

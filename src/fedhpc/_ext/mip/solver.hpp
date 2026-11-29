@@ -54,7 +54,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
+    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(bool, root_barrier) X(double, root_barrier_time_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
@@ -107,6 +107,9 @@ struct SolverOptions {
     double root_primal_ratio = 20.0, root_phase1_cap = 3.0, root_phase1_cap_network = 10.0;
     double root_wide_ratio = 60.0, root_phase1_time_share = 0.1, root_phase1_cap_wide = 12.0;
     double root_dual_first_cap = 5.0;   // the wide root LP races the dual first (root_lp)
+    double root_dual_first_time_share = 0.03;   // ... for at most this share of the time limit
+    bool root_barrier = false;                 // wide roots try the barrier first (root_lp; off until benched)
+    double root_barrier_time_share = 0.3;      // ... for at most this share of the time limit
     bool node_dual_perturb = true;      // the tree's LPs perturb costs in the dual as the root's do
     bool tree_cut_adaptive = true;      // tree separation's period adapts to its success (search.hpp)
     int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
@@ -191,7 +194,9 @@ public:
     SolveResult solve() {
         const SolverOptions& o = opt_;
         if (o.presolve) {
-            PresolveResult pr = fedmip::presolve(P0_, o.presolve_options);
+            PresolveOptions po = o.presolve_options;
+            po.enum_seconds = std::min(po.enum_seconds, 0.15 * o.time_limit);
+            PresolveResult pr = fedmip::presolve(P0_, po);
             stats_.have_presolve = true, stats_.presolve = pr.stats;
             post_ = std::move(pr.post);
             if (pr.stats.status != "reduced")
@@ -567,6 +572,21 @@ private:
             if (lp.network()) cold();
             return lp.solve(0, deadline_);
         }
+        // Barrier first on wide LPs whose normal matrix has a cheap envelope
+        // (ipm.hpp measures it and refuses otherwise): Kramer's arc-flow
+        // roots, 17-120 s by the simplex, take 1.4-24 s
+        if (opt_.root_barrier && !lp.network()) {
+            const auto dlb = std::min(deadline_, Clock::now() + dur(opt_.root_barrier_time_share * opt_.time_limit));
+            const int st = lp.barrier(dlb);
+            stats_.ints["root_barrier_status"] = lp.barrier_status();
+            stats_.ints["root_barrier_iterations"] = lp.barrier_iterations();
+            stats_.reals["root_barrier_seconds"] = lp.barrier_seconds();
+            stats_.reals["root_crossover_seconds"] = lp.crossover_seconds();
+            if (st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline()) {
+                stats_.strs["root_lp_algorithm"] = "barrier";
+                return st;
+            }
+        }
         cold();
         // Race: the dual first, up to root_dual_first_cap x rows pivots, then
         // the primal policy from the slack basis. Which one wins is not
@@ -578,7 +598,7 @@ private:
             const long long cap = (long long)(opt_.root_dual_first_cap * lp.rows());
             // and within 3 % of the limit: TI_N100_M2_R0's dual pivots cost
             // enough that the budget alone left no time for an incumbent
-            const auto dl = std::min(deadline_, Clock::now() + dur(0.03 * opt_.time_limit));
+            const auto dl = std::min(deadline_, Clock::now() + dur(opt_.root_dual_first_time_share * opt_.time_limit));
             const int st = lp.solve(cap, dl);
             if (st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline()) {
                 stats_.strs["root_lp_algorithm"] = "dual-first";

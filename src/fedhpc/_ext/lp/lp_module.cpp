@@ -232,6 +232,20 @@ PYBIND11_MODULE(_fedlp, mod) {
         .def("set_costs", &Solver::set_costs, py::arg("ids"), py::arg("costs"))
         .def("set_crash_hint", &Solver::set_crash_hint, py::arg("ids"))
         .def("solve", [](Solver& S) { return (int)S.solve(); }, py::call_guard<py::gil_scoped_release>())
+        .def("barrier", [](Solver& S, double time_limit) { return (int)S.barrier(time_limit); }, py::arg("time_limit") = 1e30,
+             py::call_guard<py::gil_scoped_release>(),
+             "interior point method, then crossover to a basis and the simplex; IterationLimit (3) when it "
+             "refused or did not converge (see ipm_info)")
+        .def("ipm_info", [](const Solver& S) {
+            const IpmResult& r = S.last_ipm();
+            py::dict d;
+            d["status"] = r.status, d["iterations"] = r.iterations, d["seconds"] = r.seconds;
+            d["analyse_seconds"] = r.analyse_seconds, d["profile"] = r.profile, d["flops"] = r.flops;
+            d["dense_rows"] = r.dense_rows, d["primal_obj"] = r.primal_obj, d["dual_obj"] = r.dual_obj;
+            d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
+            d["crossover_fixed"] = S.crossover_fixed_;
+            return d;
+        })
         .def("solve_counted", &solve_counted, py::arg("max_iter"), py::arg("time_limit"))
         .def_property_readonly("objective", &Solver::objective)
         .def("x", [](const Solver& S) { return structural_values(S, &Solver::value); })

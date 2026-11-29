@@ -182,6 +182,28 @@ public:
         if (!nid.empty()) S_.set_costs(nid, nc);
     }
 
+    // barrier, crossover and the simplex (fedlp::Solver::barrier) within
+    // the deadline; ITERATION_LIMIT with the basis untouched when it refused
+    // or did not converge (barrier_status() tells which: 2 refused)
+    int barrier(Clock::time_point deadline) {
+        const double left = std::chrono::duration<double>(deadline - Clock::now()).count();
+        S_.reset_stats();
+        const fedlp::Status st = S_.barrier(std::max(0.01, left));
+        ++solves_;
+        iterations_ += S_.stats().iterations;
+        dual_iterations_ += S_.stats().dual_iterations;
+        phase1_ += S_.stats().phase1_iterations;
+        cleanups_ += S_.stats().cleanups;
+        barrier_status_ = S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;
+        barrier_seconds_ = S_.last_ipm().seconds, crossover_seconds_ = S_.crossover_seconds();
+        status_ = (int)st;
+        return status_;
+    }
+    int barrier_status() const { return barrier_status_; }
+    int barrier_iterations() const { return barrier_iterations_; }
+    double barrier_seconds() const { return barrier_seconds_; }
+    double crossover_seconds() const { return crossover_seconds_; }
+
     // one solve, at most iteration_limit pivots (0: none) and not past the
     // deadline; ITERATION_LIMIT also when the deadline passes mid-solve
     int solve(long long iteration_limit, Clock::time_point deadline) {
@@ -535,6 +557,8 @@ private:
     long long iterations_ = 0, solves_ = 0, rebuilds_ = 0;
     long long restores_updated_ = 0, restores_refactored_ = 0, restore_failures_ = 0;
     long long dual_iterations_ = 0, cleanups_ = 0, uncertified_ = 0, phase1_ = 0, dual_gaveup_ = 0;
+    int barrier_status_ = -1, barrier_iterations_ = 0;
+    double barrier_seconds_ = 0.0, crossover_seconds_ = 0.0;
     double seconds_ = 0.0;
     int status_ = -1;
 };

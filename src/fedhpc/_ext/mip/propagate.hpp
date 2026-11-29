@@ -4,9 +4,14 @@
 // 2007, ch. 7), where fedhpc.mip's vectorised Python version re-derived
 // every row each round.
 //
-// Row i, lo_i <= sum_j a_ij x_j <= hi_i. Examining it computes its activity
-// bounds exactly from the current domain (finite parts and counts of
-// infinite contributions), so nothing drifts and no activity is stored. With
+// Row i, lo_i <= sum_j a_ij x_j <= hi_i. Its activity bounds (finite parts
+// and counts of infinite contributions) are kept up to date on every bound
+// change and undo, as HiGHS's HighsDomain does, so deciding whether a woken
+// row can tighten anything costs O(1) instead of a pass over the row: with
+// each row's span fixed at reset() (the loosest domain the propagator sees,
+// so it bounds every later span) a row is scanned only when its slack is
+// below that span or it looks infeasible, and then its activity is first
+// recomputed exactly, so drift never decides a deduction. With
 // the entry's own contribution removed (Brearley, Mitra & Williams 1975):
 //
 //     a > 0:  x_j <= (hi - minact^{-j}) / a,   x_j >= (lo - maxact^{-j}) / a
@@ -60,8 +65,10 @@ public:
 
     // Append rows lo <= a'x <= hi (CSR over columns, start[0] == 0): the
     // domain and its trail are kept; the new rows are examined from the
-    // next change() or propagate_all() that reaches them.
+    // next change() or propagate_all() that reaches them (their span at the
+    // base domain is unknown: they are scanned whenever woken).
     void add_rows(int k, const int* start, const int* col, const double* val, const double* lo, const double* hi) {
+        const int m0 = m_;
         for (int r = 0; r < k; ++r) {
             for (int e = start[r]; e < start[r + 1]; ++e) {
                 if (col[e] < 0 || col[e] >= n_) throw std::out_of_range("column");
@@ -74,6 +81,10 @@ public:
         build_columns();
         clear_queue();
         inq_.assign(m_, 0);
+        if ((int)act_.size() == m0) {
+            act_.resize(m_), span_.resize(m_, kInf);
+            for (int i = m0; i < m_; ++i) act_[i] = activity(i);
+        }
     }
 
     int rows() const { return m_; }
@@ -101,12 +112,19 @@ public:
         lb_.assign(lb, lb + n_), ub_.assign(ub, ub + n_);
         trail_.clear();
         touch_all();
+        act_.resize(m_), span_.resize(m_);
+        for (int i = 0; i < m_; ++i) {
+            act_[i] = activity(i);
+            span_[i] = act_[i].inf_span ? kInf : act_[i].span;
+        }
     }
     size_t level() const { return trail_.size(); }
     void undo(size_t level) {
         while (trail_.size() > level) {
             const Change& c = trail_.back();
-            (c.upper ? ub_ : lb_)[c.j] = c.old;
+            double& b = (c.upper ? ub_ : lb_)[c.j];
+            move_act(c.j, c.upper, b, c.old);
+            b = c.old;
             touch(c.j);
             trail_.pop_back();
         }
@@ -214,10 +232,31 @@ private:
         cstart_.assign(n_ + 1, 0);
         for (int e = 0, ne = (int)col_.size(); e < ne; ++e) ++cstart_[col_[e] + 1];
         for (int j = 0; j < n_; ++j) cstart_[j + 1] += cstart_[j];
-        crow_.resize(col_.size());
+        crow_.resize(col_.size()), cval_.resize(col_.size());
         std::vector<int> fill(cstart_.begin(), cstart_.end() - 1);
         for (int i = 0; i < m_; ++i)
-            for (int e = rstart_[i]; e < rstart_[i + 1]; ++e) crow_[fill[col_[e]]++] = i;
+            for (int e = rstart_[i]; e < rstart_[i + 1]; ++e) {
+                const int at = fill[col_[e]]++;
+                crow_[at] = i, cval_[at] = val_[e];
+            }
+    }
+    std::vector<double> cval_;
+    std::vector<Act> act_;       // the rows' activity bounds under the current domain (empty before reset)
+    std::vector<double> span_;   // max |a| (u - l) at reset(): bounds every later span
+    // the activities of column j's rows as its bound moves from old to nw
+    void move_act(int j, bool upper, double old, double nw) {
+        if ((int)act_.size() != m_ || old == nw) return;
+        for (int e = cstart_[j]; e < cstart_[j + 1]; ++e) {
+            const double v = cval_[e];
+            Act& a = act_[crow_[e]];
+            // a lower bound feeds minact when v > 0 and maxact when v < 0
+            const bool to_min = (v > 0) != upper;
+            double& f = to_min ? a.fmin : a.fmax;
+            int& cnt = to_min ? a.nmin : a.nmax;
+            const double co = v * old, cn = v * nw;
+            if (std::isfinite(co)) f -= co; else --cnt;
+            if (std::isfinite(cn)) f += cn; else ++cnt;
+        }
     }
     int bad_row_ = -1, rounds_ = 0;
     long long tightened_ = 0, work_ = 0;
@@ -225,6 +264,7 @@ private:
     void set_bound(int j, bool upper, double v) {
         double& b = upper ? ub_[j] : lb_[j];
         trail_.push_back({j, upper, b});
+        move_act(j, upper, b, v);
         b = v;
         touch(j);
         ++tightened_;
@@ -284,9 +324,23 @@ private:
     // examine row i: infeasibility, then the bounds it implies
     bool examine(int i) {
         const int s = rstart_[i], f = rstart_[i + 1];
+        const double hi = hi_[i], lo = lo_[i];
+        if ((int)act_.size() == m_) {
+            // O(1): can this row be infeasible or tighten anything? (the
+            // stored activity may carry rounding; the margins absorb it)
+            const Act& q = act_[i];
+            const double sp = span_[i];
+            const double mg = 1e-9 * (1.0 + std::fabs(q.fmin) + std::fabs(q.fmax));
+            const bool inf_hi = std::isfinite(hi) && q.nmin == 0 && q.fmin - mg > hi + opt.feas_tol * (1.0 + std::fabs(hi));
+            const bool inf_lo = std::isfinite(lo) && q.nmax == 0 && q.fmax + mg < lo - opt.feas_tol * (1.0 + std::fabs(lo));
+            const bool may_hi = std::isfinite(hi) && q.nmin <= 1 && (!std::isfinite(sp) || q.nmin == 1 || hi - q.fmin < sp + mg);
+            const bool may_lo = std::isfinite(lo) && q.nmax <= 1 && (!std::isfinite(sp) || q.nmax == 1 || q.fmax - lo < sp + mg);
+            work_ += 1;
+            if (!inf_hi && !inf_lo && !may_hi && !may_lo) return true;
+        }
         work_ += f - s;
         const Act a = activity(i);
-        const double hi = hi_[i], lo = lo_[i];
+        if ((int)act_.size() == m_) act_[i].fmin = a.fmin, act_[i].fmax = a.fmax, act_[i].nmin = a.nmin, act_[i].nmax = a.nmax;
         const double minact = a.nmin ? -kInf : a.fmin, maxact = a.nmax ? kInf : a.fmax;
         if (minact > hi + opt.feas_tol * (1.0 + std::fabs(hi)) || maxact < lo - opt.feas_tol * (1.0 + std::fabs(lo))) {
             bad_row_ = i;

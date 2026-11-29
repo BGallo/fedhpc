@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -94,7 +95,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -107,7 +108,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(long long, probe_budget)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -117,8 +118,12 @@ struct PresolveOptions {
     bool aggregate = true;   // implied-free continuous columns in a few rows (aggregate())
     bool probing = true;
     long long probe_budget = 2000000;   // propagator entry visits
-    bool probe_substitute = true;
-    bool parallel_cols = true;          // identical columns of equal cost merged       // binaries probing ties together substituted out
+    bool probe_substitute = true;       // binaries probing ties together substituted out
+    bool parallel_cols = true;          // identical columns of equal cost merged
+    bool enumerate = true;              // enumeration of short binary rows
+    int enum_max_rows = 20000, enum_max_fails = 50;   // rows tried per call; consecutive rows finding nothing
+    long long enum_budget = 2000000000;   // propagator entry visits per call
+    double enum_seconds = 10.0;         // enumeration time over all calls (ex9 needs 4.4 s; the solver caps it at 15 % of its limit)
     double max_ratio = 1e3;             // largest |a_i / a_j| a doubleton substitution accepts
 };
 
@@ -167,6 +172,7 @@ public:
     PresolveResult run() {
         const auto t0 = Clock::now();
         bool probed_once = false;
+        int enum_calls = 0;
         std::string status = "reduced";
         for (int rnd = 0; rnd < o_.max_rounds && status == "reduced"; ++rnd) {
             st_.rounds = rnd + 1;
@@ -351,6 +357,17 @@ public:
                 }
                 if (k) st_.aggregated += k, changed = true;
             }
+            // --- 10b. enumeration of short binary rows (a few calls, each
+            //          after the rest has settled)
+            if (o_.enumerate && !changed && enum_calls < 3) {
+                ++enum_calls;
+                const long long r = enumerate_rows();
+                if (r < 0) {
+                    status = "infeasible";
+                    break;
+                }
+                if (r) changed = true;
+            }
             // --- 10. probing on binaries, once the rest is done
             if (o_.probing && !changed && !probed_once) {
                 probed_once = true;
@@ -377,6 +394,7 @@ private:
     std::vector<char> int_, col_alive_, row_alive_;
     double offset_;
     std::vector<Postsolve::Sub> stack_;
+    double enum_seconds_ = 0.0;   // enumeration's time so far
     PresolveStats st_;
 
     void build_cur() {
@@ -878,6 +896,169 @@ private:
         }
         return changes;
     }
+    // ------------------------------------------------------- enumeration
+    // Every assignment of a short pure-binary row's free binaries (at most
+    // 8), each propagated through the whole problem (HiGHS's enumeration
+    // presolve, HPresolveEnumeration.cpp, MIT): bounds that hold in every
+    // feasible assignment are tightened, binaries of the row equal or
+    // complementary in all of them substituted. Probing is its one-variable
+    // case; ex9 and ex10 need the rows.
+    long long enumerate_rows() {
+        Sub sub = make_sub();
+        if (sub.n == 0) return 0;
+        Propagator prop(sub.m, sub.n, sub.rstart, sub.col, sub.val, sub.lo, sub.hi, sub.integer);
+        prop.opt.feas_tol = 1e-7;
+        prop.reset(sub.lb.data(), sub.ub.data());
+        if (!prop.propagate_all(20)) return -1;
+        std::vector<double> glb(prop.lb()), gub(prop.ub());
+        auto is_bin = [&](int k) { return sub.integer[k] && glb[k] >= 0.0 && gub[k] <= 1.0; };
+        std::vector<int> cn(sub.n, 0);
+        for (int k : sub.col) ++cn[k];
+        // candidate rows: pure binary, 2..8 free entries, most-connected first
+        std::vector<std::pair<double, int>> cand;
+        for (int r = 0; r < sub.m; ++r) {
+            int nf = 0;
+            bool ok = true;
+            double score = 0.0;
+            for (int e = sub.rstart[r]; e < sub.rstart[r + 1] && ok; ++e) {
+                const int k = sub.col[e];
+                if (glb[k] == gub[k]) continue;
+                if (!is_bin(k) || ++nf > 8) ok = false;
+                score += cn[k];
+            }
+            if (ok && nf >= 2) cand.push_back({-score / nf, r});
+        }
+        std::sort(cand.begin(), cand.end());
+        std::vector<char> substituted(sub.n, 0), representative(sub.n, 0);
+        std::vector<Postsolve::Sub> equiv;
+        std::vector<int> vars;
+        std::vector<std::vector<char>> sol;   // sol[i][s]: var i in solution s
+        std::vector<double> wlo(sub.n, INFINITY), whi(sub.n, -INFINITY);
+        std::vector<char> inw(sub.n, 0), seen(sub.n, 0);
+        std::vector<int> wcols;
+        long long changes = 0, work = 0;
+        int checked = 0, fails = 0;
+        const auto te0 = Clock::now();
+        struct Add {   // the call's time joins the presolve's enumeration total
+            double& tot;
+            Clock::time_point t;
+            ~Add() { tot += std::chrono::duration<double>(Clock::now() - t).count(); }
+        } add_time{enum_seconds_, te0};
+        for (const auto& cr : cand) {
+            if (checked >= o_.enum_max_rows || fails > o_.enum_max_fails || work > o_.enum_budget) break;
+            if ((checked & 15) == 0 &&
+                enum_seconds_ + std::chrono::duration<double>(Clock::now() - te0).count() > o_.enum_seconds)
+                break;
+            const int r = cr.second;
+            vars.clear();
+            bool ok = true;
+            for (int e = sub.rstart[r]; e < sub.rstart[r + 1]; ++e) {
+                const int k = sub.col[e];
+                if (prop.lb()[k] == prop.ub()[k]) continue;
+                if (!is_bin(k)) ok = false;
+                vars.push_back(k);
+            }
+            if (!ok || vars.size() < 2 || vars.size() > 8) continue;
+            ++checked, ++st_.enumerated;
+            const int nv = (int)vars.size();
+            sol.assign(nv, {});
+            int nsol = 0;
+            wcols.clear();
+            const size_t lev0 = prop.level();
+            // depth-first over the free row binaries (0 first)
+            std::function<void()> dfs = [&]() {
+                int b = -1;
+                for (int i = 0; i < nv; ++i)
+                    if (prop.lb()[vars[i]] < prop.ub()[vars[i]]) {
+                        b = i;
+                        break;
+                    }
+                if (b < 0) {   // a feasible assignment
+                    std::vector<int> ch = prop.changed_since(lev0);
+                    if (nsol == 0) {
+                        for (int k : ch)
+                            if (prop.lb()[k] > glb[k] || prop.ub()[k] < gub[k])
+                                inw[k] = 1, wcols.push_back(k), wlo[k] = prop.lb()[k], whi[k] = prop.ub()[k];
+                    } else {
+                        for (int k : ch) seen[k] = 1;
+                        for (int k : wcols)
+                            if (inw[k]) {
+                                if (!seen[k]) inw[k] = 0;
+                                else wlo[k] = std::min(wlo[k], prop.lb()[k]), whi[k] = std::max(whi[k], prop.ub()[k]);
+                                if (wlo[k] <= glb[k] && whi[k] >= gub[k]) inw[k] = 0;
+                            }
+                        for (int k : ch) seen[k] = 0;
+                    }
+                    for (int i = 0; i < nv; ++i) sol[i].push_back(prop.lb()[vars[i]] > 0.5 ? 1 : 0);
+                    ++nsol;
+                    return;
+                }
+                const int k = vars[b];
+                for (int v = 0; v < 2; ++v) {
+                    const size_t lev = prop.level();
+                    const double x = v;
+                    if (prop.change(&k, &x, &x, 1, 20)) dfs();
+                    work += prop.work();
+                    prop.undo(lev);
+                }
+            };
+            dfs();
+            if (nsol == 0) return -1;
+            // bounds every assignment implies
+            std::vector<int> tc;
+            std::vector<double> tl, tu;
+            for (int k : wcols)
+                if (inw[k]) {
+                    inw[k] = 0;
+                    if (wlo[k] > glb[k] + 1e-9 || whi[k] < gub[k] - 1e-9)
+                        tc.push_back(k), tl.push_back(std::max(wlo[k], glb[k])), tu.push_back(std::min(whi[k], gub[k]));
+                }
+            bool found = false;
+            if (!tc.empty()) {
+                const size_t lev = prop.level();
+                if (!prop.change(tc.data(), tl.data(), tu.data(), (int)tc.size(), 20)) return -1;
+                for (int k : prop.changed_since(lev)) glb[k] = prop.lb()[k], gub[k] = prop.ub()[k];
+                st_.enum_tightened += (long long)tc.size();
+                changes += (long long)tc.size();
+                found = true;
+            }
+            // equal or complementary row binaries
+            if (o_.probe_substitute)
+                for (int i = 0; i < nv; ++i)
+                    for (int i2 = i + 1; i2 < nv; ++i2) {
+                        const int a = vars[i2], j = vars[i];
+                        if (substituted[a] || representative[a] || substituted[j]) continue;
+                        if (prop.lb()[a] == prop.ub()[a] || prop.lb()[j] == prop.ub()[j]) continue;
+                        bool same = true, comp = true;
+                        for (int t = 0; t < nsol && (same || comp); ++t)
+                            same &= sol[i2][t] == sol[i][t], comp &= sol[i2][t] != sol[i][t];
+                        if (!same && !comp) continue;
+                        substituted[a] = 1, representative[j] = 1;
+                        equiv.push_back({sub.cols[a], {sub.cols[j]}, {same ? 1.0 : -1.0}, same ? 0.0 : 1.0});
+                        found = true;
+                    }
+            fails = found ? 0 : fails + 1;
+        }
+        if (changes)
+            for (int k = 0; k < sub.n; ++k) {
+                const int j = sub.cols[k];
+                lb_[j] = std::max(lb_[j], prop.lb()[k]), ub_[j] = std::min(ub_[j], prop.ub()[k]);
+            }
+        {
+            std::vector<Postsolve::Sub> keep;
+            for (auto& e : equiv)
+                if (lb_[e.j] < ub_[e.j] && lb_[e.cols[0]] < ub_[e.cols[0]]) keep.push_back(std::move(e));
+            equiv.swap(keep);
+        }
+        if (!equiv.empty()) {
+            substitute(equiv);
+            for (const auto& e : equiv) col_alive_[e.j] = 0, stack_.push_back(e);
+            st_.enum_substituted += (long long)equiv.size();
+            changes += (long long)equiv.size();
+        }
+        return changes;
+    }
+
     static void snapshot(Propagator& prop, size_t lev, std::vector<int>& c, std::vector<double>& l,
                          std::vector<double>& u) {
         c = prop.changed_since(lev);

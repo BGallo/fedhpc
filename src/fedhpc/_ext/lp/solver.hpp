@@ -19,6 +19,8 @@
 // therefore the same bases.
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -28,6 +30,7 @@
 
 #include "model.hpp"
 #include "primal.hpp"
+#include "ipm.hpp"
 
 namespace fedlp {
 
@@ -43,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, lu_markowitz)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, lu_markowitz) X(bool, crossover_fix_face)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -192,6 +195,85 @@ public:
         return S_->solve();
     }
 
+    // Barrier, then crossover: the interior point method (ipm.hpp) on the
+    // scaled model, its point turned into a basis (the m columns farthest
+    // inside their bounds basic, the rest at their nearer bound; warm_start
+    // repairs a singular choice) and the simplex finishing from it. Returns
+    // IterationLimit without touching the basis when the barrier refused
+    // (envelope too large) or did not converge: last_ipm() tells which.
+    Status barrier(double time_limit, long long max_iter = (1LL << 62)) {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        fix_scaling();
+        S_->opt = opt_;
+        IpmOptions io;
+        io.time_limit = 0.8 * time_limit;
+        last_ipm_ = ipm_solve(*M_, io);
+        const IpmResult& r = last_ipm_;
+        const double gap = std::fabs(r.primal_obj - r.dual_obj) / (1.0 + std::fabs(r.primal_obj));
+        const bool close = r.status == IpmResult::kOptimal ||
+                           (r.status != IpmResult::kRefused && r.pinf < 1e-6 && r.dinf < 1e-6 && gap < 1e-5);
+        if (!close) return Status::IterationLimit;
+        const int m = M_->rows(), n = M_->cols();
+        // the optimal face: a structural at a bound with a clearly nonzero
+        // reduced cost stays there in every optimal solution (strict
+        // complementarity). Those are fixed, the simplex solves what is
+        // left (the face: a few thousand columns of 70 k on Kramer's
+        // arc-flow roots), then the bounds come back and it finishes.
+        double zmax = 0.0;
+        for (int j = m; j < n; ++j)
+            if (M_->alive(j)) zmax = std::max(zmax, std::fabs(r.z[j]));
+        std::vector<std::pair<int, std::pair<double, double>>> fixed;   // (model column, old bounds)
+        std::vector<char> want(n, 1);
+        std::vector<std::pair<double, int>> score;
+        for (int j = 0; j < n; ++j) {
+            if (!M_->alive(j)) {
+                want[j] = 3;
+                continue;
+            }
+            const double l = M_->lb(j), u = M_->ub(j), x = r.x[j], z = r.z[j];
+            const double dl = std::isfinite(l) ? x - l : kInf, du = std::isfinite(u) ? u - x : kInf;
+            want[j] = du < dl ? 2 : 1;
+            if (l == u) continue;
+            const double xtol = 1e-6 * (1.0 + std::fabs(x)), ztol = 1e-6 * (1.0 + zmax);
+            if (j >= m && opt_.crossover_fix_face) {
+                if (dl <= xtol && z > ztol) {
+                    fixed.push_back({j, {l, u}}), M_->set_bounds(j, l, l), S_->bounds_changed(j), want[j] = 1;
+                    continue;
+                }
+                if (du <= xtol && z < -ztol) {
+                    fixed.push_back({j, {l, u}}), M_->set_bounds(j, u, u), S_->bounds_changed(j), want[j] = 2;
+                    continue;
+                }
+            }
+            score.push_back({-std::min(dl, du) / (1.0 + std::fabs(x)), j});
+        }
+        std::sort(score.begin(), score.end());
+        int basic = 0;
+        for (size_t t = 0; t < score.size() && basic < m; ++t) want[score[t].second] = 0, ++basic;
+        for (int r0 = 0; r0 < m && basic < m; ++r0)   // too few: logicals
+            if (want[r0] != 0) want[r0] = 0, ++basic;
+        crossover_fixed_ = (long long)fixed.size();
+        S_->warm_start(want);
+        crossover_seconds_ = 0.0;
+        const auto t1 = Clock::now();
+        const double left = time_limit - std::chrono::duration<double>(t1 - t0).count();
+        opt_.max_iter = max_iter, opt_.time_limit = std::max(0.01, left);
+        S_->opt = opt_;
+        Status st = S_->solve();
+        if (!fixed.empty()) {   // the bounds back, the simplex from the face's optimum
+            for (auto& [j, b] : fixed) M_->set_bounds(j, b.first, b.second), S_->bounds_changed(j);
+            const double left2 = time_limit - std::chrono::duration<double>(Clock::now() - t0).count();
+            opt_.time_limit = std::max(0.01, left2);
+            S_->opt = opt_;
+            st = S_->solve();
+        }
+        crossover_seconds_ = std::chrono::duration<double>(Clock::now() - t1).count();
+        return st;
+    }
+    const IpmResult& last_ipm() const { return last_ipm_; }
+    double crossover_seconds() const { return crossover_seconds_; }
+
     // --- basis: per variable (rows' logicals, then structurals) 0 basic,
     //     1 at lower, 2 at upper, 3 removed ---------------------------------
     std::vector<char> statuses() const {
@@ -293,6 +375,9 @@ public:
     double col_scale(int id) const { return cs_[id]; }
     bool scaled() const { return scaled_; }
     const Stats& stats() const { return S_->stats(); }
+    IpmResult last_ipm_;
+    double crossover_seconds_ = 0.0;
+    long long crossover_fixed_ = 0;
     void reset_stats() { S_->reset_stats(); }
     Options& options() { return opt_; }
     const Options& options() const { return opt_; }

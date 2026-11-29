@@ -436,3 +436,26 @@ and on neos859080 / neos17 / bppc4-08 the node LP is the bound now
   9 HiGHS-only instances: binkar10_1 and neos-1582420 now solve (28-32 s) with
   freq 1-2/age 10, the rest unchanged or worse (neos5, timtab1, ns1208400 lose throughput).
   Needs per-instance gating before it can be a default.
+
+## Round 14 (2026-11-29): presolve gaps against HiGHS
+
+Presolved sizes on the 16 instances HiGHS loses without presolve showed the gaps:
+- **Parallel columns** (`parallel_cols`): identical columns of equal cost and type merged, bounds
+  summed; postsolve record kind 1 splits them back, `restrict_` sums them. krka now presolves
+  to exactly HiGHS's 10400 x 8450.
+- **Round cap** 20 -> 200: doubletons chain over ~50 rounds (physiciansched6-2 17.9k -> 12.0k rows).
+- **Probing substitutions** (`probe_substitute`): binaries fixed both ways by a probe; rarely fire.
+- **Enumeration** (`enumerate`, port of HiGHS's HPresolveEnumeration): every assignment of pure
+  binary rows with <= 8 free binaries, each propagated; bounds implied by all of them tightened,
+  equal / complementary row binaries substituted. ex9 presolves to 18 x 12 and solves in 6.7 s
+  alone; ex10 needs ~13.6 s of enumeration. Time-capped (`enum_seconds` 10, the solver caps it at
+  15 % of its limit) — the cap is non-deterministic under load (in the bench ex9 got an incumbent,
+  not the proof).
+- **Propagator**: row activities kept incrementally (set_bound / undo), spans fixed at reset() as
+  an upper bound, O(1) filter before a row scan, exact recompute before any deduction.
+- v9 (parallel cols + probe subs + 200 rounds vs off): 24 vs 26 solved (losses near the limit),
+  152 vs 148 incumbents; Kramer 24 vs 25 -> kept.
+- v10 (enumeration on vs off, incremental propagator in both): **27 / 153** vs 27 / 150 (v9: 24 /
+  152); Kramer 24 / 36 both.
+- Still open: bobin (HiGHS 591k -> 33k rows, not probing or enumeration), neos-787933 (HiGHS's
+  probing finds implications ours does not), propagation speed (ex10).

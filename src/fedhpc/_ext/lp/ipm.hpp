@@ -1,0 +1,460 @@
+// fedlp's interior point method: Mehrotra's predictor-corrector on
+//
+//     min c'x   s.t.  A x = b,   l <= x <= u
+//
+// over a Model's columns (the rows' logicals included, so every row is an
+// equality; fixed columns move to the right-hand side). The normal
+// equations A D^-1 A' dy = r are factorised by a profile (envelope)
+// Cholesky: rows ordered by reverse Cuthill-McKee with the dense rows (a
+// time-indexed or arc-flow model's job rows) last, so a banded matrix with a
+// few dense rows costs about m (band + dense) per row instead of m^2. That
+// is the structure barrier needs to pay off; the profile is measured before
+// any numeric work, and a matrix whose envelope (or its flop count) is too
+// large is refused (status kRefused) for the simplex to take.
+//
+// The point found is handed to the simplex through a basis (crossover): the
+// m columns farthest inside their bounds are basic, the others at their
+// nearer bound, and the simplex (warm_start's repair, then primal or dual)
+// finishes. Kramer's arc-flow roots: the dual simplex takes 17-120 s, a
+// barrier 0.3-2 s (Gurobi's, single thread).
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <numeric>
+#include <vector>
+
+#include "model.hpp"
+
+namespace fedlp {
+
+struct IpmOptions {
+    int max_iter = 100;
+    double tol = 1e-8;                // relative primal / dual infeasibility and gap
+    double time_limit = 1e30;         // seconds
+    double max_profile = 8e7;         // envelope entries (doubles) the factor may hold
+    double max_flops = 3e9;           // per factorisation
+    double dense_row_factor = 10.0;   // a row of the normal matrix with this many times the median degree is dense
+};
+
+struct IpmResult {
+    enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4 };
+    int status = kRefused;
+    int iterations = 0;
+    double primal_obj = 0.0, dual_obj = 0.0, pinf = 0.0, dinf = 0.0;
+    double seconds = 0.0, analyse_seconds = 0.0;
+    double profile = 0.0, flops = 0.0;
+    int dense_rows = 0;
+    std::vector<double> x, y, z;   // per model column / row; z = c - A'y
+};
+
+class ProfileCholesky {
+public:
+    // pattern: for each row, its neighbours (any order); perm[p] = row at
+    // position p
+    void analyse(int m, const std::vector<std::vector<int>>& adj, const std::vector<int>& perm) {
+        m_ = m;
+        perm_ = perm;
+        pos_.assign(m, 0);
+        for (int p = 0; p < m; ++p) pos_[perm[p]] = p;
+        first_.assign(m, 0);
+        for (int p = 0; p < m; ++p) {
+            int f = p;
+            for (int r : adj[perm[p]]) f = std::min(f, pos_[r]);
+            first_[p] = f;
+        }
+        off_.assign(m + 1, 0);
+        for (int p = 0; p < m; ++p) off_[p + 1] = off_[p] + (long long)(p - first_[p] + 1);
+        flops_ = 0.0;
+        for (int p = 0; p < m; ++p)
+            for (int q = first_[p]; q < p; ++q) flops_ += (double)(q - std::max(first_[p], first_[q]));
+    }
+    double profile() const { return (double)off_[m_]; }
+    double flops() const { return flops_; }
+    void allocate() { L_.assign(off_[m_], 0.0); }
+    void zero() { std::fill(L_.begin(), L_.end(), 0.0); }
+    // entry (p, q), q <= p, positions
+    double& at(int p, int q) { return L_[off_[p] + (q - first_[p])]; }
+    int pos(int row) const { return pos_[row]; }
+    int row_at(int p) const { return perm_[p]; }
+    int first(int p) const { return first_[p]; }
+    // L L' in place; a pivot below tiny * scale becomes huge (its direction
+    // component vanishes: a dependent row)
+    int factor(double tiny) {
+        int bad = 0;
+        for (int p = 0; p < m_; ++p) {
+            double* Lp = &L_[off_[p]] - first_[p];   // Lp[q], q in [first_p, p]
+            for (int q = first_[p]; q < p; ++q) {
+                const int lo = std::max(first_[p], first_[q]);
+                const double* Lq = &L_[off_[q]] - first_[q];
+                double s = Lp[q];
+                for (int k = lo; k < q; ++k) s -= Lp[k] * Lq[k];
+                Lp[q] = s / Lq[q];
+            }
+            double d = Lp[p];
+            for (int k = first_[p]; k < p; ++k) d -= Lp[k] * Lp[k];
+            if (!(d > tiny)) {
+                ++bad;
+                d = 1e128;
+                for (int k = first_[p]; k < p; ++k) Lp[k] = 0.0;
+            }
+            Lp[p] = std::sqrt(d);
+        }
+        return bad;
+    }
+    // solve L L' v = r in place (r indexed by row)
+    void solve(std::vector<double>& r) const {
+        std::vector<double>& w = work_;
+        w.resize(m_);
+        for (int p = 0; p < m_; ++p) w[p] = r[perm_[p]];
+        for (int p = 0; p < m_; ++p) {
+            const double* Lp = &L_[off_[p]] - first_[p];
+            double s = w[p];
+            for (int k = first_[p]; k < p; ++k) s -= Lp[k] * w[k];
+            w[p] = s / Lp[p];
+        }
+        for (int p = m_ - 1; p >= 0; --p) {
+            const double* Lp = &L_[off_[p]] - first_[p];
+            const double v = w[p] / Lp[p];
+            w[p] = v;
+            for (int k = first_[p]; k < p; ++k) w[k] -= Lp[k] * v;
+        }
+        for (int p = 0; p < m_; ++p) r[perm_[p]] = w[p];
+    }
+
+private:
+    int m_ = 0;
+    std::vector<int> perm_, pos_, first_;
+    std::vector<long long> off_;
+    std::vector<double> L_;
+    mutable std::vector<double> work_;
+    double flops_ = 0.0;
+};
+
+inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    auto secs = [&]() { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+    IpmResult res;
+    const int m = M.rows(), N = M.cols();
+    // active columns: alive and not fixed
+    std::vector<int> act;
+    std::vector<double> b(M.rhs());
+    for (int j = 0; j < N; ++j) {
+        if (!M.alive(j)) continue;
+        if (M.lb(j) == M.ub(j)) {
+            const int* ix = M.col_idx(j);
+            const double* v = M.col_val(j);
+            for (int k = 0, nz = M.col_nnz(j); k < nz; ++k) b[ix[k]] -= v[k] * M.lb(j);
+            continue;
+        }
+        act.push_back(j);
+    }
+    const int n = (int)act.size();
+    // ---- pattern of A A' and the ordering
+    std::vector<std::vector<int>> rowcols(m);
+    for (int k = 0; k < n; ++k) {
+        const int j = act[k];
+        const int* ix = M.col_idx(j);
+        for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) rowcols[ix[t]].push_back(k);
+    }
+    std::vector<std::vector<int>> adj(m);
+    {
+        std::vector<int> mark(m, -1);
+        double work = 0.0;
+        for (int i = 0; i < m; ++i) {
+            for (int k : rowcols[i]) {
+                const int j = act[k];
+                const int* ix = M.col_idx(j);
+                const int nz = M.col_nnz(j);
+                work += nz;
+                for (int t = 0; t < nz; ++t)
+                    if (ix[t] != i && mark[ix[t]] != i) mark[ix[t]] = i, adj[i].push_back(ix[t]);
+            }
+            if (work > 5e8 || secs() > 0.25 * o.time_limit) {
+                res.status = IpmResult::kRefused;
+                res.seconds = secs();
+                return res;
+            }
+        }
+    }
+    std::vector<int> deg(m);
+    for (int i = 0; i < m; ++i) deg[i] = (int)adj[i].size();
+    std::vector<int> sd(deg);
+    std::sort(sd.begin(), sd.end());
+    // the ordering: reverse Cuthill-McKee over the sparse rows (neighbours
+    // by degree), the dense rows last; which rows count as dense is chosen
+    // by trying a few degree thresholds (analysis is cheap) and keeping the
+    // one of fewest flops
+    auto make_order = [&](int thr, std::vector<int>& order, int& nd) {
+        std::vector<char> dense(m, 0);
+        nd = 0;
+        for (int i = 0; i < m; ++i)
+            if (deg[i] > thr) dense[i] = 1, ++nd;
+        order.clear();
+        order.reserve(m);
+        std::vector<char> seen(m, 0);
+        std::vector<int> rows(m);
+        std::iota(rows.begin(), rows.end(), 0);
+        std::stable_sort(rows.begin(), rows.end(), [&](int a, int c) { return deg[a] < deg[c]; });
+        std::vector<int> nb;
+        for (int s0 : rows) {
+            if (seen[s0] || dense[s0]) continue;
+            size_t head = order.size();
+            order.push_back(s0), seen[s0] = 1;
+            while (head < order.size()) {
+                const int v = order[head++];
+                nb.clear();
+                for (int w : adj[v])
+                    if (!seen[w] && !dense[w]) nb.push_back(w), seen[w] = 1;
+                std::sort(nb.begin(), nb.end(), [&](int a, int c) { return deg[a] < deg[c]; });
+                for (int w : nb) order.push_back(w);
+            }
+        }
+        std::reverse(order.begin(), order.end());
+        for (int i = 0; i < m; ++i)
+            if (dense[i]) order.push_back(i);
+    };
+    ProfileCholesky ch;
+    std::vector<int> order, best_order;
+    int ndense = 0;
+    {
+        double best = INFINITY;
+        std::vector<int> thrs = {m + 1};
+        for (double q : {0.99, 0.97, 0.94, 0.9, 0.8}) {
+            const int t = sd[std::min(m - 1, (int)(q * m))];
+            if (t >= 20 && (thrs.empty() || t != thrs.back())) thrs.push_back(t);
+        }
+        const int med = m ? std::max(1, sd[m / 2]) : 1;
+        thrs.push_back((int)(o.dense_row_factor * med));
+        for (int thr : thrs) {
+            int nd;
+            make_order(thr, order, nd);
+            ch.analyse(m, adj, order);
+            if (ch.flops() < best) best = ch.flops(), best_order = order, ndense = nd;
+            if (secs() > 0.25 * o.time_limit) break;
+        }
+        ch.analyse(m, adj, best_order);
+    }
+    res.profile = ch.profile(), res.flops = ch.flops(), res.dense_rows = ndense;
+    res.analyse_seconds = secs();
+    if (ch.profile() > o.max_profile || ch.flops() > o.max_flops) {
+        res.status = IpmResult::kRefused;
+        res.seconds = secs();
+        return res;
+    }
+    ch.allocate();
+    adj.clear(), adj.shrink_to_fit(), rowcols.clear(), rowcols.shrink_to_fit();
+    // columns' entries by position (sorted descending), for assembly
+    std::vector<int> cstart(n + 1, 0), cpos;
+    std::vector<double> cval;
+    for (int k = 0; k < n; ++k) {
+        const int j = act[k];
+        const int* ix = M.col_idx(j);
+        const double* v = M.col_val(j);
+        const int nz = M.col_nnz(j);
+        std::vector<std::pair<int, double>> e(nz);
+        for (int t = 0; t < nz; ++t) e[t] = {ch.pos(ix[t]), v[t]};
+        std::sort(e.begin(), e.end(), [](auto& a, auto& c) { return a.first > c.first; });
+        for (auto& [p, a] : e) cpos.push_back(p), cval.push_back(a);
+        cstart[k + 1] = (int)cpos.size();
+    }
+    // ---- data
+    std::vector<double> c(n), l(n), u(n);
+    std::vector<char> hl(n), hu(n);
+    for (int k = 0; k < n; ++k) {
+        const int j = act[k];
+        c[k] = M.obj(j), l[k] = M.lb(j), u[k] = M.ub(j);
+        hl[k] = std::isfinite(l[k]), hu[k] = std::isfinite(u[k]);
+    }
+    auto Ax = [&](const std::vector<double>& x, std::vector<double>& out) {
+        out.assign(m, 0.0);
+        for (int k = 0; k < n; ++k) {
+            const double xk = x[k];
+            if (xk == 0.0) continue;
+            for (int t = cstart[k]; t < cstart[k + 1]; ++t) out[ch.row_at(cpos[t])] += cval[t] * xk;
+        }
+    };
+    auto ATy = [&](const std::vector<double>& y, std::vector<double>& out) {
+        out.resize(n);
+        for (int k = 0; k < n; ++k) {
+            double s = 0.0;
+            for (int t = cstart[k]; t < cstart[k + 1]; ++t) s += cval[t] * y[ch.row_at(cpos[t])];
+            out[k] = s;
+        }
+    };
+    double maxdiag = 0.0;
+    auto assemble = [&](const std::vector<double>& dinv, double reg) {
+        ch.zero();
+        for (int k = 0; k < n; ++k) {
+            const double d = dinv[k];
+            if (d == 0.0) continue;
+            for (int a = cstart[k]; a < cstart[k + 1]; ++a) {
+                const int pa = cpos[a];
+                const double va = d * cval[a];
+                for (int bb = a; bb < cstart[k + 1]; ++bb) ch.at(pa, cpos[bb]) += va * cval[bb];
+            }
+        }
+        maxdiag = 0.0;
+        for (int p = 0; p < m; ++p) maxdiag = std::max(maxdiag, ch.at(p, p));
+        for (int p = 0; p < m; ++p) ch.at(p, p) += reg * (1.0 + maxdiag);
+    };
+    // ---- starting point (Mehrotra's: least squares, shifted inside)
+    std::vector<double> x(n, 0.0), y(m, 0.0), zl(n, 0.0), zu(n, 0.0);
+    {
+        std::vector<double> one(n, 1.0), w(b), ax;
+        assemble(one, 1e-8);
+        ch.factor(1e-14 * (1.0 + maxdiag));
+        ch.solve(w);
+        ATy(w, x);
+        for (int k = 0; k < n; ++k) {
+            double th = 1.0;
+            if (hl[k] && hu[k]) th = std::min(1.0, 0.5 * (u[k] - l[k]));
+            double v = x[k];
+            if (hl[k]) v = std::max(v, l[k] + th);
+            if (hu[k]) v = std::min(v, u[k] - th);
+            if (hl[k] && hu[k] && !(v > l[k] && v < u[k])) v = 0.5 * (l[k] + u[k]);
+            x[k] = v;
+            if (hl[k]) zl[k] = 1.0 + std::max(0.0, c[k]);
+            if (hu[k]) zu[k] = 1.0 + std::max(0.0, -c[k]);
+        }
+    }
+    const double bnorm = [&] { double s = 0; for (double v : b) s = std::max(s, std::fabs(v)); return s; }();
+    const double cnorm = [&] { double s = 0; for (double v : c) s = std::max(s, std::fabs(v)); return s; }();
+    std::vector<double> rb(m), rc(n), ax, aty, dinv(n), g(n), dx(n), dy(m), dzl(n), dzu(n), rhs(m);
+    std::vector<double> dxa(n), dzla(n), dzua(n);
+    int nbnd = 0;
+    for (int k = 0; k < n; ++k) nbnd += hl[k] + hu[k];
+    auto mu_of = [&]() {
+        double s = 0.0;
+        for (int k = 0; k < n; ++k) {
+            if (hl[k]) s += (x[k] - l[k]) * zl[k];
+            if (hu[k]) s += (u[k] - x[k]) * zu[k];
+        }
+        return nbnd ? s / nbnd : 0.0;
+    };
+    // the Newton direction for complementarity targets (rl, ru per column)
+    auto direction = [&](const std::vector<double>& rl, const std::vector<double>& ru, std::vector<double>& DX,
+                         std::vector<double>& DY, std::vector<double>& DZL, std::vector<double>& DZU) {
+        for (int k = 0; k < n; ++k) {
+            double gk = rc[k];
+            if (hl[k]) gk -= rl[k] / (x[k] - l[k]);
+            if (hu[k]) gk += ru[k] / (u[k] - x[k]);
+            g[k] = gk;
+        }
+        // A D^-1 A' dy = rb + A D^-1 g
+        std::vector<double> t(n);
+        for (int k = 0; k < n; ++k) t[k] = dinv[k] * g[k];
+        Ax(t, rhs);
+        for (int i = 0; i < m; ++i) rhs[i] += rb[i];
+        DY = rhs;
+        ch.solve(DY);
+        ATy(DY, t);
+        for (int k = 0; k < n; ++k) {
+            DX[k] = dinv[k] * (t[k] - g[k]);
+            DZL[k] = hl[k] ? (rl[k] - zl[k] * DX[k]) / (x[k] - l[k]) : 0.0;
+            DZU[k] = hu[k] ? (ru[k] + zu[k] * DX[k]) / (u[k] - x[k]) : 0.0;
+        }
+    };
+    auto steps = [&](const std::vector<double>& DX, const std::vector<double>& DZL, const std::vector<double>& DZU,
+                     double& ap, double& ad) {
+        ap = 1.0, ad = 1.0;
+        for (int k = 0; k < n; ++k) {
+            if (hl[k] && DX[k] < 0) ap = std::min(ap, -(x[k] - l[k]) / DX[k]);
+            if (hu[k] && DX[k] > 0) ap = std::min(ap, (u[k] - x[k]) / DX[k]);
+            if (hl[k] && DZL[k] < 0) ad = std::min(ad, -zl[k] / DZL[k]);
+            if (hu[k] && DZU[k] < 0) ad = std::min(ad, -zu[k] / DZU[k]);
+        }
+    };
+    std::vector<double> rl(n), ru(n);
+    res.status = IpmResult::kIterationLimit;
+    for (int it = 0; it < o.max_iter; ++it) {
+        if (secs() > o.time_limit) {
+            res.status = IpmResult::kTimeLimit;
+            break;
+        }
+        Ax(x, ax);
+        for (int i = 0; i < m; ++i) rb[i] = b[i] - ax[i];
+        ATy(y, aty);
+        for (int k = 0; k < n; ++k) rc[k] = c[k] - aty[k] - zl[k] + zu[k];
+        double pinf = 0.0, dinf = 0.0, pobj = 0.0, dobj = 0.0;
+        for (int i = 0; i < m; ++i) pinf = std::max(pinf, std::fabs(rb[i])), dobj += b[i] * y[i];
+        for (int k = 0; k < n; ++k) {
+            dinf = std::max(dinf, std::fabs(rc[k]));
+            pobj += c[k] * x[k];
+            if (hl[k]) dobj += l[k] * zl[k];
+            if (hu[k]) dobj -= u[k] * zu[k];
+        }
+        res.iterations = it, res.primal_obj = pobj, res.dual_obj = dobj;
+        res.pinf = pinf / (1.0 + bnorm), res.dinf = dinf / (1.0 + cnorm);
+        const double gap = std::fabs(pobj - dobj) / (1.0 + std::fabs(pobj));
+        if (res.pinf <= o.tol && res.dinf <= o.tol && gap <= o.tol) {
+            res.status = IpmResult::kOptimal;
+            break;
+        }
+        const double mu = mu_of();
+        for (int k = 0; k < n; ++k) {
+            double dk = 0.0;
+            if (hl[k]) dk += zl[k] / (x[k] - l[k]);
+            if (hu[k]) dk += zu[k] / (u[k] - x[k]);
+            dinv[k] = 1.0 / (dk + 1e-12);
+        }
+        assemble(dinv, 1e-12);
+        ch.factor(1e-30 * (1.0 + maxdiag));
+        // predictor
+        for (int k = 0; k < n; ++k) {
+            rl[k] = hl[k] ? -(x[k] - l[k]) * zl[k] : 0.0;
+            ru[k] = hu[k] ? -(u[k] - x[k]) * zu[k] : 0.0;
+        }
+        direction(rl, ru, dxa, dy, dzla, dzua);
+        double apa, ada;
+        steps(dxa, dzla, dzua, apa, ada);
+        double mua = 0.0;
+        for (int k = 0; k < n; ++k) {
+            if (hl[k]) mua += (x[k] + apa * dxa[k] - l[k]) * (zl[k] + ada * dzla[k]);
+            if (hu[k]) mua += (u[k] - x[k] - apa * dxa[k]) * (zu[k] + ada * dzua[k]);
+        }
+        mua = nbnd ? mua / nbnd : 0.0;
+        const double sigma = mu > 0 ? std::pow(std::max(0.0, mua) / mu, 3.0) : 0.0;
+        // corrector
+        for (int k = 0; k < n; ++k) {
+            rl[k] = hl[k] ? sigma * mu - (x[k] - l[k]) * zl[k] - dxa[k] * dzla[k] : 0.0;
+            ru[k] = hu[k] ? sigma * mu - (u[k] - x[k]) * zu[k] + dxa[k] * dzua[k] : 0.0;
+        }
+        direction(rl, ru, dx, dy, dzl, dzu);
+        double ap, ad;
+        steps(dx, dzl, dzu, ap, ad);
+        ap = std::min(1.0, 0.995 * ap), ad = std::min(1.0, 0.995 * ad);
+        // a non-finite step (near the end, as a gap reaches a few ulps of
+        // a bound) leaves the last iterate standing
+        bool bad = !std::isfinite(ap) || !std::isfinite(ad);
+        for (int k = 0; k < n && !bad; ++k)
+            if (!std::isfinite(dx[k]) || !std::isfinite(dzl[k]) || !std::isfinite(dzu[k])) bad = true;
+        for (int i = 0; i < m && !bad; ++i)
+            if (!std::isfinite(dy[i])) bad = true;
+        if (bad) {
+            res.status = IpmResult::kNumerical;
+            break;
+        }
+        for (int k = 0; k < n; ++k) {
+            x[k] += ap * dx[k];
+            zl[k] += ad * dzl[k], zu[k] += ad * dzu[k];
+            // stay strictly inside: a step of 0.995 can round onto a bound
+            if (hl[k] && !(x[k] > l[k])) x[k] = l[k] + 1e-14 * (1.0 + std::fabs(l[k]));
+            if (hu[k] && !(x[k] < u[k])) x[k] = u[k] - 1e-14 * (1.0 + std::fabs(u[k]));
+            if (hl[k] && !(zl[k] > 0)) zl[k] = 1e-300;
+            if (hu[k] && !(zu[k] > 0)) zu[k] = 1e-300;
+        }
+        for (int i = 0; i < m; ++i) y[i] += ad * dy[i];
+    }
+    // ---- out: per model column
+    res.x.assign(N, 0.0), res.z.assign(N, 0.0), res.y = y;
+    for (int j = 0; j < N; ++j)
+        if (M.alive(j) && M.lb(j) == M.ub(j)) res.x[j] = M.lb(j);
+    for (int k = 0; k < n; ++k) res.x[act[k]] = x[k], res.z[act[k]] = zl[k] - zu[k];
+    res.seconds = secs();
+    return res;
+}
+
+}  // namespace fedlp
