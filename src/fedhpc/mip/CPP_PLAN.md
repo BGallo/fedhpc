@@ -574,3 +574,4 @@ done in 60 s (~800 us a pivot). A profile driver (FEDLP_PROFILE, stats t_d*) sho
   off): neos-933966 >150 k vs 13.9 k, comp07-2idx >60 k vs 3.2 k, qap10 >100 k vs 34 k.
 - MIPLIB v20: 27 solved / 170 feasible vs v19 26 / 168 (+uccase12 at 10.6 s, +neos-1171448),
   33 vs 22 better objectives, 17 vs 8 faster. Kramer kr_v36: 25/36, 15.6 s geomean.
+- MIPLIB v21 (after the revert): 28 solved / 171 feasible (v20 27 / 170). Kramer kr_v37: 25/36, 15.8 s.
