@@ -402,6 +402,11 @@ private:
     static constexpr double kDseMin = 1e-6, kDseMax = 1e300;
     std::vector<double> wcol_;        // the weights by column, across a refactorisation
     bool dse_exact_ = false;          // dse_ = ||e_i' B^-1||^2, kept by dual pivots only
+    // unit weights set for this basis because exact ones would cost O(m^2)
+    // (above dse_exact_max_rows), updated by dual pivots since: without the
+    // flag every pivot re-set them to 1 (two O(m) fills a pivot, and no
+    // steepest edge at all on uccase12's 88 k rows)
+    bool dse_approx_ = false;
     // the dual ratio test's breakpoints, compact (SoA over candidates k):
     // column, signed reduced cost (>= 0 when dual feasible), |alpha_rj|,
     // the reduced cost clamped at 0 (breakpoint t_k = ct_k / ca_k); chunk_
@@ -564,7 +569,7 @@ private:
     // singleton column with a positive coefficient when there is one (the
     // master's artificials and null columns) — usually a feasible start.
     void crash() {
-        dse_exact_ = false;
+        dse_exact_ = false, dse_approx_ = false;
         const int m = M_.rows(), n = M_.cols();
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
@@ -702,15 +707,17 @@ public:
         sync_columns();
         const int m = M_.rows(), n = M_.cols();
         if ((int)want.size() != n) {
-            dse_exact_ = false;
+            dse_exact_ = false, dse_approx_ = false;
             crash();
             return false;
         }
         // the same basic columns: the factor and the DSE weights stand
         const bool exact = dse_exact_;
-        dse_exact_ = false;
+        const bool approx = dse_approx_;
+        dse_exact_ = false, dse_approx_ = false;
         if (warm_by_updates(want)) {
             dse_exact_ = exact && stats_.warm_update_pivots == pivots_before_;
+            dse_approx_ = approx && stats_.warm_update_pivots == pivots_before_;
             return true;
         }
         head_.clear();
@@ -884,14 +891,14 @@ private:
             ok = fac_->factorize(M_, head_);
         }
         if (!ok) {
-            dse_exact_ = false;
+            dse_exact_ = false, dse_approx_ = false;
             return false;
         }
         if (keep_w)
             for (int i = 0; i < m; ++i) dse_[i] = wcol_[head_[i]];
         if (repaired) {   // the repaired positions' weights are not theirs
             if (keep_w) std::fill(dse_.begin(), dse_.end(), 1.0);
-            dse_exact_ = false;
+            dse_exact_ = false, dse_approx_ = false;
         }
         for (int i = 0; i < M_.rows(); ++i) pos_[head_[i]] = i;   // the factor may reorder
         compute_xb();
@@ -1225,7 +1232,7 @@ private:
     // through the row-wise pivot row (phase 2); otherwise they are
     // recomputed later (phase 1). Returns false on numerical failure.
     bool pivot(int q, int r, double dir, double theta, bool maintain, bool to_upper) {
-        dse_exact_ = false;   // a basis change the DSE weights do not follow
+        dse_exact_ = false, dse_approx_ = false;   // a basis change the DSE weights do not follow
         const bool partial = maintain && partial_;
         const bool multi = maintain && multi_;
         const int m = M_.rows();
@@ -1845,7 +1852,7 @@ private:
             // leaving row: the largest violation^2 / beta_i (dual steepest
             // edge, beta_i ~ |e_i' B^-1|^2) or the largest violation
             const bool dse = opt.dual_pricing == 1;
-            if (dse && ((int)dse_.size() != m || (!dse_exact_ && opt.dse_exact))) {
+            if (dse && ((int)dse_.size() != m || (!dse_exact_ && !dse_approx_ && opt.dse_exact))) {
                 // exact weights (one BTRAN per row) for a basis the dual did
                 // not build: unit weights are right only for a slack basis,
                 // and wrong ones pick rows with dense e_r' B^-1
@@ -1853,6 +1860,7 @@ private:
                 if (opt.dse_exact) {
                     FEDLP_TIME(t_dseinit);
                     dse_exact_ = exact_dse_weights();
+                    dse_approx_ = !dse_exact_;
                 } else {
                     dse_exact_ = false;
                 }

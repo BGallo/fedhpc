@@ -552,3 +552,20 @@ HiGHS solves it in 1.7 s from a feasibility-jump point before any LP.
   objectives). fj_engine=0: 25 / 160 (34 vs 17 for the new FJ). clique_merge off: 26 / 168
   (19 vs 13). Kramer kr_v35: 24/36, 15.7 s geomean, gap 5.5e-4 (unchanged; FJ does not run on
   schedules).
+
+## Round 19 (2026-11-30): fedlp's dual on large LPs
+
+uccase12's root LP (88.6 k rows): HiGHS 32 k pivots in 0.8 s; fedlp 74 k pivots and not
+done in 60 s (~800 us a pivot). A profile driver (FEDLP_PROFILE, stats t_d*) showed:
+- the DSE weights were reset to 1 on every pivot above `dse_exact_max_rows` (20 000):
+  exact_dse_weights() returns false there, and the init guard (`!dse_exact_`) ran again at the
+  next pivot. That cost two O(m) fills a pivot and gave no steepest edge at all. Now
+  `dse_approx_` marks unit weights set for this basis (cleared wherever dse_exact_ is).
+  uccase12's LP: 31.7 k pivots, 3.8 s.
+- O(m) work in the hyper-sparse paths: ftran_pattern copied and zeroed all of x, btran_inplace
+  filled its work vector and copied it whole, and row() filled rowbuf_. These now go by pattern,
+  with zero-invariant buffers (ftmp_, bz_, rowbuf_pat_). apply_Lt_sparse pushed an eta once per
+  entry reaching it (now marked, once). The dense solve_U skips the division for zeros.
+- Left: refactorisation 1.6 s and FTRAN 1.3 s of the 3.8 s (HiGHS: 0.8 s in all).
+- MIPLIB v20: 27 solved / 170 feasible vs v19 26 / 168 (+uccase12 at 10.6 s, +neos-1171448),
+  33 vs 22 better objectives, 17 vs 8 faster. Kramer kr_v36: 25/36, 15.6 s geomean.

@@ -46,7 +46,7 @@ public:
         spike_nz_.clear();
         tmp_.assign(m, 0.0);
         ftmp_.assign(m, 0.0);
-        rowbuf_.assign(m, 0.0);
+        rowbuf_.assign(m, 0.0), rowbuf_pat_valid_ = false;
         w_.assign(m, 0.0);
     }
 
@@ -483,12 +483,15 @@ public:
             for (int i : nzf_) seenf_[i] = 0;
             l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
             inplace_nz_.clear();
-            std::copy(x, x + m_, tmp_.begin());
+            // x is zero outside nzf_: move just those entries into ftmp_ (all
+            // zero between calls; the U solves clear what they read) - not
+            // an O(m) copy and fill per solve (uccase12's 88 k rows: a fifth
+            // of the dual's time in memcpy / memset)
+            for (int i : nzf_) ftmp_[i] = x[i], x[i] = 0.0;
             if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity) {
-                std::fill(x, x + m_, 0.0);
-                solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
+                solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
             } else {
-                solve_U(tmp_.data(), x, &inplace_nz_);
+                solve_U(ftmp_.data(), x, &inplace_nz_, true);
             }
             inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)inplace_nz_.size() / m_;
             inplace_valid_ = true;
@@ -509,8 +512,10 @@ public:
         // y is indexed by position: z' U = y', then z' M
         // row-oriented: once z at c's pivot row is known, take its share off
         // the later columns (urow_), skipping zeros
-        std::vector<double>& z = tmp_;
-        std::fill(z.begin(), z.end(), 0.0);
+        // bz_ is all zero between calls: the hyper-sparse path hands its
+        // pattern over and clears it, the others clear it whole
+        std::vector<double>& z = bz_;
+        if ((int)z.size() != m_) z.assign(m_, 0.0);
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
         if (!startb_given_) {
             startb_.clear();
@@ -544,7 +549,14 @@ public:
                 apply_Lt(z.data());
                 note_lt_density(z.data());
             }
-            std::copy(z.begin(), z.end(), y);
+            if (row_valid_) {
+                // y is all zero after U' (each reached position was cleared):
+                // z's pattern is the whole result
+                for (int i : nzb_) y[i] = z[i], z[i] = 0.0;
+            } else {
+                std::copy(z.begin(), z.end(), y);
+                std::fill(z.begin(), z.end(), 0.0);
+            }
             return;
         }
         for (int c : ord_) {
@@ -558,6 +570,7 @@ public:
         if (!hyper()) {
             apply_Lt(z.data());
             std::copy(z.begin(), z.end(), y);
+            std::fill(z.begin(), z.end(), 0.0);
             return;
         }
         for (int i = 0; i < m_; ++i)
@@ -573,6 +586,7 @@ public:
             note_lt_density(z.data());
         }
         std::copy(z.begin(), z.end(), y);
+        std::fill(z.begin(), z.end(), 0.0);
     }
 
     // Predicted density of BTRAN's result (HiGHS's density-driven switch):
@@ -596,16 +610,20 @@ public:
         std::vector<int>& heap = lheap_;   // a max-heap of eta indices
         heap.clear();
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        for (int i : nzb_)
-            if (eta_of_row_[i] >= 0) heap.push_back(eta_of_row_[i]);
+        // each eta enters the heap once (lmark_; an eta reached from many
+        // rows was pushed once per entry, 11 % of uccase12's dual in heap ops)
+        if (lmark_.size() < lpiv_.size()) lmark_.assign(lpiv_.size(), 0);
+        for (int i : nzb_) {
+            const int k = eta_of_row_[i];
+            if (k >= 0 && !lmark_[k]) lmark_[k] = 1, heap.push_back(k);
+        }
         std::make_heap(heap.begin(), heap.end());
-        int last = -1;
+        lpopped_.clear();
         while (!heap.empty()) {
             std::pop_heap(heap.begin(), heap.end());
             const int k = heap.back();
             heap.pop_back();
-            if (k == last) continue;
-            last = k;
+            lpopped_.push_back(k);
             const int p = lpiv_[k];
             const double zp = z[p];
             if (!seenf_[p]) seenf_[p] = 1, nzb_.push_back(p);
@@ -613,15 +631,23 @@ public:
             for (int e = lrstart_[p], f = lrstart_[p + 1]; e < f; ++e) {
                 const int k2 = lrk_[e];
                 z[lpiv_[k2]] -= lrval_[e] * zp;
-                heap.push_back(k2), std::push_heap(heap.begin(), heap.end());
+                if (!lmark_[k2]) lmark_[k2] = 1, heap.push_back(k2), std::push_heap(heap.begin(), heap.end());
             }
         }
+        for (int k : lpopped_) lmark_[k] = 0;
     }
     const double* row(int r) override {
-        std::fill(rowbuf_.begin(), rowbuf_.end(), 0.0);
+        // the previous row's pattern zeroed, when known (not O(m) per pivot)
+        if (rowbuf_pat_valid_) {
+            for (int i : rowbuf_pat_) rowbuf_[i] = 0.0;
+        } else {
+            std::fill(rowbuf_.begin(), rowbuf_.end(), 0.0);
+        }
         rowbuf_[r] = 1.0;
         startb_.assign(1, r), startb_given_ = true;   // e_r: no scan
         btran_inplace(rowbuf_.data());
+        rowbuf_pat_valid_ = row_valid_;
+        if (row_valid_) rowbuf_pat_.assign(nzb_.begin(), nzb_.end());
         return rowbuf_.data();
     }
 
@@ -713,7 +739,11 @@ private:
     std::vector<double> diag_;
     std::vector<int> prow_, ord_;
     std::vector<std::vector<std::pair<int, double>>> ucol_, urow_;
-    std::vector<double> spike_, tmp_, rowbuf_, w_;
+    std::vector<double> spike_, tmp_, rowbuf_, w_, bz_;
+    std::vector<int> rowbuf_pat_;
+    bool rowbuf_pat_valid_ = false;
+    std::vector<char> lmark_;      // apply_Lt_sparse's etas in its heap (all zero between calls)
+    std::vector<int> lpopped_;
     std::vector<double> ftmp_;     // ftran(M, j)'s U work vector, all zero between calls
     std::vector<int> spike_nz_;    // spike_'s pattern (zero outside it)
     std::vector<int> eta_of_row_, nzf_;   // L eta pivoting on each row; ftran's pattern
@@ -903,12 +933,17 @@ private:
     void solve_U(double* v, double* x, std::vector<int>* nz = nullptr, bool clear_rows = false) const {
         for (int i = (int)ord_.size() - 1; i >= 0; --i) {
             const int c = ord_[i];
-            const double xc = v[prow_[c]] / diag_[c];
-            if (clear_rows) v[prow_[c]] = 0.0;
+            const int p = prow_[c];
+            const double vp = v[p];
+            if (vp == 0.0) {   // (no division for the zeros, most of a sparse result)
+                x[c] = 0.0;
+                continue;
+            }
+            const double xc = vp / diag_[c];
+            if (clear_rows) v[p] = 0.0;
             x[c] = xc;
-            if (xc == 0.0) continue;
             if (nz) nz->push_back(c);
-            for (auto [p, u] : ucol_[c]) v[p] -= u * xc;
+            for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
         }
     }
 };
