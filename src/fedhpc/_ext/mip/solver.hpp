@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(bool, rc_fixing) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -142,6 +142,8 @@ struct SolverOptions {
     bool verbose = true;
     double log_interval = 5.0;
     bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
+    bool lurking_bounds = true;   // reduced-cost fixing from every root LP (record_lurking)
+    bool root_recut = true;       // another root cut loop over the domain the root heuristics fixed
     double restart_min_fixed = 0.3;
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
@@ -312,6 +314,7 @@ public:
         if (st != LP_OPTIMAL) return result("error", have_inc_, -INFINITY);   // numerical: keep what was found
         double root_obj = round_bound(lp_->objective());
         stats_.reals["root_bound_no_cuts"] = P.reported(root_obj);
+        record_lurking();
         {
             char buf[160];
             std::snprintf(buf, sizeof buf, "root LP %.6g (%lld its, %.2fs)", P.reported(lp_->objective()),
@@ -328,7 +331,41 @@ public:
         save_root_duals();
         stats_.reals["root_bound"] = P.reported(root_obj);
         poll();
+        long long fixed_at_cuts = 0;
+        for (int j : P.int_idx) fixed_at_cuts += root_lb_[j] == root_ub_[j];
         if (o.heuristics) root_heuristics(root_obj);
+        // root_recut: the heuristics' incumbents shrank the root domain by
+        // reduced-cost fixing; the LP over it and another cut loop (HiGHS
+        // separates on with the domain its heuristics tighten: neos17's root
+        // goes 0.117 -> 0.136 there, and 16 % of the columns come free)
+        // (not on a schedule: list scheduling's incumbent fixes columns there and
+        // the second loop cost Kramer time - TI_N100_M10_R0 30 -> 57 s, kr_v39)
+        if (o.root_recut && !sched_ && !rc_closed_ && !gap_closed(root_obj) && !past_deadline()) {
+            long long fixed = 0;
+            for (int j : P.int_idx) fixed += root_lb_[j] == root_ub_[j];
+            if (fixed > fixed_at_cuts) {
+                lp_->set_bounds(root_lb_, root_ub_);
+                if (lp_->solve(0, deadline_) == LP_OPTIMAL) {
+                    root_obj = std::max(root_obj, round_bound(lp_->objective()));
+                    record_lurking();
+                    {
+                        Timed t(*this, "root_cuts");
+                        root_obj = root_cuts(root_obj);
+                    }
+                    root_cut_rows_.clear();
+                    for (int r = lp_->rows() - lp_->cut_count(); r < lp_->rows(); ++r) root_cut_rows_.push_back(lp_->cut_row(r));
+                    const long long before = fixed_before_rc_;
+                    save_root_duals();
+                    fixed_before_rc_ = before;   // the restart counts from the first root's domain
+                    stats_.reals["root_bound"] = P.reported(root_obj);
+                    ++stats_.ints["root_recuts"];
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "root recut: %lld more columns fixed, bound %.6g", fixed - fixed_at_cuts,
+                                  P.reported(root_obj));
+                    log(buf, true);
+                }
+            }
+        }
         if (!gap_closed(root_obj) && restart_due()) return do_restart(root_obj);
         return branch_and_bound(root_obj);
     }
@@ -358,6 +395,31 @@ private:
     RootDuals rc_;
     bool have_rc_ = false, rc_closed_ = false;
     long long fixed_before_rc_ = 0;
+    // HiGHS's lurking bounds (HighsRedcostFixing::addRootRedcost): every root
+    // LP's reduced costs, kept per binary as the objective past which it
+    // stays at the bound it sat at - z + |d_j| - the largest over the root's
+    // LPs. A cutoff below it fixes the binary. The last LP alone leaves most
+    // binaries basic (neos17: 206 of 300, nothing fixed by an optimal
+    // incumbent; HiGHS fixes 16 % and restarts)
+    std::vector<double> lurk_lo_, lurk_hi_;   // fix to 0 / to 1 when cutoff < value
+    void record_lurking() {
+        if (!opt_.rc_fixing || !opt_.lurking_bounds) return;
+        const MipModel& P = P_;
+        std::vector<double> d;
+        std::vector<char> status;
+        lp_->raw_reduced_costs(d, status);
+        const std::vector<double>& lb = lp_->lbs();
+        const std::vector<double>& ub = lp_->ubs();
+        const std::vector<char>& fr = lp_->free_cols();
+        const double z = lp_->objective();
+        if (!std::isfinite(z)) return;
+        if ((int)lurk_lo_.size() != P.n) lurk_lo_.assign(P.n, -INFINITY), lurk_hi_.assign(P.n, -INFINITY);
+        for (int j : P.int_idx) {
+            if (fr[j] || lb[j] != 0.0 || ub[j] != 1.0) continue;
+            if (status[j] == 1 && d[j] > 1e-9) lurk_lo_[j] = std::max(lurk_lo_[j], z + d[j]);
+            else if (status[j] == 2 && d[j] < -1e-9) lurk_hi_[j] = std::max(lurk_hi_[j], z - d[j]);
+        }
+    }
     double rins_inc_ = INFINITY;
     bool fj_jump_ran_ = false;
     CutPool pool_;                 // the root's and the tree's: a cut is added once
@@ -456,6 +518,7 @@ private:
         lp_->raw_reduced_costs(rd.d, rd.status);
         rd.lb = lp_->lbs(), rd.ub = lp_->ubs(), rd.z = lp_->objective();
         rd.free = lp_->free_cols();
+        rd.lurk_lo = lurk_lo_, rd.lurk_hi = lurk_hi_;
         rc_ = std::move(rd), have_rc_ = true;
         fixed_before_rc_ = 0;
         for (int j : P_.int_idx) fixed_before_rc_ += root_lb_[j] == root_ub_[j];
@@ -463,13 +526,20 @@ private:
     }
     // MipSolver._rc_fix (see search.hpp's rc_fix): the root domain shrinks
     void rc_fix() {
-        if (!have_rc_ || !std::isfinite(inc_obj_)) return;
-        const double gap = cutoff() - rc_.z;
-        if (gap < 0) return;
+        if (!std::isfinite(inc_obj_) || (!have_rc_ && lurk_lo_.empty())) return;
+        const double co = cutoff();
+        const double gap = have_rc_ ? co - rc_.z : -1.0;
         const double tol = 1e-9;
         std::vector<double> lb = root_lb_, ub = root_ub_;
         long long count = 0;
-        for (int j = 0; j < P_.n; ++j) {
+        if (!lurk_lo_.empty())
+            for (int j : P_.int_idx) {
+                if (lb[j] == ub[j]) continue;
+                const double eps = 1e-9 * (1.0 + std::fabs(co));
+                if (co < lurk_lo_[j] - eps && ub[j] > 0.0) ub[j] = std::max(0.0, lb[j]), ++count;
+                else if (co < lurk_hi_[j] - eps && lb[j] < 1.0) lb[j] = std::min(1.0, ub[j]), ++count;
+            }
+        for (int j = 0; j < P_.n && gap >= 0; ++j) {
             if (rc_.free[j]) continue;
             const double d = rc_.d[j];
             if (rc_.status[j] == 1 && d > tol && std::isfinite(rc_.lb[j])) {
@@ -481,6 +551,19 @@ private:
                 if (P_.integer[j]) nl = std::ceil(nl - 1e-9);
                 if (nl > lb[j] + 1e-9) lb[j] = std::min(nl, ub[j]), ++count;
             }
+        }
+        if (std::getenv("FEDMIP_HEUR_TRACE") && have_rc_) {
+            int nlb = 0, nub = 0, nbas = 0;
+            double dmax = 0;
+            for (int j = 0; j < P_.n; ++j) {
+                if (!P_.integer[j]) continue;
+                nlb += rc_.status[j] == 1, nub += rc_.status[j] == 2, nbas += rc_.status[j] == 0;
+                dmax = std::max(dmax, std::fabs(rc_.d[j]));
+            }
+            int nlurk = 0;
+            for (size_t j = 0; j < lurk_lo_.size(); ++j) nlurk += std::isfinite(lurk_lo_[j]) || std::isfinite(lurk_hi_[j]);
+            std::fprintf(stderr, "rc_fix: z %.6g cutoff %.6g gap %.3g fixed %lld; int at lb %d at ub %d basic %d, max |d| %.3g; lurking %d\n",
+                         rc_.z, cutoff(), gap, count, nlb, nub, nbas, dmax, nlurk);
         }
         if (count == 0) return;
         prop_->reset(lb.data(), ub.data());
@@ -931,6 +1014,7 @@ private:
             last_round = std::chrono::duration<double>(Clock::now() - t_round).count();
             const double obj = round_bound(lp.objective());
             lp.x(x);
+            record_lurking();
             std::string why;
             const bool progress = ctl.update(lp.objective(), x, why);
             {

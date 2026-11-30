@@ -582,3 +582,19 @@ done in 60 s (~800 us a pivot). A profile driver (FEDLP_PROFILE, stats t_d*) sho
 - The profile driver must not be built with -march=native: FMA changes the rounding and these
   LPs' pivot paths with it (neos-933966: 21 k pivots with it, 150 k without, as in the
   extension). FEDMIP_DUMP_PRESOLVED now writes the propagated root domain.
+
+## Round 20 (2026-11-30): root bound vs HiGHS, lurking bounds, root recut
+
+HiGHS-only MIPLIB instances are mostly tree-bound with weaker root bounds here: after cuts
+neos17 0.109 vs 0.145, mik-250-20-75-4 -53810 vs -53427, nu25-pr12 53541 vs 53767,
+drayage-25-23 100122 vs 101283. neos17: HiGHS fixes 16 % of its columns by reduced cost with
+the optimum as cutoff and restarts (349 nodes); here the same optimum at 2.1 s fixes almost
+nothing (the last root LP leaves 206 of 300 binaries basic) and 56 k nodes follow.
+- `lurking_bounds` (on): HiGHS's addRootRedcost, every root LP's reduced costs kept per binary
+  (max over the LPs of z + |d_j|), applied at the root and in the tree's rc_fix.
+- `root_recut` (on, not on schedules): after the root heuristics fixed columns, the LP over the
+  smaller domain and another cut loop.
+- MIPLIB v23: 29 solved vs 27 with both off (v21 28), 17 vs 10 faster. Kramer kr_v39 (recut on
+  schedules too) 24/36 at 16.4 s (TI_N100_M10_R0 30 -> 57 s); gated kr_v40 24/36 at 16.0 s,
+  mean gap 5.0e-4 (v37 25 at 15.8 s, 5.6e-4; TI_N50_M2_R0 at 108 s of 120 there).
+- Neither moves neos17: its gap is the separation itself (0.117 vs 0.109 before any incumbent).

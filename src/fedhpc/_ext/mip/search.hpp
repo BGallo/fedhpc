@@ -169,6 +169,9 @@ struct RootDuals {
     std::vector<char> status;        // fedlp status of each problem column: 0 basic, 1 at lb, 2 at ub
     std::vector<char> free;          // split free columns (never fixed)
     double z = 0.0;                  // the root LP's value
+    // lurking bounds over all the root's LPs (solver.hpp record_lurking): a
+    // binary goes to 0 (lo) / 1 (hi) when the cutoff falls below the value
+    std::vector<double> lurk_lo, lurk_hi;
 };
 
 class TreeSearch {
@@ -439,11 +442,20 @@ private:
     // the root domain shrinks, is propagated and becomes the trail's base.
     void rc_fix() {
         if (!have_rc_ || !std::isfinite(inc_obj_)) return;
-        const double gap = cutoff() - rc_.z;
+        const double co = cutoff();
+        const double gap = co - rc_.z;
         if (gap < 0) return;   // the bound is at the incumbent: the tree closes it
         const double tol = 1e-9;
         std::vector<double> lb = root_lb_, ub = root_ub_;
         long long count = 0;
+        if ((int)rc_.lurk_lo.size() == P_.n) {
+            const double eps = 1e-9 * (1.0 + std::fabs(co));
+            for (int j : P_.int_idx) {
+                if (lb[j] == ub[j]) continue;
+                if (co < rc_.lurk_lo[j] - eps && ub[j] > 0.0) ub[j] = std::max(0.0, lb[j]), ++count;
+                else if (co < rc_.lurk_hi[j] - eps && lb[j] < 1.0) lb[j] = std::min(1.0, ub[j]), ++count;
+            }
+        }
         for (int j = 0; j < P_.n; ++j) {
             if (rc_.free[j]) continue;
             const double d = rc_.d[j];
