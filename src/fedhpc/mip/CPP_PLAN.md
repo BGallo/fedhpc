@@ -513,3 +513,14 @@ Presolved sizes on the 16 instances HiGHS loses without presolve showed the gaps
   for 60 s; RINS on the feasibility-jump incumbent gives 110097 and the proof in 7.9 s.
   MIPLIB v16: 24 vs 25 solved (+drayage-100-23, mas76; -air05, nursesched-sprint02,
   h80x6320d), 156 vs 157 feasible, 27 vs 16 better objectives, 14 vs 8 faster.
+- Kramer kr_v32 with both: 24 vs 25 solved, shifted geomean 19.9 vs 15.9 s. The rounded
+  RENS's lower-target retries ran after list scheduling's incumbent (often optimal) and found
+  nothing: AF_N50_M5_R0 9 s a root, before and after the restart. Two gates:
+  - no root sub-MIPs once the incumbent closes the gap on the root bound
+    (TI_N100_M2_R9: integral root LP, then 7.8 s of RENS);
+  - no retries on a schedule with an incumbent (or a restart's cutoff). A restart does not
+    re-detect the structure, so it inherits the decision (internal `rens_retry`).
+  No retries anywhere with an incumbent (v17) cost MIPLIB 5 vs 13 better objectives; the
+  structure gate (v18) vs v16: 23 vs 24 solved (neos-957323, 30 s alone, at the limit under
+  load), 6 vs 5 better objectives, 20 vs 3 faster. Kramer kr_v34: 24/36, 15.9 s geomean,
+  mean gap 5.6e-4 (v31: 25, 15.9 s, 5.3e-4; TI_N50_M2_R0 solved at 102 s there).
