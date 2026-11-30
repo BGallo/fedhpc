@@ -1,5 +1,7 @@
 // fedlp root-LP profile driver (phase timers): drv file.mps [seconds] [option=value ...]
-// g++ -O3 -march=native -DNDEBUG -DFEDLP_PROFILE -std=c++17 -Isrc/fedhpc/_ext scripts/fedlp_profile_driver.cpp -o drv
+// g++ -O3 -DNDEBUG -DFEDLP_PROFILE -std=c++17 -Isrc/fedhpc/_ext scripts/fedlp_profile_driver.cpp -o drv
+// (no -march=native: FMA changes the rounding, and these LPs' pivot paths with it - neos-933966
+// took 21 k pivots with it and 150 k without, as the extension does)
 // (an MPS from FEDMIP_DUMP_PRESOLVED=path, uncompressed)
 #include <fstream>
 #include <sstream>

@@ -575,3 +575,10 @@ done in 60 s (~800 us a pivot). A profile driver (FEDLP_PROFILE, stats t_d*) sho
 - MIPLIB v20: 27 solved / 170 feasible vs v19 26 / 168 (+uccase12 at 10.6 s, +neos-1171448),
   33 vs 22 better objectives, 17 vs 8 faster. Kramer kr_v36: 25/36, 15.6 s geomean.
 - MIPLIB v21 (after the revert): 28 solved / 171 feasible (v20 27 / 170). Kramer kr_v37: 25/36, 15.8 s.
+- `root_dual_perturb_mode` (default -1, off): HiGHS's perturbation size at the root only.
+  Root LPs with it: comp07-2idx 50 k -> 4.1 k pivots, mzzv11 2.5 -> 1.0 s, the rest unchanged.
+  MIPLIB v22: 25 vs 28 solved (-neos-3083819-nubu, h80x6320d, neos-1582420, piperout-27,
+  +neos-1171448), Kramer kr_v38 25/36 at 15.0 s. Off.
+- The profile driver must not be built with -march=native: FMA changes the rounding and these
+  LPs' pivot paths with it (neos-933966: 21 k pivots with it, 150 k without, as in the
+  extension). FEDMIP_DUMP_PRESOLVED now writes the propagated root domain.

@@ -57,7 +57,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
+    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
@@ -132,6 +132,11 @@ struct SolverOptions {
     double root_barrier_probe_pivots = 3.0;    // the dual's probe first: rows x this many pivots
     double root_barrier_probe_share = 0.03;    // ... and this share of the time limit
     bool node_dual_perturb = true;      // the tree's LPs perturb costs in the dual as the root's do
+    // the dual's cost perturbation at the root (until the tree; -1: lp_options'):
+    // HiGHS's size (fedlp mode 1) took comp07-2idx's root LP from 50 k pivots
+    // to 4.1 k, mzzv11's 2.5 -> 1.0 s, but MIPLIB v22 lost 4 and gained 1
+    // (25 vs 28 solved): off
+    int root_dual_perturb_mode = -1;
     bool tree_cut_adaptive = true;      // tree separation's period adapts to its success (search.hpp)
     int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
     bool verbose = true;
@@ -243,8 +248,6 @@ public:
         const MipModel& P = P_;
         if (std::isfinite(o.cutoff)) inc_obj_ = o.cutoff;
         log("presolved: " + summary(P), true);
-        if (const char* dump = std::getenv("FEDMIP_DUMP_PRESOLVED"); dump && !o.sub_mip && opt_.restart_depth == 0)
-            write_mps(P, dump);
         if (P.n == 0) {
             inc_.clear(), inc_obj_ = P.offset, have_inc_ = true;
             return result("optimal", true, inc_obj_);
@@ -255,6 +258,12 @@ public:
         prop_->reset(P.lb.data(), P.ub.data());
         if (!prop_->propagate_all(20)) return result("infeasible", false, INFINITY);
         root_lb_ = prop_->lb(), root_ub_ = prop_->ub();
+        // the presolved model over the propagated root domain (what the root LP sees)
+        if (const char* dump = std::getenv("FEDMIP_DUMP_PRESOLVED"); dump && !o.sub_mip && opt_.restart_depth == 0) {
+            MipModel D = P;
+            D.lb = root_lb_, D.ub = root_ub_;
+            write_mps(D, dump);
+        }
         P.locks(down_locks_, up_locks_);
         lp_ = std::make_shared<LpRelaxation>(P, o.lp_options, o.network_lp, o.network_options);
         // The root's few solves end on fresh factors: separation reads their
@@ -263,6 +272,7 @@ public:
         // stalled the dual (20 s -> 119 s of root cuts). The tree, with one
         // solve per node, gets fedlp's residual confirmation (branch_and_bound).
         lp_->options().residual_tol = 0.0;
+        if (o.root_dual_perturb_mode >= 0) lp_->options().dual_perturb_mode = o.root_dual_perturb_mode;
         if (const NetworkForm* N = lp_->network()) {
             long long k = 0;
             for (char b : N->block_row) k += b;
@@ -1211,6 +1221,7 @@ private:
     SolveResult branch_and_bound(double root_obj) {
         if (rc_closed_) return result("optimal", have_inc_, inc_obj_);
         lp_->options().residual_tol = opt_.lp_options.residual_tol;   // see solve()
+        lp_->options().dual_perturb_mode = opt_.lp_options.dual_perturb_mode;
         if (!opt_.node_dual_perturb) lp_->options().dual_perturb = false;
         // branch_implied: the implied integers become branching candidates
         // (Gurobi's presolve makes them integer)

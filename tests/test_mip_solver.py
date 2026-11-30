@@ -52,6 +52,7 @@ VARIANTS = {
     "rens_all_integral": {"rens_rounded": False},
     "fj_sampling": {"fj_engine": 0},
     "no_clique_merge": {"presolve_options": {"clique_merge": False}},
+    "root_perturb_highs": {"root_dual_perturb_mode": 1},
     "rins_after_rens": {"rins_before_rens": False},
     "eager_tree_restart": {"restart_min_fixed": 0.1, "restart_tree_nodes": 10**9},
     "no_cliques": {"cliques": False},

@@ -172,6 +172,7 @@ class MipOptions:
     root_barrier_probe_share: float = 0.03
     # the tree's LPs perturb costs in the dual (as the root's do)
     node_dual_perturb: bool = True
+    root_dual_perturb_mode: int = -1      # the root dual's cost perturbation (fedlp mode; -1: lp_options'; 1 lost MIPLIB v22)
     # cut rows slack at this many node LPs in a row leave the tree's LP for a
     # stash, and come back when violated (HiGHS's LP ageing; 0: never)
     cut_age_limit: int = 0
