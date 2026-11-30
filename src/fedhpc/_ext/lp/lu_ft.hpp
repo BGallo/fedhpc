@@ -483,15 +483,12 @@ public:
             for (int i : nzf_) seenf_[i] = 0;
             l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
             inplace_nz_.clear();
-            // x is zero outside nzf_: move just those entries into ftmp_ (all
-            // zero between calls; the U solves clear what they read) - not
-            // an O(m) copy and fill per solve (uccase12's 88 k rows: a fifth
-            // of the dual's time in memcpy / memset)
-            for (int i : nzf_) ftmp_[i] = x[i], x[i] = 0.0;
+            std::copy(x, x + m_, tmp_.begin());
             if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity) {
-                solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
+                std::fill(x, x + m_, 0.0);
+                solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
             } else {
-                solve_U(ftmp_.data(), x, &inplace_nz_, true);
+                solve_U(tmp_.data(), x, &inplace_nz_);
             }
             inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)inplace_nz_.size() / m_;
             inplace_valid_ = true;

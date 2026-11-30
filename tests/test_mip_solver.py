@@ -271,3 +271,20 @@ def test_deep_presolve_keeps_the_optimum(seed, variant):
     assert r.status == "optimal"
     assert r.objective == pytest.approx(want, abs=1e-6 * max(1, abs(want)))
     assert P.is_feasible(r.x, 1e-6)
+
+
+@pytest.mark.parametrize("name,max_its", [("n3div36", 2000)])
+def test_miplib_root_lp_pivot_count(name, max_its):
+    """Root LPs the dual should finish in a few pivots. n3div36 (all costs
+    positive, a handful of violated covering rows): 141 pivots; an FTRAN that
+    dropped right-hand-side entries outside its pattern sent the bound-flipping
+    ratio test wandering (35 k pivots in 5 s, no optimum)."""
+    from fedhpc import _fedmip
+    from fedhpc.mip import read_mps
+    from fedhpc.mip._native import model
+    path = ROOT / "benchmarks" / "mip" / "miplib2017" / "benchmark-v2" / f"{name}.mps.gz"
+    if not path.exists():
+        pytest.skip("MIPLIB files not present")
+    lp = _fedmip.LpRelaxation(model(read_mps(path)), {"threads": 1}, False)
+    st = lp.solve(10 * max_its, 60.0)
+    assert st == 0 and lp.iterations <= max_its

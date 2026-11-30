@@ -1,4 +1,4 @@
-// fedlp root-LP profile driver (phase timers): drv file.mps [seconds]
+// fedlp root-LP profile driver (phase timers): drv file.mps [seconds] [option=value ...]
 // g++ -O3 -march=native -DNDEBUG -DFEDLP_PROFILE -std=c++17 -Isrc/fedhpc/_ext scripts/fedlp_profile_driver.cpp -o drv
 // (an MPS from FEDMIP_DUMP_PRESOLVED=path, uncompressed)
 #include <fstream>
@@ -10,6 +10,10 @@ int main(int argc, char** argv) {
     std::ifstream f(argv[1]); std::stringstream ss; ss << f.rdbuf();
     auto D = fedmip::parse_mps(ss.str());
     fedlp::Options o; o.threads = 1;
+    for (int a = 3; a < argc; ++a) {
+        std::string kv = argv[a]; auto e = kv.find('=');
+        if (e == std::string::npos || !fedlp::set_option(o, kv.substr(0, e), atof(kv.c_str() + e + 1))) { std::fprintf(stderr, "bad option %s\n", argv[a]); return 2; }
+    }
     fedmip::LpRelaxation lp(D.model, o, false);
     const double tl = argc > 2 ? atof(argv[2]) : 30;
     auto t0 = fedmip::Clock::now();
@@ -17,6 +21,7 @@ int main(int argc, char** argv) {
     double sec = std::chrono::duration<double>(fedmip::Clock::now() - t0).count();
     const auto& s = lp.solver().stats();
     std::printf("status %d obj %.10g its %lld %.2fs (%.1f us/it)\n", st, lp.objective(), lp.iterations(), sec, 1e6 * sec / std::max(1LL, lp.iterations()));
+    std::printf("dual its %lld (solves %lld) phase1 %lld flips %lld bfrt %lld perturbations %lld dual_exit %d dse_resets %lld refactors %lld (stability %lld)\n", s.dual_iterations, s.dual_solves, s.phase1_iterations, s.dual_flips, s.bfrt_flips, s.perturbations, s.dual_exit, s.dse_resets, s.refactors, s.stability_refactors);
     std::printf("dseinit %.2f chuzr %.2f btran %.2f price %.2f ratio %.2f ftran %.2f update %.2f factor %.2f\n", s.t_dseinit, s.t_dchuzr, s.t_dbtran, s.t_dprice, s.t_dratio, s.t_dftran, s.t_dupdate, s.t_dfactor);
     const double it = std::max(1LL, lp.iterations());
     std::printf("per it: rho %.0f row %.0f breaks %.0f alpha %.0f tau %.0f  (m %d)\n", s.d_rho_nnz / it, s.d_row_nnz / it, s.d_breaks / it, s.d_alpha_nnz / it, s.d_tau_nnz / it, D.model.m);

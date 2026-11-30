@@ -562,10 +562,15 @@ done in 60 s (~800 us a pivot). A profile driver (FEDLP_PROFILE, stats t_d*) sho
   next pivot. That cost two O(m) fills a pivot and gave no steepest edge at all. Now
   `dse_approx_` marks unit weights set for this basis (cleared wherever dse_exact_ is).
   uccase12's LP: 31.7 k pivots, 3.8 s.
-- O(m) work in the hyper-sparse paths: ftran_pattern copied and zeroed all of x, btran_inplace
-  filled its work vector and copied it whole, and row() filled rowbuf_. These now go by pattern,
-  with zero-invariant buffers (ftmp_, bz_, rowbuf_pat_). apply_Lt_sparse pushed an eta once per
+- O(m) work in the hyper-sparse paths: btran_inplace filled its work vector and copied it
+  whole, and row() filled rowbuf_. These now go by pattern, with zero-invariant buffers (bz_,
+  rowbuf_pat_). ftran_pattern's copy of x by nzf_ alone was reverted: callers hand it vectors
+  with entries outside the pattern given (tau_ copied whole from a dense rho_, passed rnz_), and
+  dropping them sent n3div36's bound-flipping dual from 141 pivots to 35 k without an optimum
+  (MIPLIB v20 ran with it; test_miplib_root_lp_pivot_count now guards it). apply_Lt_sparse pushed an eta once per
   entry reaching it (now marked, once). The dense solve_U skips the division for zeros.
-- Left: refactorisation 1.6 s and FTRAN 1.3 s of the 3.8 s (HiGHS: 0.8 s in all).
+- uccase12's LP: 4.8 s after the revert. Left: refactorisation and FTRAN (HiGHS: 0.8 s in all).
+- Dual pivot counts far above HiGHS's, unchanged since before this round (old code, BFRT on or
+  off): neos-933966 >150 k vs 13.9 k, comp07-2idx >60 k vs 3.2 k, qap10 >100 k vs 34 k.
 - MIPLIB v20: 27 solved / 170 feasible vs v19 26 / 168 (+uccase12 at 10.6 s, +neos-1171448),
   33 vs 22 better objectives, 17 vs 8 faster. Kramer kr_v36: 25/36, 15.6 s geomean.

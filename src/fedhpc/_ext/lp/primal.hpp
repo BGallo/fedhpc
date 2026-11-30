@@ -2152,6 +2152,10 @@ private:
                     flipped_.push_back(j);
                     ++cpos, --remaining;
                 }
+#ifdef FEDLP_DEBUG_BFRT
+                if (stats_.dual_iterations < 12)
+                    std::fprintf(stderr, "it %lld r %d worst %.6g flipped %zu slope_end %.6g K %d\n", stats_.dual_iterations, r, worst, flipped_.size(), slope, K);
+#endif
             }
             double tmax = kInf;
             int q = -1;
