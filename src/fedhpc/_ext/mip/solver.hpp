@@ -141,6 +141,8 @@ struct SolverOptions {
     // (internal) the original's last cut_rows_tail rows are a restart's cut
     // rows: structure detection leaves them out
     int cut_rows_tail = 0;
+    // (internal) RENS's lower-target retries; a restart of a schedule turns them off
+    bool rens_retry = true;
     int restart_max = 3, restart_depth = 0;
     long long restart_tree_nodes = 500;
     double cutoff = INFINITY;
@@ -300,7 +302,7 @@ public:
         save_root_duals();
         stats_.reals["root_bound"] = P.reported(root_obj);
         poll();
-        if (o.heuristics) root_heuristics();
+        if (o.heuristics) root_heuristics(root_obj);
         if (!gap_closed(root_obj) && restart_due()) return do_restart(root_obj);
         return branch_and_bound(root_obj);
     }
@@ -503,6 +505,7 @@ private:
         so.restart_depth = opt_.restart_depth + 1;
         so.cutoff = inc_obj_;
         so.cut_rows_tail = tail;
+        so.rens_retry = opt_.rens_retry && !sched_;
         MipSolver sub(Q, so, cb_);
         SolveResult r = sub.solve();
         auto rs = std::make_shared<SolveStats>();
@@ -914,7 +917,7 @@ private:
     }
 
     // -------------------------------------------------- root heuristics
-    void root_heuristics() {
+    void root_heuristics(double root_obj) {
         const MipModel& P = P_;
         LpRelaxation& lp = *lp_;
         const SolverOptions& o = opt_;
@@ -964,6 +967,9 @@ private:
             if (feasibility_pump(P, lp, x, root_lb_, root_ub_, end, prop_.get(), y)) try_solution(y, "feasibility_pump");
         }
         poll();
+        // the sub-MIPs cannot improve an incumbent within the gap of the root bound
+        // (TI_N100_M2_R9: an integral root LP, then 7.8 s of RENS sub-MIPs)
+        if (gap_closed(root_obj)) return;
         const bool rins_first = o.rins_before_rens && have_inc_;
         if (rins_first) rins(x, root_lb_, root_ub_);
         if (o.rens && !o.sub_mip) {
@@ -976,7 +982,11 @@ private:
             const double share_end = o.rens_time_share * std::chrono::duration<double>(deadline_ - Clock::now()).count();
             const auto t_rens = Clock::now();
             double target = o.rens_rounded_target;
-            for (int attempt = 0; attempt < (o.rens_rounded ? 3 : 1); ++attempt, target *= 0.6) {
+            // on a schedule with an incumbent (list scheduling's, or a restart's
+            // cutoff) the lower targets found nothing (AF_N50_M5_R0: 9 s a root);
+            // elsewhere they improve one (MIPLIB v17 without them: 5 vs 13 better)
+            const bool retry = o.rens_rounded && o.rens_retry && !(sched_ && (have_inc_ || std::isfinite(o.cutoff)));
+            for (int attempt = 0; attempt < (retry ? 3 : 1); ++attempt, target *= 0.6) {
                 bool ok;
                 if (o.rens_rounded) {
                     ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target);

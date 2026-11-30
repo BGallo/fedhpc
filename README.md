@@ -194,7 +194,7 @@ uv sync
 uv run pytest
 
 # Only what fits Gurobi's size-limited pip licence (2000 vars / constraints)
-uv run pytest -m "not needs_full_license"
+uv run pytest -m "not slow and not needs_full_license"
 
 I=data/pos_congestion_known_runtime_offline_10min.json
 
@@ -230,7 +230,7 @@ uv run fedhpc --instance $I --method f1 --json
 
 ## Continuous integration
 
-`.github/workflows/tests.yml` runs the suite on Python 3.14 on every push and pull request. With the repository secrets `GRB_WLSACCESSID`, `GRB_WLSSECRET` and `GRB_LICENSEID` set, it runs everything on that WLS licence. Without them it uses the size-limited pip licence and skips tests marked `needs_full_license`. Check that your licence terms allow CI use: academic WLS licences may not.
+`.github/workflows/tests.yml` runs the non-slow suite on Python 3.14 on every push and pull request. With the repository secrets `GRB_WLSACCESSID`, `GRB_WLSSECRET` and `GRB_LICENSEID` set, it uses that WLS licence. Without all three it uses the size-limited pip licence and also skips tests marked `needs_full_license`. Check that your licence terms allow CI use: academic WLS licences may not.
 
 ## Instance Format
 
