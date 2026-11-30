@@ -598,3 +598,9 @@ nothing (the last root LP leaves 206 of 300 binaries basic) and 56 k nodes follo
   schedules too) 24/36 at 16.4 s (TI_N100_M10_R0 30 -> 57 s); gated kr_v40 24/36 at 16.0 s,
   mean gap 5.0e-4 (v37 25 at 15.8 s, 5.6e-4; TI_N50_M2_R0 at 108 s of 120 there).
 - Neither moves neos17: its gap is the separation itself (0.117 vs 0.109 before any incumbent).
+- `gomory_min_frac` (option, default 0.01): HiGHS's 1e-3 gives neos17's root Gomory cuts at all
+  (its fractional values sit at 0.002) and moves binkar10_1's root to 6700.66 (HiGHS 6700.83),
+  but MIPLIB v24 lost one (28 vs 29, 22 vs 25 better objectives); Kramer kr_v41 24/36. Kept 0.01.
+- Not done yet: fedlp has no objective limit. Node and strong-branching LPs run to optimality and
+  are pruned after (search.hpp obj >= cutoff()); HiGHS's dual stops once its objective passes
+  the cutoff (confirmed on the unperturbed costs).

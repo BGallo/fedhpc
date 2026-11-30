@@ -143,9 +143,10 @@ struct SolverOptions {
     double log_interval = 5.0;
     bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
     bool lurking_bounds = true;   // reduced-cost fixing from every root LP (record_lurking)
-    // the GMI rows' least fractionality (HiGHS's tableau separator: 1000 feastol
-    // = 1e-3; at 0.01 neos17's root, all at 0.002, gave no Gomory cut at all)
-    double gomory_min_frac = 0.001;
+    // the GMI rows' least fractionality. HiGHS's tableau separator takes 1e-3
+    // (1000 feastol); at 0.01 neos17's root, all at 0.002, gives no Gomory cut,
+    // but 1e-3 lost MIPLIB v24 (28 vs 29 solved, 22 vs 25 better objectives)
+    double gomory_min_frac = 0.01;
     bool root_recut = true;       // another root cut loop over the domain the root heuristics fixed
     double restart_min_fixed = 0.3;
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
