@@ -524,3 +524,31 @@ Presolved sizes on the 16 instances HiGHS loses without presolve showed the gaps
   structure gate (v18) vs v16: 23 vs 24 solved (neos-957323, 30 s alone, at the limit under
   load), 6 vs 5 better objectives, 20 vs 3 faster. Kramer kr_v34: 24/36, 15.9 s geomean,
   mean gap 5.6e-4 (v31: 25, 15.9 s, 5.3e-4; TI_N50_M2_R0 solved at 102 s there).
+
+## Round 18 (2026-11-30): HiGHS's Feasibility Jump, clique merging, trivial bound
+
+Lead: 53 MIPLIB runs ended without a root bound. ns1116954 (zero objective, 132k rows):
+HiGHS solves it in 1.7 s from a feasibility-jump point before any LP.
+- `fj_engine = 1` (default): fj_jump.hpp, the reference Feasibility Jump ported from
+  HiGHS's feasibilityjump.hh (MIT): incremental jump values and scores, a good-variable set
+  sampled 25 at a time, weights bumped at local minima; HiGHS's driver (start at the bounds or
+  incumbent, effort nnz<<10, nnz<<8 since the last improvement), once before the root LP.
+  `fj_engine = 0` is the old violated-row sampler. On HiGHS's presolved ns1116954 the port finds
+  the point in 0.47 s; HiGHS's own success there is seed luck (2 of 6 seeds, ours 0 of 5 on our
+  presolve), not structure.
+- Presolve `clique_merge` (default on): HiGHS's runCliqueMerging after probing. Set-packing rows
+  are extended by literals adjacent to all members in the clique table of all rows (start from
+  the member in the fewest cliques, greedy pairwise filter). On partitioning rows the extensions
+  are fixed inactive instead. Packing rows inside another one are dropped. ns1116954: 6570 rows
+  dropped, 65010 entries lifted (HiGHS: 5875 rows, 11048 entries). Caps: start-literal
+  neighbourhood 20000 entries, 200 candidates, `clique_seconds` 2 s (uncapped, ns1760995's
+  506k rows were killed at the harness limit).
+- Trivial bound: offset + sum of min(c l, c u) over the root domain. It is reported when the
+  root LP does not finish, and with an incumbent on it the solve ends before the LP. The incumbent
+  must be a point: in a sub-MIP inc_obj_ is the cutoff (an early "optimal" there expanded an
+  empty vector and segfaulted test_mip_search's mixed seed 9).
+- `FEDMIP_DUMP_PRESOLVED=path` writes the presolved model as MPS (mps.hpp write_mps).
+- MIPLIB v19 (240, 60 s): 26 solved / 168 feasible vs v18 23 / 156 (40 vs 28 better
+  objectives). fj_engine=0: 25 / 160 (34 vs 17 for the new FJ). clique_merge off: 26 / 168
+  (19 vs 13). Kramer kr_v35: 24/36, 15.7 s geomean, gap 5.5e-4 (unchanged; FJ does not run on
+  schedules).

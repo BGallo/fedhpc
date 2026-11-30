@@ -50,6 +50,8 @@ VARIANTS = {
     "eager_restart_no_cuts": {"restart_min_fixed": 0.0, "restart_keep_cuts": False},
     "branch_implied": {"branch_implied": True},
     "rens_all_integral": {"rens_rounded": False},
+    "fj_sampling": {"fj_engine": 0},
+    "no_clique_merge": {"presolve_options": {"clique_merge": False}},
     "rins_after_rens": {"rins_before_rens": False},
     "eager_tree_restart": {"restart_min_fixed": 0.1, "restart_tree_nodes": 10**9},
     "no_cliques": {"cliques": False},

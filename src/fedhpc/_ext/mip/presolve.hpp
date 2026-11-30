@@ -35,6 +35,7 @@
 
 #include "model.hpp"
 #include "propagate.hpp"
+#include "cliques.hpp"
 
 namespace fedmip {
 
@@ -95,7 +96,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -108,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -121,6 +122,10 @@ struct PresolveOptions {
     bool probe_substitute = true;       // binaries probing ties together substituted out
     bool parallel_cols = true;          // identical columns of equal cost merged
     bool enumerate = true;              // enumeration of short binary rows
+    // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
+    // clique merging; ns1116954: 5875 rows dropped, FJ finds the zero-cost point)
+    bool clique_merge = true;
+    double clique_seconds = 2.0;        // its time (ns1760995, 506k rows: unbounded before)
     int enum_max_rows = 20000, enum_max_fails = 50;   // rows tried per call; consecutive rows finding nothing
     long long enum_budget = 2000000000;   // propagator entry visits per call
     double enum_seconds = 10.0;         // enumeration time over all calls (ex9 needs 4.4 s; the solver caps it at 15 % of its limit)
@@ -171,7 +176,7 @@ public:
 
     PresolveResult run() {
         const auto t0 = Clock::now();
-        bool probed_once = false;
+        bool probed_once = false, merged_once = false;
         int enum_calls = 0;
         std::string status = "reduced";
         for (int rnd = 0; rnd < o_.max_rounds && status == "reduced"; ++rnd) {
@@ -372,6 +377,16 @@ public:
             if (o_.probing && !changed && !probed_once) {
                 probed_once = true;
                 const long long r = probe();
+                if (r < 0) {
+                    status = "infeasible";
+                    break;
+                }
+                if (r) changed = true;
+            }
+            // --- 10c. clique merging, once, after probing (HiGHS: finaliseProbing)
+            if (o_.clique_merge && !changed && probed_once && !merged_once) {
+                merged_once = true;
+                const long long r = clique_merge();
                 if (r < 0) {
                     status = "infeasible";
                     break;
@@ -1057,6 +1072,184 @@ private:
             changes += (long long)equiv.size();
         }
         return changes;
+    }
+
+    // ---------------------------------------------------- clique merging
+    // HiGHS's runCliqueMerging (HighsCliqueTable.cpp, MIT) over the clique
+    // table of all live rows: each set-packing row (unit coefficients on
+    // binaries, at most one literal active) takes the literals adjacent to all
+    // its members - those adjacent to its member in the fewest cliques, kept
+    // while adjacent to every other member and to the extensions chosen before.
+    // On a partitioning row the extensions are fixed inactive instead. Then a
+    // packing row whose literals lie inside another's is dropped.
+    long long clique_merge() {
+        Sub sub = make_sub();
+        if (sub.n == 0 || sub.m == 0) return 0;
+        MipModel M;
+        M.m = sub.m, M.n = sub.n, M.rstart = sub.rstart, M.col = sub.col, M.val = sub.val;
+        M.row_lo = sub.lo, M.row_hi = sub.hi, M.lb = sub.lb, M.ub = sub.ub, M.integer = sub.integer;
+        M.c.assign(sub.n, 0.0);
+        CliqueTable T(sub.n);
+        row_cliques(M, sub.lb.data(), sub.ub.data(), T);
+        auto is_bin = [&](int k) { return sub.integer[k] && sub.lb[k] == 0.0 && sub.ub[k] == 1.0; };
+        // packing rows: literals (2k: x_k active, 2k+1: 1 - x_k), the side used
+        struct Pack {
+            int r;              // sub row
+            double sgn;         // the row read as sgn a x <= sgn bound
+            bool eq;
+            std::vector<int> lits;
+        };
+        std::vector<Pack> packs;
+        for (int r = 0; r < sub.m; ++r) {
+            const int len = sub.rstart[r + 1] - sub.rstart[r];
+            if (len < 2) continue;
+            bool ok = true;
+            int npos = 0, nneg = 0;
+            for (int e = sub.rstart[r]; e < sub.rstart[r + 1] && ok; ++e) {
+                const double v = sub.val[e];
+                ok = is_bin(sub.col[e]) && std::fabs(v) == 1.0;
+                npos += v > 0, nneg += v < 0;
+            }
+            if (!ok) continue;
+            const bool eq = sub.lo[r] == sub.hi[r];
+            for (int side = 0; side < 2; ++side) {
+                const double sgn = side == 0 ? 1.0 : -1.0;
+                const double bound = side == 0 ? sub.hi[r] : sub.lo[r];
+                if (!std::isfinite(bound)) continue;
+                const int ncomp = side == 0 ? nneg : npos;   // literals with coefficient -1 on this side
+                if (std::fabs(sgn * bound - (1.0 - ncomp)) > 1e-9) continue;
+                Pack pk{r, sgn, eq, {}};
+                for (int e = sub.rstart[r]; e < sub.rstart[r + 1]; ++e)
+                    pk.lits.push_back(2 * sub.col[e] + (sgn * sub.val[e] < 0 ? 1 : 0));
+                std::sort(pk.lits.begin(), pk.lits.end());
+                packs.push_back(std::move(pk));
+                break;   // one side per row (an equality's sides are the same clique)
+            }
+        }
+        if (packs.empty()) return 0;
+        // a literal pair is adjacent when a clique holds both; neighbourhoods
+        // of a literal are cached (the table only grows by the extended cliques)
+        std::vector<int> nb, ext, tmp;
+        std::vector<char> inrow(sub.n, 0);
+        long long work = 0, lifted = 0, fixed = 0;
+        const long long budget = 50LL * std::max<long long>(1, (long long)sub.col.size()) + 10000000;
+        std::vector<double> fix_lb(sub.lb), fix_ub(sub.ub);
+        const auto tc0 = Clock::now();
+        // the literals of a clique, counted with repeats: a neighbourhood's cost
+        auto nb_cost = [&](int l) {
+            size_t c = 0;
+            for (int k : T.lit_cliques(l)) c += T.clique(k).size();
+            return c;
+        };
+        const size_t max_nb = 20000, max_ext = 200;
+        size_t npk = 0;
+        for (Pack& pk : packs) {
+            if (work > budget) break;
+            if ((++npk & 63) == 0 && std::chrono::duration<double>(Clock::now() - tc0).count() > o_.clique_seconds) break;
+            int s = -1;
+            size_t best = SIZE_MAX;
+            for (int l : pk.lits)
+                if (T.lit_cliques(l).size() < best) best = T.lit_cliques(l).size(), s = l;
+            if (s < 0 || best == 0) continue;
+            if (nb_cost(s) > max_nb) continue;
+            for (int l : pk.lits) inrow[l >> 1] = 1;
+            T.neighbours(s, ext);
+            work += (long long)ext.size();
+            ext.erase(std::remove_if(ext.begin(), ext.end(),
+                                     [&](int l) { return inrow[l >> 1] || fix_lb[l >> 1] == fix_ub[l >> 1]; }),
+                      ext.end());
+            if (ext.size() > max_ext) ext.resize(max_ext);
+            bool skip = false;
+            for (int u : pk.lits) {
+                if (ext.empty()) break;
+                if (u == s) continue;
+                if (nb_cost(u) > 10 * max_nb) {
+                    skip = true;
+                    break;
+                }
+                T.neighbours(u, nb);
+                work += (long long)nb.size();
+                tmp.clear();
+                std::set_intersection(ext.begin(), ext.end(), nb.begin(), nb.end(), std::back_inserter(tmp));
+                ext.swap(tmp);
+            }
+            if (skip) ext.clear();
+            // pairwise adjacent extensions, greedily in order
+            for (size_t i = 0; i < ext.size(); ++i) {
+                if (nb_cost(ext[i]) > 10 * max_nb) {   // (kept only if it would be cheap to check)
+                    ext.resize(i);
+                    break;
+                }
+                T.neighbours(ext[i], nb);
+                work += (long long)nb.size();
+                tmp.assign(ext.begin(), ext.begin() + (long)i + 1);
+                std::vector<int> rest(ext.begin() + (long)i + 1, ext.end()), keep;
+                std::set_intersection(rest.begin(), rest.end(), nb.begin(), nb.end(), std::back_inserter(keep));
+                tmp.insert(tmp.end(), keep.begin(), keep.end());
+                ext.swap(tmp);
+            }
+            for (int l : pk.lits) inrow[l >> 1] = 0;
+            if (ext.empty()) continue;
+            if (pk.eq) {
+                // exactly one member is active and each extension conflicts with all
+                for (int l : ext) {
+                    const int k = l >> 1;
+                    const double v = (l & 1) ? 1.0 : 0.0;   // the literal inactive
+                    if (fix_lb[k] > v || fix_ub[k] < v) return -1;
+                    fix_lb[k] = fix_ub[k] = v, ++fixed;
+                }
+                continue;
+            }
+            const int i = sub.rows[pk.r];
+            for (int l : ext) {
+                const int j = sub.cols[l >> 1];
+                if (l & 1) {
+                    // 1 - x_j on the sgn side: coefficient -sgn, bound - sgn
+                    R_[i].push_back({j, -pk.sgn});
+                    if (pk.sgn > 0) row_hi_[i] -= 1.0;
+                    else row_lo_[i] += 1.0;
+                } else
+                    R_[i].push_back({j, pk.sgn});
+            }
+            std::sort(R_[i].begin(), R_[i].end());
+            lifted += (long long)ext.size();
+            std::vector<int> K(pk.lits);
+            K.insert(K.end(), ext.begin(), ext.end());
+            std::sort(K.begin(), K.end());
+            pk.lits = K;
+            T.add(std::move(K), true);
+        }
+        // subsumed packing rows (not partitioning ones) dropped
+        std::vector<std::vector<int>> by_lit(2 * (size_t)sub.n);
+        for (size_t p = 0; p < packs.size(); ++p)
+            for (int l : packs[p].lits) by_lit[l].push_back((int)p);
+        long long removed = 0;
+        std::vector<char> dead(packs.size(), 0);
+        for (size_t p = 0; p < packs.size(); ++p) {
+            if ((p & 255) == 0 && std::chrono::duration<double>(Clock::now() - tc0).count() > 2 * o_.clique_seconds) break;
+            const Pack& a = packs[p];
+            if (a.eq) continue;
+            int s = a.lits[0];
+            for (int l : a.lits)
+                if (by_lit[l].size() < by_lit[s].size()) s = l;
+            for (int q : by_lit[s]) {
+                if ((size_t)q == p || dead[q]) continue;
+                const Pack& b = packs[q];
+                if (b.lits.size() < a.lits.size() || (b.lits.size() == a.lits.size() && !b.eq && (size_t)q > p))
+                    continue;
+                work += (long long)a.lits.size();
+                if (std::includes(b.lits.begin(), b.lits.end(), a.lits.begin(), a.lits.end())) {
+                    dead[p] = 1, row_alive_[sub.rows[a.r]] = 0, ++removed;
+                    break;
+                }
+            }
+        }
+        for (int k = 0; k < sub.n; ++k) {
+            const int j = sub.cols[k];
+            lb_[j] = std::max(lb_[j], fix_lb[k]), ub_[j] = std::min(ub_[j], fix_ub[k]);
+        }
+        st_.clique_lifted += lifted, st_.clique_rows_removed += removed, st_.clique_fixed += fixed;
+        return lifted + removed + fixed;
     }
 
     static void snapshot(Propagator& prop, size_t lev, std::vector<int>& c, std::vector<double>& l,

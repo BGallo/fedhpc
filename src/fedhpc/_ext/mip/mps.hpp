@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -277,6 +278,55 @@ inline MpsData parse_mps(std::string_view text, const std::string& default_name 
     P.maximize = maximize;
     P.finish();
     return out;
+}
+
+// a free-format MPS of P (minimised; debugging: FEDMIP_DUMP_PRESOLVED)
+inline void write_mps(const MipModel& P, const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) return;
+    std::fprintf(f, "NAME %s\nROWS\n N obj\n", P.name.empty() ? "model" : P.name.c_str());
+    for (int i = 0; i < P.m; ++i) {
+        const bool lo = std::isfinite(P.row_lo[i]), hi = std::isfinite(P.row_hi[i]);
+        std::fprintf(f, " %c r%d\n", lo && hi && P.row_lo[i] == P.row_hi[i] ? 'E' : hi ? 'L' : lo ? 'G' : 'N', i);
+    }
+    std::fprintf(f, "COLUMNS\n");
+    const Csc& C = P.csc();
+    bool in_int = false;
+    for (int j = 0; j < P.n; ++j) {
+        if ((bool)P.integer[j] != in_int) {
+            std::fprintf(f, " M%d 'MARKER' '%s'\n", j, P.integer[j] ? "INTORG" : "INTEND");
+            in_int = P.integer[j];
+        }
+        if (P.c[j] != 0.0) std::fprintf(f, " c%d obj %.17g\n", j, P.c[j]);
+        for (int e = C.start[j]; e < C.start[j + 1]; ++e) std::fprintf(f, " c%d r%d %.17g\n", j, C.row[e], C.val[e]);
+        if (P.c[j] == 0.0 && C.start[j] == C.start[j + 1]) std::fprintf(f, " c%d obj 0\n", j);
+    }
+    if (in_int) std::fprintf(f, " Mend 'MARKER' 'INTEND'\n");
+    std::fprintf(f, "RHS\n");
+    if (P.offset != 0.0) std::fprintf(f, " rhs obj %.17g\n", -P.offset);
+    for (int i = 0; i < P.m; ++i) {
+        const bool lo = std::isfinite(P.row_lo[i]), hi = std::isfinite(P.row_hi[i]);
+        if (hi) std::fprintf(f, " rhs r%d %.17g\n", i, P.row_hi[i]);
+        else if (lo) std::fprintf(f, " rhs r%d %.17g\n", i, P.row_lo[i]);
+    }
+    std::fprintf(f, "RANGES\n");
+    for (int i = 0; i < P.m; ++i)
+        if (std::isfinite(P.row_lo[i]) && std::isfinite(P.row_hi[i]) && P.row_lo[i] != P.row_hi[i])
+            std::fprintf(f, " rng r%d %.17g\n", i, P.row_hi[i] - P.row_lo[i]);
+    std::fprintf(f, "BOUNDS\n");
+    for (int j = 0; j < P.n; ++j) {
+        const double l = P.lb[j], u = P.ub[j];
+        if (l == u) {
+            std::fprintf(f, " FX bnd c%d %.17g\n", j, l);
+            continue;
+        }
+        if (!std::isfinite(l)) std::fprintf(f, " MI bnd c%d\n", j);
+        else if (l != 0.0) std::fprintf(f, " LO bnd c%d %.17g\n", j, l);
+        if (std::isfinite(u)) std::fprintf(f, " UP bnd c%d %.17g\n", j, u);
+        else if (P.integer[j]) std::fprintf(f, " PL bnd c%d\n", j);
+    }
+    std::fprintf(f, "ENDATA\n");
+    std::fclose(f);
 }
 
 }  // namespace fedmip

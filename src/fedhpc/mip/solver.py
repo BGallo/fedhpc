@@ -71,6 +71,7 @@ class MipOptions:
     # entry visits per call (deterministic)
     fj: bool = True
     fj_work: int = 20_000_000
+    fj_engine: int = 1                    # 0: row sampling; 1: reference Feasibility Jump (as HiGHS)
     # branching on a job's start time (TI structures where it partitions
     # every optimum; MipSolver::time_branch_setup), when some job's LP assignment is
     # spread by at least time_branch_min_spread

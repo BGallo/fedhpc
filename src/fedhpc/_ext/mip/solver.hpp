@@ -27,6 +27,8 @@
 #include "cuts.hpp"
 #include "cutgen.hpp"
 #include "fj.hpp"
+#include "fj_jump.hpp"
+#include "mps.hpp"
 #include "heuristics.hpp"
 #include "lp_relaxation.hpp"
 #include "model.hpp"
@@ -42,7 +44,7 @@ namespace fedmip {
 #define FEDMIP_SOLVER_OPTION_FIELDS(X)                                                                         \
     X(double, time_limit) X(long long, node_limit) X(double, gap_rel) X(double, gap_abs) X(double, int_tol)     \
     X(double, feas_tol) X(bool, presolve) X(int, cut_rounds) X(int, cuts_per_round) X(bool, gomory)             \
-    X(bool, covers) X(bool, cmir) X(bool, path_cuts) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(bool, time_branching)   \
+    X(bool, covers) X(bool, cmir) X(bool, path_cuts) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(int, fj_engine) X(bool, time_branching)   \
     X(double, time_branch_min_spread) X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size)   \
     X(int, conflict_batch) X(bool, cliques) X(long long, clique_probe_budget) X(bool, clique_propagation)       \
     X(int, cut_stall_rounds) X(int, cut_stall_rounds_cheap) X(double, cut_gain_share) X(double, cut_frac_drop)  \
@@ -72,6 +74,9 @@ struct SolverOptions {
     bool path_cuts = true;
     bool fj = true;
     long long fj_work = 20000000;
+    // 0: fj.hpp (violated-row sampling); 1: fj_jump.hpp, the reference Feasibility
+    // Jump as HiGHS runs it (ns1116954: HiGHS's finds the zero-cost point at 1.6 s)
+    int fj_engine = 1;
     bool time_branching = false;
     double time_branch_min_spread = 0.1;
     bool conflicts = true;
@@ -238,6 +243,8 @@ public:
         const MipModel& P = P_;
         if (std::isfinite(o.cutoff)) inc_obj_ = o.cutoff;
         log("presolved: " + summary(P), true);
+        if (const char* dump = std::getenv("FEDMIP_DUMP_PRESOLVED"); dump && !o.sub_mip && opt_.restart_depth == 0)
+            write_mps(P, dump);
         if (P.n == 0) {
             inc_.clear(), inc_obj_ = P.offset, have_inc_ = true;
             return result("optimal", true, inc_obj_);
@@ -268,6 +275,15 @@ public:
             Timed t(*this, "feasibility_jump");
             feasibility_jump(nullptr, 0, 0.0);
         }
+        // the bound from the column bounds alone (0 on a feasibility problem):
+        // reported when the root LP does not finish, and enough with an incumbent on it
+        double trivial = P.offset;
+        for (int j = 0; j < P.n; ++j)
+            if (P.c[j] != 0.0) trivial += P.c[j] > 0 ? P.c[j] * root_lb_[j] : P.c[j] * root_ub_[j];
+        if (!std::isfinite(trivial)) trivial = -INFINITY;
+        else trivial = round_bound(trivial);
+        // (inc_obj_ alone can be a sub-MIP's cutoff, with no point)
+        if (have_inc_ && gap_closed(trivial)) return result("optimal", true, trivial);
         int st;
         {
             Timed t(*this, "root_lp");
@@ -280,7 +296,7 @@ public:
         // an incumbent found before the root LP (Feasibility Jump) survives
         // a root LP that did not finish (results/mip_bench/analysis_2026-11-27.md:
         // validated incumbents were dropped on root-LP timeouts)
-        if (st != LP_OPTIMAL && past_deadline()) return result("time_limit", have_inc_, -INFINITY);
+        if (st != LP_OPTIMAL && past_deadline()) return result("time_limit", have_inc_, trivial);
         if (st == LP_INFEASIBLE) return result("infeasible", false, INFINITY);
         if (st == LP_UNBOUNDED) return result("unbounded", false, -INFINITY);
         if (st != LP_OPTIMAL) return result("error", have_inc_, -INFINITY);   // numerical: keep what was found
@@ -333,6 +349,7 @@ private:
     bool have_rc_ = false, rc_closed_ = false;
     long long fixed_before_rc_ = 0;
     double rins_inc_ = INFINITY;
+    bool fj_jump_ran_ = false;
     CutPool pool_;                 // the root's and the tree's: a cut is added once
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
@@ -600,6 +617,24 @@ private:
 
     void feasibility_jump(const std::vector<double>* x0, unsigned long long seed, double obj_weight) {
         const MipModel& P = P_;
+        if (opt_.fj_engine == 1) {
+            // once, from the incumbent or the bounds (HiGHS: before the root LP)
+            if (fj_jump_ran_) return;
+            fj_jump_ran_ = true;
+            std::vector<double> y;
+            const auto dl = std::min(deadline_, Clock::now() + dur(0.1 * opt_.time_limit));
+            const auto t0 = Clock::now();
+            const bool got = fjump::run_feasibility_jump(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
+                                            P.row_hi.data(), root_lb_.data(), root_ub_.data(), P.integer.data(),
+                                            P.c.data(), have_inc_ ? inc_.data() : nullptr, opt_.feas_tol, dl, y,
+                                            (int)seed);
+            if (std::getenv("FEDMIP_HEUR_TRACE"))
+                std::fprintf(stderr, "fj_jump found %d feasible %d (%.2fs)\n", (int)got,
+                             got ? (int)P.feasible(y.data(), 1e-6, 1e-6) : 0,
+                             std::chrono::duration<double>(Clock::now() - t0).count());
+            if (got && P.feasible(y.data(), 1e-6, 1e-6)) try_solution(y, "feasibility_jump");
+            return;
+        }
         const long long work = std::min(opt_.fj_work, 100LL * std::max(1, P.nnz()));
         FeasibilityJump fj(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(), P.row_hi.data(),
                            root_lb_.data(), root_ub_.data(), P.integer.data(), P.c.data());
