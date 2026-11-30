@@ -33,7 +33,8 @@ namespace fedmip {
 
 using Clock = std::chrono::steady_clock;
 
-enum LpStatus { LP_OPTIMAL = 0, LP_INFEASIBLE = 1, LP_UNBOUNDED = 2, LP_ITERATION_LIMIT = 3, LP_NUMERICAL = 5 };
+// LP_CUTOFF: the dual proved the value above set_objective_limit's limit and stopped
+enum LpStatus { LP_OPTIMAL = 0, LP_INFEASIBLE = 1, LP_UNBOUNDED = 2, LP_ITERATION_LIMIT = 3, LP_NUMERICAL = 5, LP_CUTOFF = 6 };
 
 struct LpState {
     std::vector<char> status;   // per fedlp variable (logicals first)
@@ -240,6 +241,9 @@ public:
     long long rebuilds() const { return rebuilds_; }
 
     double objective() const { return S_.objective() + offset_; }
+    // the next solves stop (LP_CUTOFF) once their value provably passes v
+    // (the model's objective, offset included); infinite: no limit
+    void set_objective_limit(double v) { S_.options().objective_limit = std::isfinite(v) ? v - offset_ : 1e300; }
     void x(std::vector<double>& out) const {
         out.resize(n_);
         for (int j = 0; j < n_; ++j) out[j] = S_.value(j) - (neg_[j] >= 0 ? S_.value(neg_[j]) : 0.0);

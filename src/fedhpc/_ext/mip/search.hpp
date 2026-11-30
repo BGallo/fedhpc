@@ -55,7 +55,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio)                                 \
     X(long long, strong_budget_start) X(double, plunge_gap) X(long long, max_stored_bases)              \
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
-    X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
+    X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
     X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive)
 
@@ -85,6 +85,7 @@ struct SearchOptions {
     // reduced-cost fixing from every node LP, for its subtree (integer
     // columns; an incumbent needed). Off: mixed A/B (general_v9, k50_v14)
     bool node_rc_fixing = false;
+    bool node_objective_limit = true;   // node LPs stop at the cutoff (LP_CUTOFF)
     bool restart = true;
     double restart_min_fixed = 0.3;
     long long restart_tree_nodes = 500;
@@ -129,6 +130,7 @@ inline bool set_option(SearchOptions& o, const std::string& name, double v) {
 struct SearchStats {
     long long nodes = 0, pruned_nodes = 0, infeasible_nodes = 0, strong_branches = 0;
     long long strong_iterations = 0, dive_iterations = 0, lp_failures = 0;
+    long long lp_cutoffs = 0;   // node LPs the dual stopped at the cutoff
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
     long long time_branches = 0;
@@ -710,6 +712,9 @@ private:
             sync_lp(prop_, lp());
             if (!warm && node.basis) lp().set_state(*node.basis);
             int st;
+            // the dual stops once the node's LP value provably passes the
+            // cutoff (HiGHS's objective bound): the node is pruned either way
+            if (opt_.node_objective_limit) lp().set_objective_limit(cutoff());
             {
                 Timer t(*this, "node_lp");
                 static const bool trace = std::getenv("FEDMIP_NODE_TRACE") != nullptr;
@@ -719,12 +724,19 @@ private:
                     std::fprintf(stderr, "node %lld depth %d warm %d basis %d st %d its %lld dual %lld\n", nodes, node.depth,
                                  (int)warm, (int)(bool)node.basis, st, lp().iterations() - i0, lp().dual_iterations() - d0);
             }
+            if (st == LP_CUTOFF) {
+                lp().set_objective_limit(INFINITY);
+                ++stats_.pruned_nodes, ++stats_.lp_cutoffs;
+                continue;
+            }
             if (st != LP_OPTIMAL && st != LP_INFEASIBLE && past_deadline()) {
+                lp().set_objective_limit(INFINITY);
                 push(std::move(node));   // still open: its bound stands
                 status = "time_limit";
                 break;
             }
             if (st != LP_OPTIMAL && st != LP_INFEASIBLE) {
+                lp().set_objective_limit(INFINITY);
                 lp().crash();
                 Timer t(*this, "node_lp");
                 st = lp().solve(0, deadline_);
@@ -734,6 +746,7 @@ private:
                     break;
                 }
             }
+            lp().set_objective_limit(INFINITY);
             if (st == LP_INFEASIBLE) {
                 ++stats_.infeasible_nodes;
                 continue;

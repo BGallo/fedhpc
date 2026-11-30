@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -143,6 +143,9 @@ struct SolverOptions {
     double log_interval = 5.0;
     bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
     bool lurking_bounds = true;   // reduced-cost fixing from every root LP (record_lurking)
+    // node LPs stop once their value provably passes the cutoff (fedlp's
+    // objective_limit, HiGHS's objective bound) instead of solving to optimality
+    bool node_objective_limit = true;
     // the GMI rows' least fractionality. HiGHS's tableau separator takes 1e-3
     // (1000 feastol); at 0.01 neos17's root, all at 0.002, gives no Gomory cut,
     // but 1e-3 lost MIPLIB v24 (28 vs 29 solved, 22 vs 25 better objectives)
@@ -1261,6 +1264,7 @@ private:
         so.max_stored_bases = o.max_stored_bases, so.conflicts = o.conflicts;
         so.conflict_max_depth = o.conflict_max_depth, so.conflict_max_size = o.conflict_max_size;
         so.conflict_batch = o.conflict_batch, so.rc_fixing = o.rc_fixing, so.node_rc_fixing = o.node_rc_fixing;
+        so.node_objective_limit = o.node_objective_limit;
         so.restart = o.restart, so.restart_min_fixed = o.restart_min_fixed, so.restart_tree_nodes = o.restart_tree_nodes;
         so.verbose = o.verbose && !o.sub_mip, so.log_interval = o.log_interval;
         so.iterations0 = lp_->iterations(), so.time_branch_min_spread = o.time_branch_min_spread;
@@ -1382,7 +1386,7 @@ private:
         add("nodes", es.nodes), add("pruned_nodes", es.pruned_nodes), add("infeasible_nodes", es.infeasible_nodes);
         add("strong_branches", es.strong_branches), add("strong_iterations", es.strong_iterations);
         add("dive_iterations", es.dive_iterations), add("lp_failures", es.lp_failures);
-        add("conflict_rows", es.conflict_rows), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
+        add("conflict_rows", es.conflict_rows), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
         add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period);
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;

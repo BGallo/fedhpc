@@ -116,7 +116,9 @@ struct ScopeTimer {
 #define FEDLP_LAP(field) (void)0
 #endif
 
-enum class Status : int { Optimal = 0, Infeasible = 1, Unbounded = 2, IterationLimit = 3, Numerical = 5 };
+// ObjectiveLimit: the dual proved the LP's value above opt.objective_limit
+// (a rigorous bound on the true costs) and stopped there
+enum class Status : int { Optimal = 0, Infeasible = 1, Unbounded = 2, IterationLimit = 3, Numerical = 5, ObjectiveLimit = 6 };
 
 struct Options {
     double primal_tol = 1e-9;    // primal feasibility
@@ -135,6 +137,11 @@ struct Options {
     // wall-clock seconds per solve (checked every 64 iterations); a solve
     // past it returns ITERATION_LIMIT like one past max_iter
     double time_limit = 1e100;
+    // The dual simplex stops (Status::ObjectiveLimit) once a bound on the LP's
+    // value with the true costs passes this (HiGHS's objective bound): a MIP
+    // node above its cutoff needs no optimal basis. Checked every 8 dual
+    // pivots when the perturbed objective has passed it.
+    double objective_limit = 1e300;
     // Sifting: pivots work on the basic columns plus a working set of
     // candidate nonbasic columns; the rest stay frozen at their bounds until
     // a pricing pass with the current duals admits them. The working set is
@@ -368,6 +375,7 @@ private:
     std::vector<char> st_;
     std::vector<int> pos_;
     std::vector<double> x_, d_, w_, pl_, pu_;
+    std::vector<double> cshift_;   // the dual's cost perturbation per column (0 outside dual_phase)
     // per basis position / row
     std::vector<int> head_;
     std::vector<double> xb_, y_;
@@ -1706,11 +1714,13 @@ private:
             saved.push_back({j, c});
             const double sh = sj == AT_LB ? dl : -dl;
             M_.set_obj(j, c + sh);
+            if ((int)cshift_.size() != n) cshift_.assign(n, 0.0);
+            cshift_[j] = sh;
             d_[j] += sh;   // nonbasic: y is unchanged
         }
         Status st = dual_phase_core();
         stats_.dual_status = (int)st;
-        for (auto [j, c] : saved) M_.set_obj(j, c);
+        for (auto [j, c] : saved) M_.set_obj(j, c), cshift_[j] = 0.0;
         compute_y(), compute_d();
         cand_valid_ = false, next_valid_ = false;
         return st;
@@ -1813,6 +1823,34 @@ private:
         }
     }
 
+    // A lower bound on the LP's value with the true costs from the current
+    // basis, valid whatever the dual feasibility: c'x + sum_j [min over the
+    // model bounds of d_j t - d_j x_j], d the true reduced costs (the
+    // maintained ones less the perturbation). -inf when a column with a
+    // nonzero true reduced cost lacks the bound it would need.
+    double objective_bound() const {
+        const int n = M_.cols();
+        const bool sh = (int)cshift_.size() == n;
+        double v = 0.0;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            const double s = sh ? cshift_[j] : 0.0, xj = value(j);
+            v += (M_.obj(j) - s) * xj;
+            const double dt = (st_[j] == BASIC ? 0.0 : d_[j]) - s;
+            if (dt == 0.0) continue;
+            const double bd = dt > 0 ? M_.lb(j) : M_.ub(j);
+            if (!std::isfinite(bd)) return -kInf;
+            v += dt * (bd - xj);
+        }
+        return v;
+    }
+    bool past_objective_limit() const {
+        if (!(opt.objective_limit < 1e299)) return false;
+        if (objective() < opt.objective_limit) return false;   // the perturbed value: a cheap trigger
+        const double b = objective_bound();
+        return b > opt.objective_limit + 1e-9 * (1.0 + std::fabs(opt.objective_limit));
+    }
+
     Status dual_phase_core() {
         const int m = M_.rows(), n = M_.cols();
         const bool ws = dual_ws();
@@ -1846,8 +1884,10 @@ private:
         std::vector<char> inz(n, 0);
         ++stats_.dual_solves;
         cand_valid_ = false;
+        if (past_objective_limit()) return Status::ObjectiveLimit;
         while (true) {
             if (out_of_budget()) return Status::IterationLimit;
+            if ((stats_.dual_iterations & 7) == 7 && past_objective_limit()) return Status::ObjectiveLimit;
             FEDLP_LAP_START;
             // leaving row: the largest violation^2 / beta_i (dual steepest
             // edge, beta_i ~ |e_i' B^-1|^2) or the largest violation
@@ -2346,6 +2386,7 @@ private:
             if (!df && try_flip) df = flip_to_dual_feasible();
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
+                if (s == Status::ObjectiveLimit) return s;
                 stats_.post_dual_infeas = infeasibility();
                 if (s == Status::Infeasible) {
                     if (certified_infeasible()) return s;

@@ -39,7 +39,7 @@ namespace fedlp {
     X(double, primal_tol) X(double, feas_accept) X(double, dual_tol) X(double, pivot_tol)         \
     X(double, perturb) X(int, degenerate_trigger) X(int, refactor_interval)                       \
     X(long long, max_iter) X(long long, phase1_limit) X(int, dse_exact_max_rows)                  \
-    X(double, time_limit) X(bool, sifting) X(int, partial_min_cols) X(int, mp_min_cols)           \
+    X(double, time_limit) X(double, objective_limit) X(bool, sifting) X(int, partial_min_cols) X(int, mp_min_cols)           \
     X(int, mp_candidates) X(int, mp_max_minor) X(int, threads) X(long long, parallel_min_nnz)     \
     X(bool, dual) X(int, dual_pricing) X(bool, dual_flip) X(int, dual_flip_min_rows)              \
     X(bool, dual_sift) X(int, dual_row_copy_min_rows) X(bool, bfrt) X(bool, dse_exact)            \

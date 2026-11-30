@@ -55,6 +55,7 @@ VARIANTS = {
     "root_perturb_highs": {"root_dual_perturb_mode": 1},
     "no_lurking_bounds": {"lurking_bounds": False},
     "no_root_recut": {"root_recut": False},
+    "no_node_objective_limit": {"node_objective_limit": False},
     "gomory_frac_001": {"gomory_min_frac": 0.001},
     "rins_after_rens": {"rins_before_rens": False},
     "eager_tree_restart": {"restart_min_fixed": 0.1, "restart_tree_nodes": 10**9},
