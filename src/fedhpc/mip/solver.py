@@ -184,6 +184,7 @@ class MipOptions:
     rc_fixing: bool = True
     lurking_bounds: bool = True           # reduced-cost fixing from every root LP, not only the last (HiGHS)
     root_recut: bool = True               # a second root cut loop after the root heuristics fixed columns
+    gomory_min_frac: float = 0.001        # least fractionality of a Gomory row (HiGHS: 1e-3)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s
     # against 56 s, mik-250-20-75-4 gap 1.1e-3 against 6.0e-3, but gen-ip002,
     # gen-ip054 and mas74 end with larger gaps; Kramer N = 50 neutral

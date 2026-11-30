@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(bool, rc_fixing) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -143,6 +143,9 @@ struct SolverOptions {
     double log_interval = 5.0;
     bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
     bool lurking_bounds = true;   // reduced-cost fixing from every root LP (record_lurking)
+    // the GMI rows' least fractionality (HiGHS's tableau separator: 1000 feastol
+    // = 1e-3; at 0.01 neos17's root, all at 0.002, gave no Gomory cut at all)
+    double gomory_min_frac = 0.001;
     bool root_recut = true;       // another root cut loop over the domain the root heuristics fixed
     double restart_min_fixed = 0.3;
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
@@ -915,6 +918,7 @@ private:
         LpRelaxation& lp = *lp_;
         const SolverOptions& o = opt_;
         CutParams par;
+        par.gomory_min_frac = o.gomory_min_frac;
         CutPool& pool = pool_;
         int stall = 0;
         double best = root_obj;
