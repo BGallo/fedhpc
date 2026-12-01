@@ -11,7 +11,8 @@
 // empty (infeasible, or an optimal value past the cutoff) tells the node to
 // tighten that bound instead of branching. Only optimal or infeasible
 // strong-branch children prune: fedlp's objective at an iteration limit is
-// no proven bound.
+// no proven bound. Children solve under the cutoff as objective limit: one
+// stopped there (LP_CUTOFF) is empty too, its gain at least cutoff - obj.
 #pragma once
 
 #include <algorithm>
@@ -86,13 +87,20 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         return dec;
     }
     const LpState basis = lp.state();
+    // children stop once their value provably passes the cutoff (LP_CUTOFF:
+    // a proven bound, so the child is empty); the limit goes on every return
+    struct LimitGuard {
+        LpRelaxation& lp;
+        ~LimitGuard() { lp.set_objective_limit(INFINITY); }
+    } guard{lp};
+    if (std::isfinite(cutoff)) lp.set_objective_limit(cutoff);
     int best_k = order[0], no_better = 0;
     double best_s = -1.0;
     for (int k : to_test) {
         const int j = cands[k];
         const double v = x[j];
         double gains[2];
-        bool exact[2];
+        bool exact[2], cut[2] = {false, false};
         for (int up = 0; up < 2; ++up) {
             const double cl = up ? std::ceil(v) : lb[j], cu = up ? ub[j] : std::floor(v);
             if (cl > cu) {
@@ -109,6 +117,8 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 gains[up] = INFINITY, exact[up] = true;
             } else if (st == LP_OPTIMAL) {
                 gains[up] = std::max(lp.objective() - obj, 0.0), exact[up] = true;
+            } else if (st == LP_CUTOFF) {
+                gains[up] = std::max(cutoff - obj, 0.0), exact[up] = true, cut[up] = true;   // at least this
             } else {
                 const double o = lp.objective();
                 gains[up] = std::isfinite(o) ? std::max(o - obj, 0.0) : 0.0, exact[up] = false;
@@ -120,7 +130,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         if (std::isfinite(gains[0])) pc.update(j, false, gains[0], fj);
         if (std::isfinite(gains[1])) pc.update(j, true, gains[1], 1 - fj);
         bool dead[2];
-        for (int d = 0; d < 2; ++d) dead[d] = exact[d] && (!std::isfinite(gains[d]) || obj + gains[d] >= cutoff);
+        for (int d = 0; d < 2; ++d) dead[d] = cut[d] || (exact[d] && (!std::isfinite(gains[d]) || obj + gains[d] >= cutoff));
         if (dead[0] || dead[1]) {
             dec.var = j, dec.value = v, dec.fix_down = dead[0], dec.fix_up = dead[1];
             return dec;

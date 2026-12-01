@@ -621,3 +621,7 @@ fedlp had no objective limit: node LPs ran to optimality and were pruned after.
 - Next: strong branching's child LPs with the limit too.
 - scripts/mip_compare.py: solved / feasible / geomean per solver, and each variant against the
   newest fedmip_vNN of a results file.
+- Strong branching's children solve under the cutoff as objective limit too (branching.hpp:
+  LP_CUTOFF marks the child empty, its gain at least cutoff - obj for the pseudocosts). MIPLIB
+  v26: 29 vs 29 solved (+nw04, -h80x6320d), 26 vs 18 better objectives; Kramer kr_v43 25/36,
+  mean gap 5.0e-4 vs 5.6e-4.
