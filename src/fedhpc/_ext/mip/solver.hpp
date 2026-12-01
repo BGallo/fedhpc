@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(double, sched_proof_gap) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -146,6 +146,9 @@ struct SolverOptions {
     // node LPs stop once their value provably passes the cutoff (fedlp's
     // objective_limit, HiGHS's objective bound) instead of solving to optimality
     bool node_objective_limit = true;
+    // on a schedule, an incumbent this close to the root bound (relative) skips
+    // the root dive and RENS (proof first)
+    double sched_proof_gap = 0.01;
     // the GMI rows' least fractionality. HiGHS's tableau separator takes 1e-3
     // (1000 feastol); at 0.01 neos17's root, all at 0.002, gives no Gomory cut,
     // but 1e-3 lost MIPLIB v24 (28 vs 29 solved, 22 vs 25 better objectives)
@@ -1087,7 +1090,14 @@ private:
         poll();
         DiveOptions dop;
         dop.max_depth = 400, dop.iteration_limit = 2000;
-        {
+        // proof first (lpfirst's quick proof): on a schedule whose incumbent is
+        // already within sched_proof_gap of the root bound, the dive and RENS
+        // are skipped for the restart and the tree (AF_N50_M2_R4: 17 s of them
+        // at a 0.9 % gap; without RENS it proves at 117 s, with it not in 120)
+        const bool proof_first = sched_ && o.sched_proof_gap > 0 && have_inc_ &&
+                                 inc_obj_ - root_obj <= o.sched_proof_gap * std::max(1.0, std::fabs(inc_obj_));
+        if (proof_first) ++stats_.ints["sched_proof_first"];
+        if (!proof_first) {
             Timed t(*this, "root_dive");
             // within 5 % of the limit, as the nearest-rounding dive below
             // (with the root heuristics' 30 % it took 25 s of AF_N50_M2_R4's
@@ -1109,7 +1119,7 @@ private:
         if (gap_closed(root_obj)) return;
         const bool rins_first = o.rins_before_rens && have_inc_;
         if (rins_first) rins(x, root_lb_, root_ub_);
-        if (o.rens && !o.sub_mip) {
+        if (o.rens && !o.sub_mip && !proof_first) {
             // rens_rounded: HiGHS's RENS - a target share of the open
             // integers fixed by rounding (least fractional first, each
             // propagated), lowered after a sub-MIP that found nothing

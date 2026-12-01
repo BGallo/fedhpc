@@ -625,3 +625,16 @@ fedlp had no objective limit: node LPs ran to optimality and were pruned after.
   LP_CUTOFF marks the child empty, its gain at least cutoff - obj for the pseudocosts). MIPLIB
   v26: 29 vs 29 solved (+nw04, -h80x6320d), 26 vs 18 better objectives; Kramer kr_v43 25/36,
   mean gap 5.0e-4 vs 5.6e-4.
+
+## Round 22 (2026-12-01): proof first on schedules
+
+Arc-flow reductions (normal patterns, the compressed graph, R1-R3) live in formulations.py /
+_graph.cpp at model build; the Kramer AF MPS already carries the normal-pattern graph. lpfirst's
+job aggregation does not apply: no two Kramer jobs have the same arcs and costs (checked on the
+AF MPS). Cheaper strong branching (3 candidates, reliability 2, budget 0.1, 25-50 pivot caps)
+only weakened AF_N50_M2_R4's bound.
+- `sched_proof_gap` (0.01): on a detected schedule whose incumbent is within 1 % of the root
+  bound, the root dive and RENS are skipped for the restart and the tree (lpfirst's quick
+  proof). AF_N50_M2_R4 alone: optimal at 118.5 s (was 155925 / 155889 at 120 s; the dive and
+  RENS took 17 s). Kramer kr_v44: 25/36, 15.4 s vs 15.9 s (TI_N50_M2_R0 95 vs 112 s); MIPLIB
+  v27 29 / 170, unchanged.

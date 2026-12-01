@@ -184,6 +184,7 @@ class MipOptions:
     rc_fixing: bool = True
     lurking_bounds: bool = True           # reduced-cost fixing from every root LP, not only the last (HiGHS)
     node_objective_limit: bool = True     # node LPs stop at the cutoff instead of solving to optimality (HiGHS)
+    sched_proof_gap: float = 0.01         # schedules: incumbent this close to the root bound skips dive and RENS
     root_recut: bool = True               # a second root cut loop after the root heuristics fixed columns
     gomory_min_frac: float = 0.01         # least fractionality of a Gomory row (HiGHS's 1e-3 lost MIPLIB v24)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s
