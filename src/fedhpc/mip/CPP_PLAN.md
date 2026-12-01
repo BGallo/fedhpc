@@ -682,3 +682,7 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   Kramer kr_v49 25/36, 16.1 s vs v46 14.7 s (kr_v48 at the looser budgets: 24/36, 17.8 s).
 - Not yet: HiGHS's predictive bound analysis (domination), the aggregator one substitution at a
   time (chained ones take a round each here), Gurobi's own reductions (cryptanalysiskb128*).
+- Build flags: the extension builds -O3 -DNDEBUG -flto=auto (Release + pybind11), generic x86-64.
+  A local -march=x86-64-v3 build (SKBUILD_CMAKE_ARGS): MIPLIB v33 29 vs 29 solved, 10 vs 5 faster,
+  50 vs 51 better objectives; Kramer kr_v50 24/36 at 16.3 s vs 25 at 16.1 s. Not worth a
+  non-portable wheel: defaults kept.
