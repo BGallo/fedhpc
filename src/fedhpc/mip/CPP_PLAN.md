@@ -686,3 +686,8 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   A local -march=x86-64-v3 build (SKBUILD_CMAKE_ARGS): MIPLIB v33 29 vs 29 solved, 10 vs 5 faster,
   50 vs 51 better objectives; Kramer kr_v50 24/36 at 16.3 s vs 25 at 16.1 s. Not worth a
   non-portable wheel: defaults kept.
+- scripts/root_bound_compare.py on the 41 instances HiGHS solves and fedmip does not (v32):
+  root gap to the optimum (node limit 1; fedmip restarts off, HiGHS's root restarts on) is
+  larger here on 24, similar on 12, smaller on none (5 no fedmip bound). HiGHS closes 8 at the
+  root (comp07-2idx, neos-860300, neos-3216931-puriri, piperout-08, physiciansched6-2,
+  neos-4413714-turia, hypothyroid-k1, drayage-25-23). The root (cuts, root restarts) is the lever.
