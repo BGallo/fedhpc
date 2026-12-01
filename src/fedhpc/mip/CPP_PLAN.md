@@ -691,3 +691,20 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   larger here on 24, similar on 12, smaller on none (5 no fedmip bound). HiGHS closes 8 at the
   root (comp07-2idx, neos-860300, neos-3216931-puriri, piperout-08, physiciansched6-2,
   neos-4413714-turia, hypothyroid-k1, drayage-25-23). The root (cuts, root restarts) is the lever.
+
+## Round 24 (2026-12-01): why comp07-2idx's root stays at 0 (HiGHS proves 6 there)
+
+- FEDMIP_CUT_TRACE=1 prints each cut round's LP re-solve (status, pivots, time);
+  FEDMIP_DUMP_CUTLP=path writes the LP of a failed re-solve (presolved model + cut rows, root
+  domain) as MPS. Every cut round there was reverted: the re-solve ran out of the round budget.
+- The LP itself: its round-3 cut LP (17143 rows) takes 38604 dual pivots cold (20 s; 186 of 353
+  refactorisations for stability) where HiGHS takes 3578 (0.8 s). bfrt off: 5218 (1.4 s);
+  dual_perturb_mode=1 (HiGHS's perturbation size): 4453 (1.2 s, no stability refactors). Our
+  dual stalls on these degenerate LPs with the default perturbation; pivot_tol and perturb=0
+  change nothing.
+- Root-only mode 1 gets one more round (4, 153 cuts) and stalls in the next; a warm re-solve
+  capped at 3x the root LP's pivots and then a cold one (`cut_resolve_cold`, LpRelaxation::
+  invalidate_basis) never fired there - the round's time was gone first. Off.
+- Skipping BFRT flips at zero-step breakpoints: worse (the re-solve's objective ran to 980). Reverted.
+- Next: the dual's degeneracy handling itself (HiGHS's perturbation is per column at the dual's
+  start incl. basics, and it cleans up with the primal); measure on the dumped LPs.

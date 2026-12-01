@@ -397,6 +397,8 @@ public:
     bool crossover_skipped_ = false;
     double crossover_face_seconds_ = 0.0;
     void reset_stats() { S_->reset_stats(); }
+    // the next solve starts from fedlp's own crash basis (as a fresh model does)
+    void invalidate_basis() { S_->invalidate_basis(); }
     Options& options() { return opt_; }
     const Options& options() const { return opt_; }
 

@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -149,6 +149,7 @@ struct SolverOptions {
     // on a schedule, an incumbent this close to the root bound (relative) skips
     // the root dive and RENS (proof first)
     double sched_proof_gap = 0.01;
+    bool cut_resolve_cold = false;   // a cut round's stalled warm re-solve restarts cold (fedlp's crash basis); off: the round budget ran out first on comp07-2idx
     // the dual's cost perturbation in every LP of a schedule (-1: lp_options').
     // HiGHS's size (fedlp mode 1) on Kramer: node LPs of AF_N100_M5_R0 stalled
     // 7-23 k pivots after one bound change; kr_v45 14.7 vs 15.4 s, AF_N50_M2_R4
@@ -334,6 +335,7 @@ public:
         if (st == LP_UNBOUNDED) return result("unbounded", false, -INFINITY);
         if (st != LP_OPTIMAL) return result("error", have_inc_, -INFINITY);   // numerical: keep what was found
         double root_obj = round_bound(lp_->objective());
+        root_lp_pivots_ = lp_->iterations();
         stats_.reals["root_bound_no_cuts"] = P.reported(root_obj);
         record_lurking();
         {
@@ -444,6 +446,7 @@ private:
     double rins_inc_ = INFINITY;
     bool fj_jump_ran_ = false;
     bool sched_lp_ = false;   // the LPs run with sched_dual_perturb_mode
+    long long root_lp_pivots_ = 0;   // the cold root LP's pivots (cut re-solves' cap)
     CutPool pool_;                 // the root's and the tree's: a cut is added once
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
@@ -1022,7 +1025,38 @@ private:
             // 60 s of 60 in one cut-loop re-solve, the dual stalling and the
             // primal from the slack basis after it)
             const auto lp_deadline = std::min(deadline_, Clock::now() + dur(std::max(budget, 1.0)));
-            int st = lp.solve(0, lp_deadline);
+            const long long it0 = lp.iterations();
+            const auto ts = Clock::now();
+            // the warm re-solve within 3x the cold root LP's pivots (at least 5000);
+            // past it, a crash basis and the rest of the budget cold: comp07-2idx's
+            // first cut round stalled past 40 k warm pivots where the same LP takes
+            // 4.6 k cold (1.3 s), so every round was reverted and the bound stayed 0
+            const long long cap = o.cut_resolve_cold ? std::max(5000LL, 3 * root_lp_pivots_) : 0;
+            int st = lp.solve(cap, lp_deadline);
+            if (cap > 0 && st == LP_ITERATION_LIMIT && Clock::now() < lp_deadline) {
+                ++stats_.ints["cut_resolves_cold"];
+                lp.invalidate_basis();
+                st = lp.solve(0, lp_deadline);
+            }
+            if (const char* dump = std::getenv("FEDMIP_DUMP_CUTLP"); dump && st != LP_OPTIMAL && !o.sub_mip) {
+                // the presolved model plus this LP's cut rows over the root domain, as MPS
+                MipModel D = P;
+                D.lb = root_lb_, D.ub = root_ub_;
+                for (int r = lp.rows() - lp.cut_count(); r < lp.rows(); ++r) {
+                    const LpRow& c = lp.cut_row(r);
+                    for (size_t t = 0; t < c.cols.size(); ++t) D.col.push_back(c.cols[t]), D.val.push_back(c.coef[t]);
+                    D.rstart.push_back((int)D.col.size());
+                    D.row_lo.push_back(c.lo), D.row_hi.push_back(c.hi);
+                    ++D.m;
+                }
+                D.canonicalize();
+                D.finish();
+                write_mps(D, dump);
+            }
+            if (std::getenv("FEDMIP_CUT_TRACE"))
+                std::fprintf(stderr, "cut round %d: %zu cuts, LP status %d, %lld pivots (dual %lld), %.2fs, obj %.6g\n", rnd + 1,
+                             sel.size(), st, lp.iterations() - it0, lp.dual_iterations(),
+                             std::chrono::duration<double>(Clock::now() - ts).count(), lp.objective());
             if (st != LP_OPTIMAL) {
                 // this round's cuts out, the previous LP and basis back
                 std::vector<int> fresh;

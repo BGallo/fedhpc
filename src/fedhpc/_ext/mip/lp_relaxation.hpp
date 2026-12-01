@@ -389,6 +389,8 @@ public:
 
     // fedlp's crash (an unusable basis: every variable at its lower bound)
     void crash() { S_.set_basis(std::vector<char>(S_.rows() + S_.cols(), 1)); }
+    // fedlp's crash basis at the next solve (a fresh LP's start, not the slack basis)
+    void invalidate_basis() { S_.invalidate_basis(); }
     // the rows' logicals basic; a reformulated block's slacks in place of
     // its differenced rows' logicals (lower bidiagonal, so nonsingular)
     void slack_basis() {
