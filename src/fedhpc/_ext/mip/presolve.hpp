@@ -96,7 +96,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -118,7 +118,7 @@ struct PresolveOptions {
     bool tighten_coefficients = true, parallel_rows = true, doubletons = true, free_singletons = true;
     bool aggregate = true;   // implied-free continuous columns in a few rows (aggregate())
     bool probing = true;
-    long long probe_budget = 2000000;   // propagator entry visits
+    long long probe_budget = 200000000;   // propagator entry visits (30n20b8: 2e6 probed 59 binaries, 2e8 fixes 3241)
     bool probe_substitute = true;       // binaries probing ties together substituted out
     bool parallel_cols = true;          // identical columns of equal cost merged
     bool enumerate = true;              // enumeration of short binary rows
@@ -126,6 +126,20 @@ struct PresolveOptions {
     // clique merging; ns1116954: 5875 rows dropped, FJ finds the zero-cost point)
     bool clique_merge = true;
     double clique_seconds = 2.0;        // its time (ns1760995, 506k rows: unbounded before)
+    // binaries dominated by another (covering rows): fixed to 0 (fast0507,
+    // set covering: 36.7 k of 63 k columns; HiGHS keeps 26.1 k, Gurobi 22.7 k)
+    bool dominated_cols = true;
+    bool dual_fix_probing = true;        // dual fixing inside each probe branch (probe())
+    double dual_fix_seconds = 0.25;      // its time (TI_N100_M10_R4: 9 s for nothing uncapped; Kramer kr_v48 paid ~1 s a model at 1 s)
+    // Gamrath et al.'s dominated columns (HiGHS HPresolveDominatedCols): any
+    // types, rows of any sense; neos-2987310-joes: HiGHS fixes 9450, which
+    // turns its z = x + y rows into doubleton equations
+    bool dominated_general = true;
+    // the aggregator's time over all rounds: a batch keeps substitutions apart,
+    // so chained ones come a few a round (neos-2746589-doon: 200 rounds, 10.7 s)
+    double aggregate_seconds = 2.0;
+    // the whole presolve's time: no new round past it (the solver gives 10 % of its limit)
+    double max_seconds = 1e30;
     int enum_max_rows = 20000, enum_max_fails = 50;   // rows tried per call; consecutive rows finding nothing
     long long enum_budget = 2000000000;   // propagator entry visits per call
     double enum_seconds = 10.0;         // enumeration time over all calls (ex9 needs 4.4 s; the solver caps it at 15 % of its limit)
@@ -176,10 +190,13 @@ public:
 
     PresolveResult run() {
         const auto t0 = Clock::now();
-        bool probed_once = false, merged_once = false;
+        t_start_ = t0;
+        bool probed_once = false, merged_once = false, dominated_once = false;
+        int general_dom_calls = 0;
         int enum_calls = 0;
         std::string status = "reduced";
         for (int rnd = 0; rnd < o_.max_rounds && status == "reduced"; ++rnd) {
+            if (rnd > 0 && std::chrono::duration<double>(Clock::now() - t0).count() > o_.max_seconds) break;
             st_.rounds = rnd + 1;
             bool changed = false;
             build_cur();
@@ -354,8 +371,10 @@ public:
             }
             // --- 9b. implied-free continuous columns in a few rows,
             //         substituted out through an equality (aggregation)
-            if (o_.aggregate && !changed) {
+            if (o_.aggregate && !changed && agg_seconds_ < o_.aggregate_seconds) {
+                const auto ta = Clock::now();
                 const long long k = aggregate();
+                agg_seconds_ += std::chrono::duration<double>(Clock::now() - ta).count();
                 if (k < 0) {
                     status = "infeasible";
                     break;
@@ -382,6 +401,19 @@ public:
                     break;
                 }
                 if (r) changed = true;
+            }
+            // --- 10d. dominated binary columns, once the rest has settled
+            if (o_.dominated_cols && !changed && !dominated_once) {
+                dominated_once = true;
+                const long long k = dominated_columns();
+                if (k) st_.dominated_cols += k, changed = true;
+            }
+            // --- 10e. dominated columns in general (a few calls: each fixing
+            //          makes rows shorter, and doubletons follow)
+            if (o_.dominated_general && !changed && general_dom_calls < 3) {
+                ++general_dom_calls;
+                const long long k = dominated_columns_general();
+                if (k) st_.dominated_general += k, changed = true;
             }
             // --- 10c. clique merging, once, after probing (HiGHS: finaliseProbing)
             if (o_.clique_merge && !changed && probed_once && !merged_once) {
@@ -667,51 +699,96 @@ private:
         for (int i = 0; i < m_; ++i)
             if (row_alive_[i])
                 for (const Entry& e : cur_[i]) rows_of[e.first].push_back({i, e.second});
-        std::vector<char> dirty(m_, 0), pinned(n_, 0), is_sub(n_, 0);
+        // row activity bounds (finite part, count of infinite terms)
+        std::vector<double> amn(m_, 0.0), amx(m_, 0.0);
+        std::vector<int> nmn(m_, 0), nmx(m_, 0);
+        for (int i = 0; i < m_; ++i) {
+            if (!row_alive_[i]) continue;
+            for (const Entry& e : cur_[i]) {
+                const double a = e.second, l = lb_[e.first], u = ub_[e.first];
+                const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
+                if (std::isfinite(bmin)) amn[i] += a * bmin; else ++nmn[i];
+                if (std::isfinite(bmax)) amx[i] += a * bmax; else ++nmx[i];
+            }
+        }
+        // x_j's end (upper or lower) implied by one of its rows, the others at their bounds
+        auto implied = [&](int j, bool upper) {
+            const double l = lb_[j], u = ub_[j];
+            const double end = upper ? u : l;
+            if (!std::isfinite(end)) return true;
+            const double tol = 1e-9 * (1 + std::fabs(end));
+            for (auto [i, a] : rows_of[j]) {
+                const double own_min = a > 0 ? a * l : a * u, own_max = a > 0 ? a * u : a * l;
+                if (std::isfinite(row_hi_[i]) && nmn[i] - (std::isfinite(own_min) ? 0 : 1) == 0) {
+                    const double b = (row_hi_[i] - (amn[i] - (std::isfinite(own_min) ? own_min : 0.0))) / a;
+                    if (upper && a > 0 && b <= u + tol) return true;
+                    if (!upper && a < 0 && b >= l - tol) return true;
+                }
+                if (std::isfinite(row_lo_[i]) && nmx[i] - (std::isfinite(own_max) ? 0 : 1) == 0) {
+                    const double b = (row_lo_[i] - (amx[i] - (std::isfinite(own_max) ? own_max : 0.0))) / a;
+                    if (!upper && a > 0 && b >= l - tol) return true;
+                    if (upper && a < 0 && b <= u + tol) return true;
+                }
+            }
+            return false;
+        };
+        std::vector<char> dirty(m_, 0), pinned(n_, 0), is_sub(n_, 0), mark(n_, 0);
         std::vector<Postsolve::Sub> subs;
         std::vector<int> drop;
         for (int j = 0; j < n_; ++j) {
-            if (!col_alive_[j] || int_[j] || pinned[j] || is_sub[j]) continue;
+            if (!col_alive_[j] || pinned[j] || is_sub[j]) continue;
             const auto& rj = rows_of[j];
-            if (rj.size() < 2 || rj.size() > 4) continue;
+            if (rj.size() < 2) continue;
             int best = -1;
             double best_a = 0.0;
             size_t best_len = SIZE_MAX;
             for (auto [i, a] : rj) {
                 if (dirty[i] || !(row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i]))) continue;
-                if (cur_[i].size() < 2 || cur_[i].size() > 64) continue;
+                if (cur_[i].size() < 2 || cur_[i].size() > 1000) continue;
                 double amax = 0.0;
                 for (const Entry& e : cur_[i]) amax = std::max(amax, std::fabs(e.second));
                 if (std::fabs(a) < 0.01 * amax) continue;
+                // an integer column: the substitution must be integral (implied integer)
+                if (int_[j]) {
+                    bool integral = std::fabs(row_hi_[i] / a - std::nearbyint(row_hi_[i] / a)) < 1e-9;
+                    for (const Entry& e : cur_[i]) {
+                        if (e.first == j || !integral) continue;
+                        const double r = e.second / a;
+                        integral = int_[e.first] && std::fabs(r - std::nearbyint(r)) < 1e-9;
+                    }
+                    if (!integral) continue;
+                }
                 if (cur_[i].size() < best_len) best = i, best_a = a, best_len = cur_[i].size();
             }
             if (best < 0) continue;
             const int i = best;
             const double aj = best_a;
-            // fill: each other row of j gets row i's other entries
-            if ((long long)(rj.size() - 1) * (long long)(cur_[i].size() - 1) > 64) continue;
-            std::vector<int> oc;
-            std::vector<double> oa;
+            // implied free (HiGHS's aggregator): both ends infinite or implied by some row
+            if (!implied(j, false) || !implied(j, true)) continue;
+            // fill-in as HiGHS counts it: the entries row i adds to j's other rows,
+            // less the row and column that go; at most 10 unless either is a doubleton
             bool clash = false;
-            double mn = 0.0, mx = 0.0;
-            for (const Entry& e : cur_[i]) {
-                if (e.first == j) continue;
-                if (is_sub[e.first]) clash = true;
-                oc.push_back(e.first), oa.push_back(e.second);
-                const double l = lb_[e.first], u = ub_[e.first];
-                mn += e.second > 0 ? e.second * l : e.second * u;
-                mx += e.second > 0 ? e.second * u : e.second * l;
-            }
-            if (clash || !std::isfinite(mn) || !std::isfinite(mx)) continue;
-            // no other substitution of this batch may run through j's rows
+            for (const Entry& e : cur_[i]) clash |= e.first != j && is_sub[e.first];
+            if (clash) continue;
             bool busy = false;
             for (auto [r, a] : rj) busy |= dirty[r];
             if (busy) continue;
+            if (cur_[i].size() > 2 && rj.size() > 2) {
+                long long fill = -((long long)cur_[i].size() + (long long)rj.size() - 1);
+                for (auto [r, a] : rj) {
+                    if (r == i) continue;
+                    for (const Entry& e : cur_[r]) mark[e.first] = 1;
+                    for (const Entry& e : cur_[i]) fill += e.first != j && !mark[e.first];
+                    for (const Entry& e : cur_[r]) mark[e.first] = 0;
+                    if (fill > 10) break;
+                }
+                if (fill > 10) continue;
+            }
+            std::vector<int> oc;
+            std::vector<double> oa;
+            for (const Entry& e : cur_[i])
+                if (e.first != j) oc.push_back(e.first), oa.push_back(e.second);
             const double b = row_hi_[i];
-            double lo = (b - mx) / aj, hi = (b - mn) / aj;
-            if (aj < 0) std::swap(lo, hi);
-            const double tol = 1e-9;
-            if (lo < lb_[j] - tol * (1 + std::fabs(lb_[j])) || hi > ub_[j] + tol * (1 + std::fabs(ub_[j]))) continue;
             is_sub[j] = 1;
             for (auto [r, a] : rj) dirty[r] = 1;
             for (int k : oc) pinned[k] = 1;
@@ -839,18 +916,119 @@ private:
         std::vector<Postsolve::Sub> equiv;
         std::vector<int> c0, c1;
         std::vector<double> l0, u0, l1, u1;
+        // Dual-fixing probing (HiGHS's DualFixProbingPropagation): within a
+        // probe branch, rows the branch makes redundant on a side drop their
+        // locks; a column whose locks against its cost's direction are all
+        // gone goes to that bound in the branch (an optimal solution of the
+        // branch has it there; with a cost, every one does). What both
+        // branches agree on then holds globally, as probing's other bounds.
+        // Zero-cost columns keep one direction across all probes (zdir), as
+        // HiGHS does, so the arguments stay consistent. neos-787933: 62 k of
+        // 64 k columns (234 k of its 236 k columns cost nothing).
+        std::vector<int> dlk(sub.n, 0), ulk(sub.n, 0), rdl(sub.n, 0), rul(sub.n, 0);
+        std::vector<signed char> zdir(sub.n, 0);   // zero-cost: 1 to lb, 2 to ub, 0 undecided
+        std::vector<double> cost(sub.n);
+        for (int k = 0; k < sub.n; ++k) cost[k] = c_[sub.cols[k]];
+        for (int r = 0; r < sub.m; ++r)
+            for (int e = sub.rstart[r]; e < sub.rstart[r + 1]; ++e) {
+                const int k = sub.col[e];
+                const double a = sub.val[e];
+                if (std::isfinite(sub.lo[r])) (a > 0 ? dlk : ulk)[k]++;
+                if (std::isfinite(sub.hi[r])) (a > 0 ? ulk : dlk)[k]++;
+            }
+        std::vector<char> rmark(sub.m, 0);
+        std::vector<int> rtouched, ktouched, fixc;
+        std::vector<double> fixv;
+        // it stops paying where 500 probes found no dual fixing (Kramer's TI/AF
+        // models: 0.6 -> 9 s of presolve for nothing; neos-787933 fixes at once)
+        long long dual_fixes = 0, dual_probes = 0;   // (dual_fixes: branch fixings, for tracing)
+        double dual_seconds = 0.0;
+        auto branch_dual = [&](size_t lev) -> bool {
+            // a time budget, not a count: neos-787933's useful probes (its costed
+            // binaries, one row each) come last in probing's order
+            if (!o_.dual_fix_probing || dual_seconds > o_.dual_fix_seconds) return true;
+            ++dual_probes;
+            const auto td = Clock::now();
+            struct AddTime {
+                double& tot;
+                Clock::time_point t;
+                ~AddTime() { tot += std::chrono::duration<double>(Clock::now() - t).count(); }
+            } add_time{dual_seconds, td};
+            for (int round = 0; round < 3; ++round) {
+                rtouched.clear();
+                for (int k : prop.changed_since(lev))
+                    for (int e = prop.col_begin(k); e < prop.col_end(k); ++e) {
+                        const int r = prop.col_row(e);
+                        if (!rmark[r]) rmark[r] = 1, rtouched.push_back(r);
+                    }
+                work += (long long)rtouched.size();
+                ktouched.clear();
+                for (int r : rtouched) {
+                    rmark[r] = 0;
+                    double mn, mx;
+                    prop.row_activity(r, mn, mx);
+                    const double lo = prop.row_lo(r), hi = prop.row_hi(r);
+                    const bool lored = std::isfinite(lo) && mn >= lo - 1e-9 * (1.0 + std::fabs(lo));
+                    const bool hired = std::isfinite(hi) && mx <= hi + 1e-9 * (1.0 + std::fabs(hi));
+                    if (!lored && !hired) continue;
+                    for (int e = prop.row_begin(r); e < prop.row_end(r); ++e) {
+                        const int k = prop.row_col(e);
+                        if (prop.lb()[k] == prop.ub()[k]) continue;
+                        const double a = prop.row_val(e);
+                        if (rdl[k] == 0 && rul[k] == 0) ktouched.push_back(k);
+                        if (lored) (a > 0 ? rdl : rul)[k]++;
+                        if (hired) (a > 0 ? rul : rdl)[k]++;
+                    }
+                    work += prop.row_end(r) - prop.row_begin(r);
+                }
+                fixc.clear(), fixv.clear();
+                for (int k : ktouched) {
+                    const double c = cost[k];
+                    const bool to_lb = rdl[k] >= dlk[k] && c >= 0 && std::isfinite(prop.lb()[k]) &&
+                                       (c > 0 || zdir[k] != 2);
+                    const bool to_ub = !to_lb && rul[k] >= ulk[k] && c <= 0 && std::isfinite(prop.ub()[k]) &&
+                                       (c < 0 || zdir[k] != 1);
+                    if (to_lb) fixc.push_back(k), fixv.push_back(prop.lb()[k]);
+                    else if (to_ub) fixc.push_back(k), fixv.push_back(prop.ub()[k]);
+                    if (c == 0 && (to_lb || to_ub)) zdir[k] = to_lb ? 1 : 2;
+                    rdl[k] = rul[k] = 0;
+                }
+                if (fixc.empty()) return true;
+                dual_fixes += (long long)fixc.size();
+                if (!prop.change(fixc.data(), fixv.data(), fixv.data(), (int)fixc.size(), 20)) return false;
+                work += prop.work();
+            }
+            return true;
+        };
+        // the budget grows with every probe that reduces something (HiGHS's
+        // probing contingent): neos-787933 probed 5.6 k of its 64 k binaries
+        // at the fixed budget, every one of them substitutes one out
+        long long budget = o_.probe_budget;
+        size_t nprobe = 0;
         for (int j : order) {
-            if (work > o_.probe_budget) break;
+            if (work > budget) break;
+            if ((++nprobe & 63) == 0 && std::chrono::duration<double>(Clock::now() - t_start_).count() > o_.max_seconds) break;
             if (prop.lb()[j] == prop.ub()[j]) continue;
+            const long long work0 = work, changes0 = changes + (long long)equiv.size();
+            struct Credit {   // on every way out of this probe
+                long long &budget, &work, &changes;
+                const long long work0, changes0;
+                std::vector<Postsolve::Sub>& equiv;
+                ~Credit() {
+                    if (changes + (long long)equiv.size() > changes0) budget += 2 * (work - work0);
+                }
+            } credit{budget, work, changes, work0, changes0, equiv};
             ++st_.probed;
             const size_t lev = prop.level();
             const double zero = 0.0, one = 1.0;
-            const bool ok0 = prop.change(&j, &zero, &zero, 1, 20);
+            bool ok0 = prop.change(&j, &zero, &zero, 1, 20);
             work += prop.work();
+            if (ok0) ok0 = branch_dual(lev);
             if (ok0) snapshot(prop, lev, c0, l0, u0);
             prop.undo(lev);
-            const bool ok1 = prop.change(&j, &one, &one, 1, 20);
+            bool ok1 = prop.change(&j, &one, &one, 1, 20);
             work += prop.work();
+            if (ok1) ok1 = branch_dual(lev);
             if (ok1) snapshot(prop, lev, c1, l1, u1);
             prop.undo(lev);
             if (!ok0 && !ok1) return -1;
@@ -873,9 +1051,12 @@ private:
                 else if (b < a) ++q;
                 else {
                     const double va = l0[o0[p]], vb = l1[o1[q]];
-                    if (o_.probe_substitute && sub.integer[a] && a != j && !substituted[a] && !representative[a] &&
-                        !substituted[j] && va == u0[o0[p]] && vb == u1[o1[q]] && prop.lb()[a] == 0.0 &&
-                        prop.ub()[a] == 1.0 && ((va == 0.0 && vb == 1.0) || (va == 1.0 && vb == 0.0))) {
+                    // a column fixed under both values: a = va + (vb - va) x_j (any
+                    // type and values, as HiGHS's probing substitutions; binaries
+                    // 0/1 only before: 30n20b8's general integers were left)
+                    if (o_.probe_substitute && a != j && !substituted[a] && !representative[a] &&
+                        !substituted[j] && va == u0[o0[p]] && vb == u1[o1[q]] && va != vb &&
+                        (!sub.integer[a] || (va == std::floor(va) && vb == std::floor(vb)))) {
                         substituted[a] = 1, representative[j] = 1;
                         equiv.push_back({sub.cols[a], {sub.cols[j]}, {vb - va}, va});
                     }
@@ -1073,6 +1254,267 @@ private:
         }
         return changes;
     }
+
+    // ------------------------------------------------- dominated columns
+    // Binary j is fixed to 0 when a kept binary k dominates it: c_k <= c_j,
+    // c_j >= 0; every row of j is a >= row (lower side only) with a_ij > 0,
+    // where a_ik >= a_ij and x_k = 1 alone satisfies the row (a_ik + the
+    // least activity of the rest >= the side); and raising x_k never hurts a
+    // row of its own (>= rows with a_ik > 0, <= rows with a_ik < 0). In an
+    // optimal solution with x_j = 1, j swaps for k (x_k = 0) or just drops
+    // (x_k = 1): rows stay satisfied, the cost does not rise. Dominators are
+    // taken best first (cost, longer support, index) and must be kept, so
+    // two equal columns do not remove each other. (Set covering: a column
+    // whose rows another covers at no greater cost.)
+    long long dominated_columns() {
+        const int n = n_;
+        auto is_bin = [&](int j) { return col_alive_[j] && int_[j] && lb_[j] == 0.0 && ub_[j] == 1.0; };
+        // row data over live entries: side, least activity
+        std::vector<signed char> kind(m_, 0);   // 1: >= only, -1: <= only, 0: other
+        std::vector<double> minact(m_, 0.0);
+        std::vector<char> fin(m_, 1);
+        for (int i = 0; i < m_; ++i) {
+            if (!row_alive_[i]) continue;
+            const bool lo = std::isfinite(row_lo_[i]), hi = std::isfinite(row_hi_[i]);
+            kind[i] = lo && !hi ? 1 : (hi && !lo ? -1 : 0);
+            for (const Entry& e : cur_[i]) {
+                const int j = e.first;
+                const double b = e.second > 0 ? lb_[j] : ub_[j];
+                if (!std::isfinite(b)) fin[i] = 0;
+                else minact[i] += e.second * b;
+            }
+        }
+        // column view
+        std::vector<std::vector<std::pair<int, double>>> col(n);
+        for (int i = 0; i < m_; ++i)
+            if (row_alive_[i])
+                for (const Entry& e : cur_[i]) col[e.first].push_back({i, e.second});
+        // candidates: binaries whose every row is a >= row with a positive entry
+        std::vector<char> cand(n, 0), grows(n, 0);
+        for (int j = 0; j < n; ++j) {
+            if (!is_bin(j) || col[j].empty()) continue;
+            bool ok = true, up = true;
+            for (auto [i, a] : col[j]) {
+                ok &= kind[i] == 1 && a > 0;
+                up &= (kind[i] == 1 && a > 0) || (kind[i] == -1 && a < 0);
+            }
+            cand[j] = ok && c_[j] >= 0.0;
+            grows[j] = up;
+        }
+        std::vector<int> order;
+        for (int j = 0; j < n; ++j)
+            if (grows[j]) order.push_back(j);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            if (c_[a] != c_[b]) return c_[a] < c_[b];
+            return col[a].size() > col[b].size();
+        });
+        std::vector<int> rank(n, INT32_MAX);
+        for (int t = 0; t < (int)order.size(); ++t) rank[order[t]] = t;
+        // per row, the kept dominator candidates in it (filled as they are kept)
+        std::vector<std::vector<int>> kept_in(m_);
+        std::vector<double> ak(m_, 0.0);
+        std::vector<char> inj(m_, 0);
+        long long fixed = 0, work = 0;
+        const long long budget = 200LL * (long long)std::max<size_t>(1, [&] {
+            size_t z = 0;
+            for (int i = 0; i < m_; ++i) z += cur_[i].size();
+            return z;
+        }()) + 10000000;
+        const auto t0 = Clock::now();
+        for (int t = 0; t < (int)order.size(); ++t) {
+            const int j = order[t];
+            bool dominated = false;
+            if (cand[j] && work < budget) {
+                if ((t & 255) == 0 && std::chrono::duration<double>(Clock::now() - t0).count() > 2.0) break;
+                // the row of j with the fewest kept dominators
+                int r0 = -1;
+                for (auto [i, a] : col[j])
+                    if (r0 < 0 || kept_in[i].size() < kept_in[r0].size()) r0 = i;
+                for (auto [i, a] : col[j]) inj[i] = 1;
+                for (int k : kept_in[r0]) {
+                    if (c_[k] > c_[j]) continue;
+                    ++work;
+                    // k must cover every row of j, at least as much, alone
+                    size_t hit = 0;
+                    for (auto [i, a] : col[k])
+                        if (inj[i]) ak[i] = a, ++hit;
+                    work += (long long)col[k].size();
+                    bool ok = hit == col[j].size();
+                    if (ok)
+                        for (auto [i, a] : col[j]) {
+                            const double akv = ak[i];
+                            if (!(akv >= a)) { ok = false; break; }
+                            // x_k = 1 alone: a_ik + least activity of the rest >= side
+                            if (!fin[i]) { ok = false; break; }
+                            const double rest = minact[i] - std::min(0.0, a) - std::min(0.0, akv);   // binaries' least terms are 0 or a<0
+                            if (akv + rest < row_lo_[i] - 1e-9 * (1.0 + std::fabs(row_lo_[i]))) { ok = false; break; }
+                        }
+                    for (auto [i, a] : col[k]) ak[i] = 0.0;
+                    if (ok) {
+                        dominated = true;
+                        break;
+                    }
+                }
+                for (auto [i, a] : col[j]) inj[i] = 0;
+            }
+            if (dominated) {
+                ub_[j] = 0.0;
+                ++fixed;
+            } else {
+                for (auto [i, a] : col[j]) kept_in[i].push_back(j);
+            }
+        }
+        (void)rank;
+        return fixed;
+    }
+
+    // ------------------------------------------ dominated columns, general
+    // Gamrath, Koch, Martin, Miltenberger, Weninger (2015), Def. 1 and Thm 2;
+    // HiGHS's HPresolveDominatedCols.cpp (MIT), the fixing part. With rows
+    // read as <= (a >= row negated), (sj x_j) dominates (sk x_k), sj, sk in
+    // {+1, -1}, when sj c_j <= sk c_k and sj a_ij <= sk a_ik in every row
+    // (0 for a missing entry; equal on equality and ranged rows), and x_j is
+    // not integer where x_k is continuous. Some optimal solution then has
+    // sj x_j at its upper end or sk x_k at its lower end; with x_j's end
+    // in the direction sj infinite or implied by its rows, x_k goes to its
+    // lower end in the direction sk. A fixed column dominates nothing more.
+    long long dominated_columns_general() {
+        const int n = n_;
+        std::vector<std::vector<std::pair<int, double>>> col(n);
+        for (int i = 0; i < m_; ++i)
+            if (row_alive_[i])
+                for (const Entry& e : cur_[i]) col[e.first].push_back({i, e.second});
+        for (auto& c : col) std::sort(c.begin(), c.end());
+        // row sense: 0 equality / ranged, +1 <= only, -1 >= only (normalised by -1)
+        std::vector<signed char> sense(m_, 0);
+        std::vector<double> mn(m_, 0.0), mx(m_, 0.0);
+        std::vector<int> nmn(m_, 0), nmx(m_, 0);
+        for (int i = 0; i < m_; ++i) {
+            if (!row_alive_[i]) continue;
+            const bool lo = std::isfinite(row_lo_[i]), hi = std::isfinite(row_hi_[i]);
+            sense[i] = (lo && hi) ? 0 : (hi ? 1 : -1);
+            if (!lo && !hi) sense[i] = 2;   // free row: no constraint
+            for (const Entry& e : cur_[i]) {
+                const int j = e.first;
+                const double a = e.second, l = lb_[j], u = ub_[j];
+                const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
+                if (std::isfinite(bmin)) mn[i] += a * bmin; else ++nmn[i];
+                if (std::isfinite(bmax)) mx[i] += a * bmax; else ++nmx[i];
+            }
+        }
+        // implied ends of each column from its rows (the others at their bounds)
+        auto implied = [&](int j, bool upper) {
+            for (auto [i, a] : col[j]) {
+                const double l = lb_[j], u = ub_[j];
+                // x_j's own least / most contribution, taken out
+                const double own_min = a > 0 ? a * l : a * u, own_max = a > 0 ? a * u : a * l;
+                // a x_j <= hi - (min of the rest)  /  a x_j >= lo - (max of the rest)
+                if (std::isfinite(row_hi_[i])) {
+                    const int inf = nmn[i] - (std::isfinite(own_min) ? 0 : 1);
+                    if (inf == 0) {
+                        const double rest = mn[i] - (std::isfinite(own_min) ? own_min : 0.0);
+                        const double b = (row_hi_[i] - rest) / a;   // a > 0: x <= b; a < 0: x >= b
+                        if (upper && a > 0 && b <= u + 1e-9 * (1 + std::fabs(u))) return true;
+                        if (!upper && a < 0 && b >= l - 1e-9 * (1 + std::fabs(l))) return true;
+                    }
+                }
+                if (std::isfinite(row_lo_[i])) {
+                    const int inf = nmx[i] - (std::isfinite(own_max) ? 0 : 1);
+                    if (inf == 0) {
+                        const double rest = mx[i] - (std::isfinite(own_max) ? own_max : 0.0);
+                        const double b = (row_lo_[i] - rest) / a;   // a > 0: x >= b; a < 0: x <= b
+                        if (!upper && a > 0 && b >= l - 1e-9 * (1 + std::fabs(l))) return true;
+                        if (upper && a < 0 && b <= u + 1e-9 * (1 + std::fabs(u))) return true;
+                    }
+                }
+            }
+            return false;
+        };
+        // row signatures (as HiGHS: 32 hashed bits, per sign of the normalised coefficient)
+        std::vector<uint32_t> spos(n, 0), sneg(n, 0);
+        auto bit = [](int i) { return uint32_t(1) << (uint32_t)(((uint64_t)i * 0x9E3779B97F4A7C15ull) >> 59); };
+        for (int j = 0; j < n; ++j)
+            for (auto [i, a] : col[j]) {
+                const double an = sense[i] == -1 ? -a : a;
+                if (sense[i] == 2) continue;
+                if (sense[i] == 0) spos[j] |= bit(i), sneg[j] |= bit(i);
+                else if (an > 0) spos[j] |= bit(i);
+                else sneg[j] |= bit(i);
+            }
+        std::vector<char> fixed(n, 0);
+        auto dominates = [&](int sj, int j, int sk, int k) {
+            if (int_[j] && !int_[k]) return false;
+            if (sj * c_[j] > sk * c_[k] + 1e-12) return false;
+            uint32_t jp = sj > 0 ? spos[j] : sneg[j], jn = sj > 0 ? sneg[j] : spos[j];
+            uint32_t kp = sk > 0 ? spos[k] : sneg[k], kn = sk > 0 ? sneg[k] : spos[k];
+            if ((jp & ~kp) != 0 || (kn & ~jn) != 0) return false;
+            // merge over both columns' rows
+            const auto &cj = col[j], &ck = col[k];
+            size_t p = 0, q = 0;
+            while (p < cj.size() || q < ck.size()) {
+                int i;
+                double aj = 0.0, ak = 0.0;
+                if (q == ck.size() || (p < cj.size() && cj[p].first < ck[q].first)) i = cj[p].first, aj = cj[p].second, ++p;
+                else if (p == cj.size() || ck[q].first < cj[p].first) i = ck[q].first, ak = ck[q].second, ++q;
+                else i = cj[p].first, aj = cj[p].second, ak = ck[q].second, ++p, ++q;
+                if (sense[i] == 2) continue;
+                double vj = sj * aj, vk = sk * ak;
+                if (sense[i] == 0) {
+                    if (std::fabs(vj - vk) > 1e-12 * (1 + std::fabs(vj))) return false;
+                    continue;
+                }
+                if (sense[i] == -1) vj = -vj, vk = -vk;
+                if (vj > vk + 1e-12 * (1 + std::fabs(vk))) return false;
+            }
+            return true;
+        };
+        long long nfix = 0, work = 0;
+        const auto t0 = Clock::now();
+        for (int j = 0; j < n; ++j) {
+            if (!col_alive_[j] || fixed[j] || col[j].empty()) continue;
+            // 2 s over all calls (nw04, 83 k columns: 6 s at 2 s a call)
+            // 1 s, up to 3 s while it fixes (at least 1 % of the columns so far)
+            if ((j & 255) == 0) {
+                const double el = dom_seconds_ + std::chrono::duration<double>(Clock::now() - t0).count();
+                if (el > 3.0 || (el > 1.0 && dom_fixed_ + nfix < n / 100)) break;
+            }
+            for (int sj = -1; sj <= 1; sj += 2) {
+                // x_j's end in the direction sj: infinite or implied
+                const double end = sj > 0 ? ub_[j] : lb_[j];
+                if (std::isfinite(end) && !implied(j, sj > 0)) continue;
+                // the shortest row where k can sit: any of j's rows (k must match there or be looser)
+                int r0 = -1;
+                size_t len = SIZE_MAX;
+                for (auto [i, a] : col[j])
+                    if (sense[i] != 2 && cur_[i].size() < len) len = cur_[i].size(), r0 = i;
+                if (r0 < 0) continue;
+                for (const Entry& e : cur_[r0]) {
+                    const int k = e.first;
+                    if (k == j || fixed[k] || !col_alive_[k]) continue;
+                    for (int sk = -1; sk <= 1; sk += 2) {
+                        // x_k's lower end in the direction sk must be finite to fix it there
+                        const double kend = sk > 0 ? lb_[k] : ub_[k];
+                        if (!std::isfinite(kend) || lb_[k] == ub_[k]) continue;
+                        work += (long long)(col[j].size() + col[k].size());
+                        if (!dominates(sj, j, sk, k)) continue;
+                        if (sk > 0) ub_[k] = lb_[k];
+                        else lb_[k] = ub_[k];
+                        fixed[k] = 1, ++nfix;
+                        // the activities move with the fixing (implied ends stay valid)
+                        break;
+                    }
+                }
+                if (work > 50LL * (long long)std::max<size_t>(1, col.size()) * 20) break;
+            }
+        }
+        dom_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+        dom_fixed_ += nfix;
+        return nfix;
+    }
+    double dom_seconds_ = 0.0;   // dominated_columns_general's time so far
+    long long dom_fixed_ = 0;     // and its fixings
+    double agg_seconds_ = 0.0;   // aggregate()'s time so far
+    Clock::time_point t_start_ = Clock::now();   // run()'s start (max_seconds)
 
     // ---------------------------------------------------- clique merging
     // HiGHS's runCliqueMerging (HighsCliqueTable.cpp, MIT) over the clique

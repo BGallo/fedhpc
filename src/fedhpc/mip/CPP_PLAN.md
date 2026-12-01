@@ -646,3 +646,39 @@ only weakened AF_N50_M2_R4's bound.
   7-23 k dual pivots after one bound change; mode 1 there: 57 vs 28 nodes in 60 s. Everywhere
   (MIPLIB v28) it lost 26 vs 29; schedules only: Kramer kr_v46 25/36 at 14.7 s vs 15.4 s, MIPLIB
   v29 28 vs 29 (nw04, not a schedule: noise).
+
+## Round 23 (2026-12-01): presolve against HiGHS and Gurobi, LU update
+
+scripts/presolve_compare.py (rows / cols / nnz after each presolve) on 199 MIPLIB instances:
+fedmip kept 3.05 M columns, HiGHS 2.78 M, Gurobi 2.67 M (HiGHS ahead on 125, behind on 3).
+scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name what removes them.
+- LuFT::update: the column order kept a position index and tombstones (no find / erase of
+  ord_, an O(m) memmove a pivot), and the Forrest-Tomlin elimination goes over the row's
+  nonzeros by a min-heap of positions (not every later position). ftran_inplace(x) moves only
+  the pattern into ftmp_ when the pattern is x's whole support. uccase12's root LP: same 31722
+  pivots, 17-20 % faster; Kramer AF roots ~3 %.
+- `dominated_cols`: a binary whose >= rows a kept binary covers (a_ik >= a_ij, x_k = 1 alone
+  satisfies each, raising x_k hurts no row) at no greater cost goes to 0. fast0507 62173 ->
+  26812 columns (HiGHS 26113, Gurobi 22711).
+- `dominated_general`: Gamrath et al.'s dominated columns (HiGHS HPresolveDominatedCols, the
+  fixing part): any types and senses, negated columns too, the dominating end infinite or
+  implied. neos-2987310-joes 24867 -> 6075 (its z = x + y rows become doubletons; HiGHS 6075),
+  nw04 82977 -> 46190 (HiGHS 46189). 1 s, up to 3 s while it fixes >= 1 % of the columns.
+- `dual_fix_probing`: HiGHS's dual-fixing probing (in a probe branch, columns whose locks the
+  branch makes redundant go to their cost's bound; zero-cost ones keep one direction). 0.25 s
+  (Kramer paid ~1 s a model for nothing at 1 s). neos-787933 63708 -> 1374 (HiGHS 1691).
+- Probing substitution of any column fixed under both values of a binary (a = va + (vb - va)
+  x_j). neos-1445765 20587 -> 2135 (HiGHS 2133).
+- Aggregator as HiGHS's: integer columns when the substitution is integral, any column length
+  under a fill-in of 10 (HiGHS's count), rows up to 1000, implied free from any row; 2 s in all.
+  sing326 53255 -> 47719 (HiGHS 47734).
+- probe_budget 2e6 -> 2e8 (30n20b8: 59 binaries probed -> 7971, 8033 -> 4792 columns; HiGHS
+  4733), growing with each probe that reduces; presolve's `max_seconds` (the solver: 10 % of its
+  limit) stops new rounds and probing.
+- MIPLIB-wide (215 instances, before the time caps): 4.31 M -> 4.02 M columns.
+- Benches (no side load: v30 / kr_v47 ran beside presolve sweeps and were discarded):
+  MIPLIB v32 29 solved / 171 feasible vs v29 28 / 170 (+neos-787933, nw04, -piperout-08),
+  52 vs 38 better objectives, but slower where both solve (2 vs 11): presolve's cost.
+  Kramer kr_v49 25/36, 16.1 s vs v46 14.7 s (kr_v48 at the looser budgets: 24/36, 17.8 s).
+- Not yet: HiGHS's predictive bound analysis (domination), the aggregator one substitution at a
+  time (chained ones take a round each here), Gurobi's own reductions (cryptanalysiskb128*).

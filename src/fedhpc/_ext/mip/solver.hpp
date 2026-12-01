@@ -252,6 +252,7 @@ public:
         if (o.presolve) {
             PresolveOptions po = o.presolve_options;
             po.enum_seconds = std::min(po.enum_seconds, 0.15 * o.time_limit);
+            po.max_seconds = std::min(po.max_seconds, std::max(1.0, 0.1 * o.time_limit));
             PresolveResult pr = fedmip::presolve(P0_, po);
             stats_.have_presolve = true, stats_.presolve = pr.stats;
             post_ = std::move(pr.post);

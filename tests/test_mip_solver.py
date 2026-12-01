@@ -52,6 +52,8 @@ VARIANTS = {
     "rens_all_integral": {"rens_rounded": False},
     "fj_sampling": {"fj_engine": 0},
     "no_clique_merge": {"presolve_options": {"clique_merge": False}},
+    "no_dominated_cols": {"presolve_options": {"dominated_cols": False}},
+    "no_dual_fix_probing": {"presolve_options": {"dual_fix_probing": False}},
     "root_perturb_highs": {"root_dual_perturb_mode": 1},
     "no_lurking_bounds": {"lurking_bounds": False},
     "no_root_recut": {"root_recut": False},
@@ -295,3 +297,36 @@ def test_miplib_root_lp_pivot_count(name, max_its):
     lp = _fedmip.LpRelaxation(model(read_mps(path)), {"threads": 1}, False)
     st = lp.solve(10 * max_its, 60.0)
     assert st == 0 and lp.iterations <= max_its
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_dominated_columns_keep_the_optimum(seed):
+    """Set covering with knapsack-like >= rows and a few <= rows: fixing
+    dominated binaries (presolve.hpp dominated_columns) keeps the optimum."""
+    import scipy.sparse as sp
+
+    from fedhpc.mip import MipProblem, solve
+    rng = np.random.default_rng(7300 + seed)
+    m, n = int(rng.integers(6, 14)), int(rng.integers(12, 30))
+    A = (rng.random((m, n)) < 0.3).astype(float)
+    A[:, : n // 4] = A[:, n // 4: 2 * (n // 4)]               # duplicates
+    A[:, 2 * (n // 4): 2 * (n // 4) + 3] *= (rng.random((m, 3)) < 0.5)   # subsets of other columns
+    A *= rng.choice([1.0, 2.0], size=A.shape)                  # some 2-coefficients
+    for i in range(m):
+        if A[i].sum() == 0:
+            A[i, rng.integers(n)] = 1.0
+    lo = np.ones(m) * rng.choice([1.0, 2.0], size=m)
+    hi = np.full(m, np.inf)
+    # a <= row on a few columns
+    k = rng.choice(n, size=min(4, n), replace=False)
+    row = np.zeros(n); row[k] = 1.0
+    A = np.vstack([A, row]); lo = np.append(lo, -np.inf); hi = np.append(hi, 2.0)
+    c = rng.integers(1, 6, size=n).astype(float)
+    P = MipProblem(c=c, A=sp.csr_matrix(A), row_lo=lo, row_hi=hi, lb=np.zeros(n), ub=np.ones(n),
+                   integer=np.ones(n, bool))
+    a = solve(P, time_limit=30, verbose=False, presolve_options={"dominated_cols": False})
+    b = solve(P, time_limit=30, verbose=False)
+    assert a.status == b.status
+    if a.status == "optimal":
+        assert b.objective == pytest.approx(a.objective, abs=1e-6)
+        assert P.is_feasible(b.x)

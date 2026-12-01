@@ -185,6 +185,24 @@ public:
         return run(max_rounds);
     }
 
+    // row i's activity bounds under the current domain (cached ones when kept)
+    void row_activity(int i, double& mn, double& mx) const {
+        const Act a = act_.empty() ? activity(i) : act_[i];
+        mn = a.nmin ? -kInf : a.fmin;
+        mx = a.nmax ? kInf : a.fmax;
+    }
+    double row_lo(int i) const { return lo_[i]; }
+    double row_hi(int i) const { return hi_[i]; }
+    // column j's rows and coefficients
+    int col_begin(int j) const { return cstart_[j]; }
+    int col_end(int j) const { return cstart_[j + 1]; }
+    int col_row(int e) const { return crow_[e]; }
+    double col_val(int e) const { return cval_[e]; }
+    int row_begin(int i) const { return rstart_[i]; }
+    int row_end(int i) const { return rstart_[i + 1]; }
+    int row_col(int e) const { return col_[e]; }
+    double row_val(int e) const { return val_[e]; }
+
     // activity bounds of every row under the current domain
     void activity_bounds(double* mn, double* mx) const {
         for (int i = 0; i < m_; ++i) {

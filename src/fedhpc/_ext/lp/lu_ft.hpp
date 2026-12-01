@@ -465,7 +465,11 @@ public:
         nzf_.clear();
         for (int i = 0; i < m_; ++i)
             if (x[i] != 0.0) nzf_.push_back(i);
+        // the pattern is x's whole support here (a caller's nz may leave tiny
+        // entries out, see the overload below): the U solve can take x by it
+        pattern_complete_ = true;
         ftran_pattern(x);
+        pattern_complete_ = false;
     }
     // x's nonzeros are within nz (DSE's rho, the flips' rows): no scan
     void ftran_inplace(double* x, const std::vector<int>& nz) override {
@@ -483,12 +487,22 @@ public:
             for (int i : nzf_) seenf_[i] = 0;
             l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
             inplace_nz_.clear();
-            std::copy(x, x + m_, tmp_.begin());
-            if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity) {
-                std::fill(x, x + m_, 0.0);
-                solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
+            if (pattern_complete_) {
+                // x is zero outside nzf_ (after L and R too): its entries move to
+                // ftmp_ (all zero between calls, the U solves clear what they read)
+                for (int i : nzf_) ftmp_[i] = x[i], x[i] = 0.0;
+                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity)
+                    solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
+                else
+                    solve_U(ftmp_.data(), x, &inplace_nz_, true);
             } else {
-                solve_U(tmp_.data(), x, &inplace_nz_);
+                std::copy(x, x + m_, tmp_.begin());
+                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity) {
+                    std::fill(x, x + m_, 0.0);
+                    solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
+                } else {
+                    solve_U(tmp_.data(), x, &inplace_nz_);
+                }
             }
             inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)inplace_nz_.size() / m_;
             inplace_valid_ = true;
@@ -557,6 +571,7 @@ public:
             return;
         }
         for (int c : ord_) {
+            if (c < 0) continue;
             const double zc = y[c] / diag_[c];
             z[prow_[c]] = zc;
             if (zc == 0.0) continue;
@@ -685,22 +700,46 @@ public:
                 urow_[p].push_back({c, x});
             }
         }
-        // 4. move c to the end of the order
-        const int k = (int)(std::find(ord_.begin(), ord_.end(), c) - ord_.begin());
-        ord_.erase(ord_.begin() + k);
+        // 4. move c to the end of the order: its old slot becomes a tombstone
+        // (-1; the dense loops skip it), its position is the new last one.
+        // An erase and a find were O(m) a pivot (uccase12, 88 k rows: the
+        // memmove and the scan of step 5 were a fifth of the dual's time)
+        if (!pos_valid_) {
+            pos_ord_.assign(m_, -1);
+            for (int i = 0; i < (int)ord_.size(); ++i)
+                if (ord_[i] >= 0) pos_ord_[ord_[i]] = i;
+            pos_valid_ = true;
+        }
+        const int k = pos_ord_[c];
+        ord_[k] = -1;
         ord_.push_back(c);
-        // 5. eliminate row pk's entries left of the new diagonal
+        pos_ord_[c] = (int)ord_.size() - 1;
+        // 5. eliminate row pk's entries left of the new diagonal, in order of
+        // position: a min-heap over w's nonzeros (fill lands only at later
+        // positions, U being upper triangular), not a scan of every position
         rtarget_.push_back(pk);
         double mu_max = 0.0;
-        for (int i = k, last = (int)ord_.size() - 1; i < last; ++i) {
+        std::vector<int>& heap = uheap_;
+        heap.clear();
+        for (int c2 : wnz)
+            if (c2 != c && w_[c2] != 0.0) heap.push_back(pos_ord_[c2]);
+        std::make_heap(heap.begin(), heap.end(), std::greater<int>());
+        while (!heap.empty()) {
+            std::pop_heap(heap.begin(), heap.end(), std::greater<int>());
+            const int i = heap.back();
+            heap.pop_back();
             const int cj = ord_[i];
+            if (cj < 0) continue;
             const double x = w_[cj];
-            if (x == 0.0) continue;
+            if (x == 0.0) continue;   // a duplicate entry, already eliminated
             w_[cj] = 0.0;
             const int pj = prow_[cj];
             const double mu = x / diag_[cj];
             for (auto [c2, y] : urow_[pj]) {
-                if (w_[c2] == 0.0) wnz.push_back(c2);
+                if (w_[c2] == 0.0) {
+                    wnz.push_back(c2);
+                    if (c2 != c) heap.push_back(pos_ord_[c2]), std::push_heap(heap.begin(), heap.end(), std::greater<int>());
+                }
                 w_[c2] -= mu * y;
             }
             ridx_.push_back(pj), rval_.push_back(mu);
@@ -734,7 +773,10 @@ private:
     std::vector<int> rtarget_, rstart_, ridx_;
     std::vector<double> rval_;
     std::vector<double> diag_;
-    std::vector<int> prow_, ord_;
+    std::vector<int> prow_, ord_;   // ord_: U's column order; -1 where update() moved one out
+    std::vector<int> pos_ord_, uheap_;   // each column's slot in ord_ (valid when pos_valid_)
+    bool pos_valid_ = false;
+    bool pattern_complete_ = false;   // ftran_pattern's nzf_ is x's whole support
     std::vector<std::vector<std::pair<int, double>>> ucol_, urow_;
     std::vector<double> spike_, tmp_, rowbuf_, w_, bz_;
     std::vector<int> rowbuf_pat_;
@@ -807,7 +849,7 @@ private:
     void clear() {
         lpiv_.clear(), lidx_.clear(), lval_.clear(), lstart_.assign(1, 0);
         rtarget_.clear(), ridx_.clear(), rval_.clear(), rstart_.assign(1, 0);
-        ord_.clear();
+        ord_.clear(), pos_valid_ = false;
         have_spike_ = false;
     }
     static void erase_from(std::vector<std::pair<int, double>>& v, int key) {
@@ -930,6 +972,7 @@ private:
     void solve_U(double* v, double* x, std::vector<int>* nz = nullptr, bool clear_rows = false) const {
         for (int i = (int)ord_.size() - 1; i >= 0; --i) {
             const int c = ord_[i];
+            if (c < 0) continue;
             const int p = prow_[c];
             const double vp = v[p];
             if (vp == 0.0) {   // (no division for the zeros, most of a sparse result)
