@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(double, sched_proof_gap) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -149,6 +149,11 @@ struct SolverOptions {
     // on a schedule, an incumbent this close to the root bound (relative) skips
     // the root dive and RENS (proof first)
     double sched_proof_gap = 0.01;
+    // the dual's cost perturbation in every LP of a schedule (-1: lp_options').
+    // HiGHS's size (fedlp mode 1) on Kramer: node LPs of AF_N100_M5_R0 stalled
+    // 7-23 k pivots after one bound change; kr_v45 14.7 vs 15.4 s, AF_N50_M2_R4
+    // proven at 102 s. Everywhere it lost MIPLIB v28 (26 vs 29): schedules only
+    int sched_dual_perturb_mode = 1;
     // the GMI rows' least fractionality. HiGHS's tableau separator takes 1e-3
     // (1000 feastol); at 0.01 neos17's root, all at 0.002, gives no Gomory cut,
     // but 1e-3 lost MIPLIB v24 (28 vs 29 solved, 22 vs 25 better objectives)
@@ -165,6 +170,9 @@ struct SolverOptions {
     int cut_rows_tail = 0;
     // (internal) RENS's lower-target retries; a restart of a schedule turns them off
     bool rens_retry = true;
+    // (internal) the problem a restart came from had a schedule structure (a
+    // restart does not re-detect it): sched_dual_perturb_mode holds there too
+    bool sched_hint = false;
     int restart_max = 3, restart_depth = 0;
     long long restart_tree_nodes = 500;
     double cutoff = INFINITY;
@@ -292,6 +300,8 @@ public:
         }
         lp_->set_bounds(root_lb_, root_ub_);
         if ((o.heuristics && o.schedule_heuristic) || o.time_branching) detect_schedules();
+        sched_lp_ = ((bool)sched_ || o.sched_hint) && o.sched_dual_perturb_mode >= 0;
+        if (sched_lp_) lp_->options().dual_perturb_mode = o.sched_dual_perturb_mode;
         if (o.heuristics && o.fj && !o.sub_mip && !sched_) {
             // (scheduling structure: list scheduling after the LP does better)
             Timed t(*this, "feasibility_jump");
@@ -432,6 +442,7 @@ private:
     }
     double rins_inc_ = INFINITY;
     bool fj_jump_ran_ = false;
+    bool sched_lp_ = false;   // the LPs run with sched_dual_perturb_mode
     CutPool pool_;                 // the root's and the tree's: a cut is added once
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
@@ -626,6 +637,7 @@ private:
         so.cutoff = inc_obj_;
         so.cut_rows_tail = tail;
         so.rens_retry = opt_.rens_retry && !sched_;
+        so.sched_hint = opt_.sched_hint || (bool)sched_;
         MipSolver sub(Q, so, cb_);
         SolveResult r = sub.solve();
         auto rs = std::make_shared<SolveStats>();
@@ -1324,7 +1336,7 @@ private:
     SolveResult branch_and_bound(double root_obj) {
         if (rc_closed_) return result("optimal", have_inc_, inc_obj_);
         lp_->options().residual_tol = opt_.lp_options.residual_tol;   // see solve()
-        lp_->options().dual_perturb_mode = opt_.lp_options.dual_perturb_mode;
+        lp_->options().dual_perturb_mode = sched_lp_ ? opt_.sched_dual_perturb_mode : opt_.lp_options.dual_perturb_mode;
         if (!opt_.node_dual_perturb) lp_->options().dual_perturb = false;
         // branch_implied: the implied integers become branching candidates
         // (Gurobi's presolve makes them integer)

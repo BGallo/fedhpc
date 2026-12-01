@@ -641,3 +641,8 @@ only weakened AF_N50_M2_R4's bound.
 - Tried: carrying the gate into restarts (a schedule hint, the parent's cutoff as incumbent):
   AF_N50_M2_R4 lost its proof (155959 / 155795 at 120 s) - the restart's dive and RINS find the
   improvements there. Top-level root only.
+- `sched_dual_perturb_mode` (1): on a detected schedule every LP perturbs with HiGHS's size
+  (fedlp mode 1; restarts inherit it by an internal sched_hint). AF_N100_M5_R0's node LPs stalled
+  7-23 k dual pivots after one bound change; mode 1 there: 57 vs 28 nodes in 60 s. Everywhere
+  (MIPLIB v28) it lost 26 vs 29; schedules only: Kramer kr_v46 25/36 at 14.7 s vs 15.4 s, MIPLIB
+  v29 28 vs 29 (nw04, not a schedule: noise).
