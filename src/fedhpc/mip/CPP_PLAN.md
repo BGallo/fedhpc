@@ -604,3 +604,20 @@ nothing (the last root LP leaves 206 of 300 binaries basic) and 56 k nodes follo
 - Not done yet: fedlp has no objective limit. Node and strong-branching LPs run to optimality and
   are pruned after (search.hpp obj >= cutoff()); HiGHS's dual stops once its objective passes
   the cutoff (confirmed on the unperturbed costs).
+
+## Round 21 (2026-12-01): objective limit in node LPs
+
+fedlp had no objective limit: node LPs ran to optimality and were pruned after.
+- fedlp `objective_limit` / Status::ObjectiveLimit: when the dual's (perturbed) objective passes
+  it, a bound with the true costs - c'x + sum_j [min over the model bounds of d_j t - d_j x_j],
+  d the maintained reduced costs less the perturbation - is checked (every 8 dual pivots and at
+  the start); past the limit the solve stops. Valid whatever the perturbation or dual feasibility.
+- LpRelaxation::set_objective_limit / LP_CUTOFF; `node_objective_limit` (on) sets the cutoff
+  around each node LP only (dives and heuristics solve to optimality). Stat lp_cutoffs.
+- 30 s each: neos17 45 k vs 37 k nodes (bound 0.1465 vs 0.1454), binkar10_1 30.8 k vs 27.5 k,
+  mik-250-20-75-4 144 k vs 142 k nodes.
+- MIPLIB v25: 29 solved / 170 feasible vs v24 28 / 171 (+pk1), 8 vs 2 faster, 33 vs 30 better
+  objectives. Kramer kr_v42 25/36, 15.8 s.
+- Next: strong branching's child LPs with the limit too.
+- scripts/mip_compare.py: solved / feasible / geomean per solver, and each variant against the
+  newest fedmip_vNN of a results file.
