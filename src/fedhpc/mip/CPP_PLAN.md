@@ -638,3 +638,6 @@ only weakened AF_N50_M2_R4's bound.
   proof). AF_N50_M2_R4 alone: optimal at 118.5 s (was 155925 / 155889 at 120 s; the dive and
   RENS took 17 s). Kramer kr_v44: 25/36, 15.4 s vs 15.9 s (TI_N50_M2_R0 95 vs 112 s); MIPLIB
   v27 29 / 170, unchanged.
+- Tried: carrying the gate into restarts (a schedule hint, the parent's cutoff as incumbent):
+  AF_N50_M2_R4 lost its proof (155959 / 155795 at 120 s) - the restart's dive and RINS find the
+  improvements there. Top-level root only.
