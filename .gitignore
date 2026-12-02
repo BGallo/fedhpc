@@ -55,3 +55,6 @@ BaPTree.dot
 /benchmarks/mip/miplib2017/benchmark-v2/
 /results/mip_bench/mps/
 /results/lp_replay/
+/benchmarks/mip/miplib2017/collection-selected/
+/benchmarks/mip/miplib2017/collection-indicator/
+/benchmarks/packing/bpplib/

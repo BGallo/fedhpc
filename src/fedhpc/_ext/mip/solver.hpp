@@ -30,6 +30,7 @@
 #include "fj_jump.hpp"
 #include "mps.hpp"
 #include "heuristics.hpp"
+#include "implications.hpp"
 #include "lp_relaxation.hpp"
 #include "model.hpp"
 #include "presolve.hpp"
@@ -58,7 +59,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -177,6 +178,13 @@ struct SolverOptions {
     int root_cut_score_mode = 0;    // 1: HiGHS's pool score (violation / (active entries x their norm)), adaptive threshold
     int root_cut_age_limit = 10;     // root cut rows basic this many rounds leave the LP (HiGHS's mip_lp_age_limit); 0: never
     bool root_cut_rc_fixing = true;
+    // HiGHS's implied-bound cuts from lazy probing of fractional binaries
+    // (HighsImplications::separateImpliedBounds); probing within impl_probe_work
+    // propagator entry visits per nonzero over the root
+    bool implied_bound_cuts = true;
+    double impl_probe_work = 2000.0;
+    int clique_sep = 1;             // clique separation: 0 greedy, 1 HiGHS's Bron-Kerbosch, 2 both
+    bool obj_propagation = true;    // the tree propagates c'x <= cutoff (HiGHS's objective propagation)
     int root_cut_propagation = 0;   // 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only short ones   // reduced-cost fixing between root cut rounds (HiGHS)
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
@@ -436,6 +444,7 @@ private:
     ScheduleStructure sched_;
     bool sched_original_ = false;   // the structure was found on the original problem
     CliqueTable cliques_;
+    Implications impl_;
     RootDuals rc_;
     bool have_rc_ = false, rc_closed_ = false;
     long long fixed_before_rc_ = 0;
@@ -898,6 +907,53 @@ private:
         if (r.found && P.feasible(r.x.data(), 1e-6, 1e-6)) try_solution(r.x, "feasibility_jump");
     }
 
+    // probe the fractional binaries not probed yet (fixing a side that is
+    // empty), then HiGHS's implied-bound cuts at x
+    std::vector<Cut> implied_bound_cuts(const std::vector<double>& x, const CutParams& par) {
+        const MipModel& P = P_;
+        std::vector<char> binary(P.n, 0);
+        std::vector<int> frac;
+        for (int j : P.int_idx) {
+            binary[j] = root_lb_[j] == 0.0 && root_ub_[j] == 1.0;
+            if (binary[j] && x[j] > opt_.int_tol && x[j] < 1.0 - opt_.int_tol) frac.push_back(j);
+        }
+        const double cap = opt_.impl_probe_work * (double)std::max<long long>(P.nnz(), 1000);
+        bool fresh = false;
+        std::vector<std::pair<int, double>> fix;
+        for (int j : frac) {
+            if (impl_.probed(j)) continue;
+            if (impl_.work() > cap || past_deadline()) break;
+            if (!fresh) prop_->reset(root_lb_.data(), root_ub_.data()), fresh = true;
+            const int r = impl_.probe(*prop_, j, root_lb_.data(), root_ub_.data(), binary,
+                                     cliques_.n() == P.n ? &cliques_ : nullptr);
+            if (r == -1) {
+                if (std::isfinite(inc_obj_)) rc_closed_ = true;
+                return {};
+            }
+            if (r == 0 || r == 1) fix.push_back({j, (double)r});
+        }
+        stats_.ints["impl_probes"] = impl_.probes(), stats_.ints["implications"] = impl_.implications();
+        if (!fix.empty()) {
+            std::vector<double> lb = root_lb_, ub = root_ub_;
+            for (auto [j, v] : fix) lb[j] = ub[j] = v;
+            prop_->reset(lb.data(), ub.data());
+            if (!prop_->propagate_all(20)) {
+                if (std::isfinite(inc_obj_)) rc_closed_ = true;
+                return {};
+            }
+            root_lb_ = prop_->lb(), root_ub_ = prop_->ub();
+            lp_->set_bounds(root_lb_, root_ub_);
+            stats_.ints["impl_probe_fixed"] += (long long)fix.size();
+        }
+        return impl_.separate(x.data(), frac, root_lb_.data(), root_ub_.data(), par);
+    }
+
+    template <class Take>
+    void take_cliques(Take& take, const std::vector<double>& x, const CutParams& par) {
+        if (opt_.clique_sep != 1) take(clique_cuts(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
+        if (opt_.clique_sep >= 1) take(clique_cuts_bk(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
+    }
+
     // MipSolver._build_cliques: from rows and probing; the cliques that are
     // not rows join the propagator
     void build_cliques() {
@@ -1092,6 +1148,7 @@ private:
         CutProgress ctl(lp.objective(), x, P, o);
         const auto t_cuts = Clock::now();
         impint_ = implied_integers(P);
+        impl_ = Implications(P.n);
         const std::vector<char>& impint = impint_;
         long long nimp = 0;
         for (int j = 0; j < P.n; ++j) nimp += impint[j] && !P.integer[j];
@@ -1121,11 +1178,16 @@ private:
             auto take = [&](std::vector<Cut>&& v) {
                 for (Cut& c : v) cuts.push_back(std::move(c));
             };
+            if (o.implied_bound_cuts) {
+                Timed t(*this, "implied_bounds");
+                take(implied_bound_cuts(x, par));
+                if (rc_closed_) break;
+            }
             if (o.gomory) take(gmi.separate(lp, x));
             if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
             if (o.cliques && cliques_.size()) {
                 Timed t(*this, "clique_cuts");
-                take(clique_cuts(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
+                take_cliques(take, x, par);
             }
             if (o.zerohalf) {
                 Timed t(*this, "zerohalf");
@@ -1535,6 +1597,7 @@ private:
         so.tree_cut_max_rows = o.tree_cut_max_rows;
         so.cut_age_limit = o.cut_age_limit;
         so.tree_cut_adaptive = o.tree_cut_adaptive;
+        so.obj_propagation = o.obj_propagation;
         return so;
     }
 
@@ -1549,7 +1612,7 @@ private:
         };
         const auto dl = Clock::now() + dur(0.01 * o.time_limit);
         if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
-        if (o.cliques && cliques_.size()) take(clique_cuts(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
+        if (o.cliques && cliques_.size()) take_cliques(take, x, par);
         if (o.zerohalf && !impint_.empty())
             take(zerohalf_cuts(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(), P.row_hi.data(),
                                impint_.data(), x.data(), root_lb_.data(), root_ub_.data(), par, ZeroHalfOptions{}, dl));

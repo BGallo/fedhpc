@@ -24,3 +24,14 @@ Use the official roster and test scripts for full benchmark claims.
 URLs: `https://miplib.zib.de/downloads/benchmark.zip`, the corresponding
 versioned metadata filenames under `/downloads/`, and
 `https://miplib.zib.de/WebData/instances/<instance>.mps.gz`.
+
+- `collection-selected.test` and `collection-selected/` (local, not in Git):
+  21 easy collection instances of the routing, packing and scheduling
+  families (groups vrp, drayage, bppc, binpack, csched, lectsched,
+  nursescheduling, coursetimetabling, aflow, fixed-cost-network-flow, ...;
+  under 300k nonzeros), downloaded 2026-12-02 from
+  `https://miplib.zib.de/WebData/instances/<instance>.mps.gz`. Nine more of
+  those families use INDICATORS sections (unsupported by fedmip and HiGHS)
+  and sit in `collection-indicator/`.
+- `benchmark_tags.json`, `collection_tags.json`: per-instance status, sizes,
+  group and constraint-class tags scraped from miplib.zib.de/tag_*.html.

@@ -69,9 +69,20 @@ def instances(name: str) -> list[Path]:
         return [MIPLIB / f"{s}.mps.gz" for s in MIPLIB_SETS[name]]
     if name == "miplib_all":   # the whole MIPLIB 2017 benchmark set (240 instances)
         return sorted(MIPLIB.glob("*.mps.gz"))
-    if name.startswith("list:"):   # MIPLIB instances named in a file, one per line
-        return [MIPLIB / f"{s.strip()}.mps.gz" for s in Path(name[5:]).read_text().split() if s.strip()]
+    if name.startswith("list:"):   # instances named in a file, one per line (MIPLIB, collection, generated)
+        return [_find(s.strip()) for s in Path(name[5:]).read_text().split() if s.strip()]
+    if name == "collection":   # selected MIPLIB collection instances (routing, packing, scheduling)
+        return [_find(s) for s in (MIPLIB.parent / "collection-selected.test").read_text().split()]
+    if (OUT / "sets" / f"{name}.txt").exists():   # generated sets (scripts/build_extra_benchmarks.py)
+        return [_find(s) for s in (OUT / "sets" / f"{name}.txt").read_text().split()]
     raise SystemExit(f"unknown set {name}")
+
+
+def _find(name: str) -> Path:
+    for d in (MIPLIB, MIPLIB.parent / "collection-selected", MPS):
+        if (d / f"{name}.mps.gz").exists():
+            return d / f"{name}.mps.gz"
+    raise SystemExit(f"no MPS for {name}")
 
 
 # --------------------------------------------------------------------- build

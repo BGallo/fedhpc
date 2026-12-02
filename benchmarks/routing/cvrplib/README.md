@@ -11,3 +11,8 @@ Respect each set's route-count and distance-rounding conventions. A best-known
 solution is not automatically a proof of optimality. Consult the upstream
 catalogue for current bounds and status; do not infer the fleet limit from
 an instance name without checking the set's rules.
+
+`../synthetic/` holds seeded A-style instances (uniform integer points in
+[0, 100]^2, demands 1-24, Q = 100) written by
+`scripts/build_extra_benchmarks.py cvrp` while CVRPLIB was unreachable
+(2026-12-02); they have no BKS.

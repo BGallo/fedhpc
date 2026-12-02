@@ -792,3 +792,28 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   tree does not close it in 44k nodes. ~20 instances HiGHS solves in <15 s fail here, mostly
   tree-level (propagation/conflicts), not root bound.
 - Benchmark noise: +-2 solved on Kramer, +-2-3 on MIPLIB at 60 s; single runs decide nothing.
+
+## Round 30 (2026-12-02): implied-bound cuts, Bron-Kerbosch cliques, objective propagation; benchmarks by class
+
+- drayage-25-27 against a HiGHS built from source with separator switches: HiGHS's first-root
+  bound 101175 drops to 97443 without implied-bound cuts and 97645 without clique cuts (ours
+  97896); the solve goes 3.8 s -> 11.6 / 33 s. Not the incumbent: HiGHS without heuristics 4.0 s,
+  fedmip with the optimum as cutoff still at 98.7k. See FEATURE_GAPS.md.
+- `implied_bound_cuts` (on, implications.hpp): HiGHS's separateImpliedBounds. Fractional binaries
+  are probed lazily (once each, impl_probe_work x nnz propagator work), implications recorded for
+  every column type, an empty side fixes the binary, binary implications join the clique table;
+  2-term cuts x_k <= U + (u' - U) x_j etc. drayage-25-27: optimum found, gap 8% -> 0.19%.
+- `clique_sep` (1): HiGHS's Bron-Kerbosch with pivoting and weight pruning over the positive-weight
+  literals (adjacency as a bit matrix); 0 the old greedy one, 2 both.
+- `obj_propagation` (on): the tree's propagator gets c'x <= cutoff as a row (HiGHS's objective
+  propagation); neutral on drayage/CVRP/aflow/nursesched.
+- Fix: Propagator::change left bounds crossed within tolerance (tighten() snapped them):
+  "lower bound above upper bound" from the LP (CVRP_S1000 in extra_v1).
+- New benchmarks (scripts/build_extra_benchmarks.py, mip_bench sets `collection`, `bpp_af`,
+  `cvrp_flow`): 21 MIPLIB collection instances (routing, packing, scheduling), 60 BPPLIB
+  arc-flow models (Valerio de Carvalho), 13 CVRP single-commodity flow models (A-n32-k5 and
+  seeded A-style synthetic; CVRPLIB was unreachable). scripts/mip_classify.py labels classes;
+  mip_compare prints per-class tables.
+- extra_v2 vs v41: 56 vs 53 solved, 14 vs 5 better objectives (routing 3 vs 2, scheduling 1 vs 0,
+  mixed_binary 2 vs 1); Gurobi 83, HiGHS 68. MIPLIB v42: 31 = 31 solved vs v39 (new drayage-25-23,
+  neos-1171448, pg; lost air05, hypothyroid-k1, n2seq36q), 43 vs 52 better objectives.

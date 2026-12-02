@@ -57,7 +57,8 @@ namespace fedmip {
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive)
+    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) \
+    X(bool, obj_propagation)
 
 struct SearchOptions {
     double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
@@ -103,6 +104,9 @@ struct SearchOptions {
     bool tree_cut_adaptive = true;
     int tree_cut_max_depth = 10;
     long long tree_cut_max_rows = 1000;
+    // the objective as a propagator row c'x <= cutoff (HiGHS's objective
+    // propagation): every node domain gets the incumbent's deductions
+    bool obj_propagation = true;
 };
 
 // Start-time branching's jobs (MipSolver._time_branch_setup): per job its
@@ -243,6 +247,7 @@ public:
         inc_obj_ = v, inc_ = std::move(y);
         ++stats_.solutions[source];
         if (cb_.incumbent) cb_.incumbent(inc_, inc_obj_, source);
+        cutoff_changed();
         rc_fix();
         return true;
     }
@@ -306,6 +311,8 @@ private:
     double inc_obj_ = INFINITY;
     RootDuals rc_;
     bool have_rc_ = false, rc_closed_ = false;
+    int obj_row_ = -1;          // the cutoff row in prop_ (obj_propagation)
+    bool obj_dirty_ = false;    // its side moved since the base domain was propagated
     long long fixed_before_rc_ = 0;
     double lost_bound_ = INFINITY;
     std::vector<LpRow> stash_;   // cut rows the LP shed by age (they come back when violated)
@@ -442,15 +449,39 @@ private:
     // the cutoff U, an improving solution has x_j <= l + (U - z) / d_j for a
     // column nonbasic at its lower bound l (symmetrically at an upper one);
     // the root domain shrinks, is propagated and becomes the trail's base.
+    void install_obj_row() {
+        if (!opt_.obj_propagation || obj_row_ >= 0) return;
+        std::vector<int> start{0}, col;
+        std::vector<double> val;
+        for (int j = 0; j < P_.n; ++j)
+            if (P_.c[j] != 0.0) col.push_back(j), val.push_back(P_.c[j]);
+        if (col.size() < 2) return;
+        start.push_back((int)col.size());
+        const double lo = -INFINITY, hi = INFINITY;
+        prop_.add_rows(1, start.data(), col.data(), val.data(), &lo, &hi);
+        obj_row_ = prop_.rows() - 1;
+        if (std::isfinite(inc_obj_)) {
+            cutoff_changed();
+            rc_fix();
+        }
+    }
+    void cutoff_changed() {
+        if (obj_row_ < 0 || !std::isfinite(inc_obj_)) return;
+        prop_.set_row_hi(obj_row_, cutoff() - P_.offset);
+        obj_dirty_ = true;
+    }
+
     void rc_fix() {
-        if (!have_rc_ || !std::isfinite(inc_obj_)) return;
+        if (!std::isfinite(inc_obj_)) return;
         const double co = cutoff();
         const double gap = co - rc_.z;
-        if (gap < 0) return;   // the bound is at the incumbent: the tree closes it
+        // gap < 0: the bound is at the incumbent, the tree closes it
+        const bool use_rc = have_rc_ && gap >= 0;
+        if (!use_rc && !obj_dirty_) return;
         const double tol = 1e-9;
         std::vector<double> lb = root_lb_, ub = root_ub_;
         long long count = 0;
-        if ((int)rc_.lurk_lo.size() == P_.n) {
+        if (use_rc && (int)rc_.lurk_lo.size() == P_.n) {
             const double eps = 1e-9 * (1.0 + std::fabs(co));
             for (int j : P_.int_idx) {
                 if (lb[j] == ub[j]) continue;
@@ -458,7 +489,7 @@ private:
                 else if (co < rc_.lurk_hi[j] - eps && lb[j] < 1.0) lb[j] = std::min(1.0, ub[j]), ++count;
             }
         }
-        for (int j = 0; j < P_.n; ++j) {
+        for (int j = 0; use_rc && j < P_.n; ++j) {
             if (rc_.free[j]) continue;
             const double d = rc_.d[j];
             if (rc_.status[j] == 1 && d > tol && std::isfinite(rc_.lb[j])) {
@@ -471,7 +502,8 @@ private:
                 if (nl > lb[j] + 1e-9) lb[j] = std::min(nl, ub[j]), ++count;
             }
         }
-        if (count == 0) return;
+        if (count == 0 && !obj_dirty_) return;
+        obj_dirty_ = false;
         stats_.rc_fixed += count;
         prop_.reset(lb.data(), ub.data());
         stack_.clear();
@@ -660,6 +692,7 @@ private:
         std::vector<double> x, y, lb, ub;
         std::vector<int> frac;
         last_log_ = Clock::now();
+        install_obj_row();
         while (!heap.empty() || nxt) {
             if (rc_closed_) {
                 heap.clear(), nxt.reset();

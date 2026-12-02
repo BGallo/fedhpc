@@ -169,6 +169,10 @@ public:
                 bad_row_ = -1;
                 return false;
             }
+            if (lb_[j] > ub_[j]) {   // crossing within tolerance: snap (as tighten)
+                const double mid = int_[j] ? std::round(lb_[j]) : 0.5 * (lb_[j] + ub_[j]);
+                set_bound(j, false, mid), set_bound(j, true, mid);
+            }
             wake(j);
         }
         return run(max_rounds);
@@ -193,6 +197,11 @@ public:
     }
     double row_lo(int i) const { return lo_[i]; }
     double row_hi(int i) const { return hi_[i]; }
+    // lower row i's upper side (the cutoff row after a new incumbent); the
+    // row is examined by the next propagation that reaches it
+    void set_row_hi(int i, double v) {
+        if (v < hi_[i]) hi_[i] = v;
+    }
     // column j's rows and coefficients
     int col_begin(int j) const { return cstart_[j]; }
     int col_end(int j) const { return cstart_[j + 1]; }

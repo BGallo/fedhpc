@@ -207,6 +207,10 @@ class MipOptions:
     sched_restart_min_fixed: float = 0.3     # on detected schedules
     cut_max_parallelism: float = 0.1         # a cut is skipped past this |cos| with one chosen (HiGHS: 0.1)
     root_cut_score_mode: int = 0             # 1: HiGHS's pool score (violation / (active entries x norm)), adaptive threshold
+    implied_bound_cuts: bool = True          # HiGHS's implied-bound cuts from lazy probing of fractional binaries
+    impl_probe_work: float = 2000.0          # their probing's propagator work, per nonzero
+    clique_sep: int = 1                      # 0 greedy clique cuts, 1 HiGHS's Bron-Kerbosch, 2 both
+    obj_propagation: bool = True             # the tree propagates c'x <= cutoff (HiGHS's objective propagation)
     root_cut_propagation: int = 0            # 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only cuts no longer than a model row
     root_cut_age_limit: int = 10             # root cut rows basic this many rounds leave the LP (HiGHS); 0: never
     root_cut_rc_fixing: bool = True          # reduced-cost fixing between root cut rounds, LP re-solved (HiGHS)

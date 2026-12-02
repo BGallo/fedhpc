@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <chrono>
 #include <cmath>
 #include <set>
@@ -225,6 +226,140 @@ inline std::vector<Cut> clique_cuts(const CliqueTable& t, const double* x, const
         std::vector<double> coef;
         double rhs = -1.0;
         for (int u : K) cols.push_back(u >> 1), coef.push_back(u & 1 ? 1.0 : -1.0), rhs += u & 1;
+        Cut c;
+        c.origin = "clique";
+        if (finish_cut(lb, ub, std::move(cols), std::move(coef), rhs, par, c) && c.efficacy(x) >= par.min_efficacy)
+            out.push_back(std::move(c));
+    }
+    return out;
+}
+
+// HiGHS's clique separation (HighsCliqueTable::separateCliques and
+// bronKerboschRecurse): Bron-Kerbosch with pivoting over the literals of
+// positive weight at x, pruned by weight (the clique's weight plus the
+// candidates' below minW = 1.05 stops a branch) and keeping only the most
+// violated maximal cliques found (a heavier one clears the list and raises
+// minW), within maxcalls recursions and maxcliques cliques. The candidates'
+// adjacency is a bit matrix over their positions (|P|^2 / 8 bytes, P capped
+// at max_p), so a neighbourhood query is a row scan with no table walk.
+// No zero-weight extension (HiGHS leaves ADD_ZERO_WEIGHT_VARS undefined).
+struct BkData {
+    std::vector<int> lit;                // candidate literals (positions 0..P-1)
+    std::vector<double> w;               // their weights
+    std::vector<uint64_t> adj;           // P x words bit matrix
+    size_t words = 0;
+    std::vector<int> R;
+    double wR = 0.0, minW = 1.05, tol = 1e-6;
+    int ncalls = 0, maxcalls = 10000, maxcliques = 100;
+    std::vector<std::vector<int>> cliques;   // positions
+    bool stop() const { return ncalls >= maxcalls || (int)cliques.size() >= maxcliques; }
+    bool adjacent(int a, int b) const { return (adj[(size_t)a * words + (b >> 6)] >> (b & 63)) & 1; }
+};
+
+inline void bk_recurse(BkData& d, std::vector<int>& P, int Plen, std::vector<int> X) {
+    double w = d.wR;
+    for (int i = 0; i < Plen; ++i) w += d.w[P[i]];
+    if (w < d.minW - d.tol) return;
+    if (Plen == 0 && X.empty()) {
+        if (d.minW < w - d.tol) {
+            d.maxcliques -= (int)d.cliques.size();
+            d.cliques.clear();
+            d.minW = w;
+        }
+        d.cliques.push_back(d.R);
+        return;
+    }
+    ++d.ncalls;
+    if (d.stop()) return;
+    double pw = -1.0;
+    int piv = -1;
+    for (int v : X)
+        if (d.w[v] > pw) {
+            pw = d.w[v], piv = v;
+            if (pw >= 1.0 - d.tol) break;
+        }
+    if (pw < 1.0 - d.tol)
+        for (int i = 0; i < Plen; ++i)
+            if (d.w[P[i]] > pw) {
+                pw = d.w[P[i]], piv = P[i];
+                if (pw >= 1.0 - d.tol) break;
+            }
+    std::vector<int> cand;   // P minus the pivot's neighbours
+    for (int i = 0; i < Plen; ++i)
+        if (!d.adjacent(piv, P[i])) cand.push_back(P[i]);
+    std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+        return d.w[a] != d.w[b] ? d.w[a] > d.w[b] : d.lit[a] > d.lit[b];
+    });
+    for (int v : cand) {
+        // P's neighbours of v to the front (the order of the rest is free)
+        int np = 0;
+        for (int i = 0; i < Plen; ++i)
+            if (d.adjacent(v, P[i])) std::swap(P[i], P[np++]);
+        std::vector<int> nx;
+        for (int u : X)
+            if (d.adjacent(v, u)) nx.push_back(u);
+        // the recursion permutes P[0, np) only; save it for the removal below
+        d.R.push_back(v);
+        d.wR += d.w[v];
+        bk_recurse(d, P, np, std::move(nx));
+        if (d.stop()) return;
+        d.R.pop_back();
+        d.wR -= d.w[v];
+        w -= d.w[v];
+        if (w < d.minW) return;
+        int vpos = -1;
+        for (int i = 0; i < Plen; ++i)
+            if (P[i] == v) {
+                vpos = i;
+                break;
+            }
+        if (vpos < 0) return;
+        std::swap(P[vpos], P[--Plen]);
+        X.push_back(v);
+    }
+}
+
+inline std::vector<Cut> clique_cuts_bk(const CliqueTable& t, const double* x, const double* lb, const double* ub,
+                                       const CutParams& par, int max_p = 4096, double tol = 1e-6) {
+    std::vector<Cut> out;
+    if (t.size() == 0) return out;
+    BkData d;
+    d.tol = tol;
+    std::vector<int> pos(2 * (size_t)t.n(), -1);
+    std::vector<std::pair<double, int>> lw;
+    for (int l : t.literals()) {
+        const double v = literal_value(x, l);
+        if (v > tol) lw.push_back({v, l});
+    }
+    if (lw.size() < 2) return out;
+    if ((int)lw.size() > max_p) {   // the heaviest max_p literals
+        std::partial_sort(lw.begin(), lw.begin() + max_p, lw.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        lw.resize(max_p);
+    }
+    const int np = (int)lw.size();
+    for (int k = 0; k < np; ++k) d.lit.push_back(lw[k].second), d.w.push_back(lw[k].first), pos[lw[k].second] = k;
+    d.words = ((size_t)np + 63) / 64;
+    d.adj.assign((size_t)np * d.words, 0);
+    for (int k = 0; k < np; ++k)
+        for (int c : t.lit_cliques(d.lit[k]))
+            for (int u : t.clique(c)) {
+                const int q = pos[u];
+                if (q >= 0 && q != k) d.adj[(size_t)k * d.words + (q >> 6)] |= uint64_t{1} << (q & 63);
+            }
+    std::vector<int> P(np);
+    for (int k = 0; k < np; ++k) P[k] = k;
+    bk_recurse(d, P, np, {});
+    for (const auto& K : d.cliques) {
+        std::vector<int> key;
+        for (int q : K) key.push_back(d.lit[q]);
+        std::sort(key.begin(), key.end());
+        bool dup = false;
+        for (size_t k = 1; k < key.size(); ++k) dup |= key[k] / 2 == key[k - 1] / 2;
+        if (dup || key.size() < 2) continue;
+        std::vector<int> cols;
+        std::vector<double> coef;
+        double rhs = -1.0;
+        for (int u : key) cols.push_back(u >> 1), coef.push_back(u & 1 ? 1.0 : -1.0), rhs += u & 1;
         Cut c;
         c.origin = "clique";
         if (finish_cut(lb, ub, std::move(cols), std::move(coef), rhs, par, c) && c.efficacy(x) >= par.min_efficacy)
