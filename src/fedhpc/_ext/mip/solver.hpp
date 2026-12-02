@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -149,6 +149,12 @@ struct SolverOptions {
     // on a schedule, an incumbent this close to the root bound (relative) skips
     // the root dive and RENS (proof first)
     double sched_proof_gap = 0.01;
+    // the root's LPs (root LP, cut rounds) restart cold under this perturbation
+    // mode when the dual stalls (fedlp dual_stall_mode; -1: never). comp07-2idx's
+    // cut LP 20.8 -> 4.5 s, neos-933966's root >30 -> 6.4 s; in the tree's warm
+    // solves it lost (v34, load-contaminated); root only, clean v35: comp07-2idx and
+    // fastxgemm-n2r6s0t2 incumbents worse (A/B), so
+    int root_dual_stall_mode = -1;  // 2 (HiGHS exact perturbation, cold restart on stall): v35 +1 solved, objectives 12 better vs 20 worse; off
     bool cut_resolve_cold = false;   // a cut round's stalled warm re-solve restarts cold (fedlp's crash basis); off: the round budget ran out first on comp07-2idx
     // the dual's cost perturbation in every LP of a schedule (-1: lp_options').
     // HiGHS's size (fedlp mode 1) on Kramer: node LPs of AF_N100_M5_R0 stalled
@@ -294,6 +300,7 @@ public:
         // stalled the dual (20 s -> 119 s of root cuts). The tree, with one
         // solve per node, gets fedlp's residual confirmation (branch_and_bound).
         lp_->options().residual_tol = 0.0;
+        lp_->options().dual_stall_mode = o.root_dual_stall_mode;
         if (o.root_dual_perturb_mode >= 0) lp_->options().dual_perturb_mode = o.root_dual_perturb_mode;
         if (const NetworkForm* N = lp_->network()) {
             long long k = 0;
@@ -1371,6 +1378,7 @@ private:
     SolveResult branch_and_bound(double root_obj) {
         if (rc_closed_) return result("optimal", have_inc_, inc_obj_);
         lp_->options().residual_tol = opt_.lp_options.residual_tol;   // see solve()
+        lp_->options().dual_stall_mode = opt_.lp_options.dual_stall_mode;
         lp_->options().dual_perturb_mode = sched_lp_ ? opt_.sched_dual_perturb_mode : opt_.lp_options.dual_perturb_mode;
         if (!opt_.node_dual_perturb) lp_->options().dual_perturb = false;
         // branch_implied: the implied integers become branching candidates

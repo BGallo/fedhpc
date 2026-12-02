@@ -186,6 +186,7 @@ class MipOptions:
     node_objective_limit: bool = True     # node LPs stop at the cutoff instead of solving to optimality (HiGHS)
     sched_proof_gap: float = 0.01         # schedules: incumbent this close to the root bound skips dive and RENS
     sched_dual_perturb_mode: int = 1      # schedules: the dual perturbation of every LP (fedlp mode; -1: lp_options')
+    root_dual_stall_mode: int = -1        # 2: root LPs restart cold under this perturbation when the dual stalls (-1: never)
     root_recut: bool = True               # a second root cut loop after the root heuristics fixed columns
     gomory_min_frac: float = 0.01         # least fractionality of a Gomory row (HiGHS's 1e-3 lost MIPLIB v24)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s

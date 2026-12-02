@@ -118,7 +118,8 @@ struct ScopeTimer {
 
 // ObjectiveLimit: the dual proved the LP's value above opt.objective_limit
 // (a rigorous bound on the true costs) and stopped there
-enum class Status : int { Optimal = 0, Infeasible = 1, Unbounded = 2, IterationLimit = 3, Numerical = 5, ObjectiveLimit = 6 };
+enum class Status : int { Optimal = 0, Infeasible = 1, Unbounded = 2, IterationLimit = 3, Numerical = 5, ObjectiveLimit = 6,
+                          Stalled = 7 /* (internal to the dual phase) */ };
 
 struct Options {
     double primal_tol = 1e-9;    // primal feasibility
@@ -235,8 +236,11 @@ struct Options {
     int dual_refactor_interval = 200;
     double dual_perturb_scale = 1e-6;
     // 0: perturbations dual_perturb_scale (1 + |c_j|) U[0.5, 1.5); 1: HiGHS's
-    // base from the largest cost (dual_phase)
+    // base from the largest cost (dual_phase); 2: HiGHS's HEkk::initialiseCost
+    // exactly (basic columns too, by bound type, a fixed value per column)
     int dual_perturb_mode = 0;
+    // a stalled dual phase starts over under this perturbation mode (-1: never)
+    int dual_stall_mode = -1;   // (the MIP's root turns it on; everywhere it lost MIPLIB v34 21 vs 41)
     int work_min = 500;
     double work_per_row = 3.0;
     // warm_start reaches a basis that differs from the current one in at
@@ -277,6 +281,7 @@ struct Stats {
     // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one
     int dual_exit = 0;
     long long dse_resets = 0;
+    long long dual_stall_switches = 0;   // dual phases restarted under dual_stall_mode
     long long basis_repairs = 0;   // singular bases repaired with logicals
     // warm starts taken by factor updates, their updates, and warm starts
     // that refactorised (counted since the last reset_stats)
@@ -345,7 +350,19 @@ public:
         degenerate_ = 0;
         if (refresh_duals_ && basis_valid_) compute_y(), compute_d();
         refresh_duals_ = false;
+        stall_used_ = false;
         Status s = solve_impl();
+        if (s == Status::Stalled) {
+            // once more from the crash basis, under the other perturbation
+            ++stats_.dual_stall_switches;
+            stall_used_ = true;
+            const int keep = opt.dual_perturb_mode;
+            opt.dual_perturb_mode = opt.dual_stall_mode;
+            crash();
+            s = basis_valid_ ? solve_impl() : Status::Numerical;
+            opt.dual_perturb_mode = keep;
+            if (s == Status::Stalled) s = Status::IterationLimit;
+        }
         stats_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return s;
     }
@@ -1675,7 +1692,29 @@ private:
     // set-partitioning master stop tying at t = 0 (as HiGHS and Clp do).
     // The true costs come back afterwards, with fresh duals and reduced
     // costs, and the primal path cleans up what they leave.
+    // The dual phase under the default perturbation, watched for a stall (the
+    // perturbed objective risen by less than 1e-6 relative over max(2000, m/4)
+    // pivots); a stalled one starts over under dual_stall_mode. No single
+    // perturbation wins: comp07-2idx's cut LP stalls under mode 0 (38.6 k
+    // pivots, 20 s) and takes 4.1 k under HiGHS's (mode 2), neos-933966's root
+    // likewise (>30 s, 5.2 s), but mzzv11's root takes 0.8 s under mode 0 and
+    // never finishes under modes 1 and 2.
+    // (a stall goes up to solve(), which starts over cold: the stalled basis
+    // under the other mode went nowhere - comp07's cut LP 50 k pivots, where
+    // mode 2 from the crash basis takes 4.1 k)
     Status dual_phase() {
+        const int alt = opt.dual_stall_mode;
+        stall_watch_ = !stall_used_ && opt.dual_perturb && alt >= 0 && alt != opt.dual_perturb_mode;
+        Status st = dual_phase_mode(opt.dual_perturb_mode);
+        stall_watch_ = false;
+        return st;
+    }
+    bool stall_used_ = false;   // this solve already started over once
+    bool stall_watch_ = false;
+    long long stall_it0_ = 0;
+    double stall_obj_ = 0.0;
+
+    Status dual_phase_mode(int mode) {
         if (!opt.dual_perturb) {
             Status st = dual_phase_core();
             compute_d();   // fixed columns' reduced costs were not maintained
@@ -1690,7 +1729,7 @@ private:
         // fixed base is tens of times smaller, and the dual crawls in steps
         // of its size (trento1, qap10: 7-20x HiGHS's pivots)
         double base = opt.dual_perturb_scale, rlo = 0.5;
-        if (opt.dual_perturb_mode == 1) {
+        if (mode == 1 || mode == 2) {
             double bigc = 0.0;
             int boxed = 0, live = 0;
             for (int j = M_.rows(); j < n; ++j) {
@@ -1703,6 +1742,51 @@ private:
             if (live > 0 && boxed < 0.01 * live) bigc = std::min(bigc, 1.0);
             base = 5e-7 * bigc, rlo = 1.0;   // (1 + U[0, 1))
         }
+        if (mode == 2) {
+            // HiGHS's HEkk::initialiseCost exactly: every structural, basic ones
+            // too, by its bound type (lower: +, upper: -, boxed: the cost's sign,
+            // free and fixed: none), a fixed random value per column; logicals
+            // +-1e-12. Basics move y, so reduced costs are recomputed and any
+            // nonbasic left on the wrong side is shifted to zero (its cost moves
+            // by that much more, kept with the perturbation in cshift_)
+            if ((int)cshift_.size() != n) cshift_.assign(n, 0.0);
+            auto rnd = [](unsigned long long k) {
+                k += 0x9E3779B97F4A7C15ull;
+                k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9ull;
+                k = (k ^ (k >> 27)) * 0x94D049BB133111EBull;
+                return (double)((k ^ (k >> 31)) >> 11) * (1.0 / 9007199254740992.0);
+            };
+            for (int j = 0; j < n; ++j) {
+                if (st_[j] == DEAD) continue;
+                const double l = M_.lb(j), u = M_.ub(j), c = M_.obj(j);
+                double sh = 0.0;
+                if (j < M_.rows()) {
+                    continue;   // (logicals carry no cost here: HiGHS's +-1e-12 left out)
+                } else {
+                    const double xp = (1.0 + rnd(j)) * (std::fabs(c) + 1.0) * base;
+                    if (!std::isfinite(l) && !std::isfinite(u)) sh = 0.0;
+                    else if (!std::isfinite(u)) sh = xp;
+                    else if (!std::isfinite(l)) sh = -xp;
+                    else if (l != u) sh = c >= 0 ? xp : -xp;
+                }
+                if (sh == 0.0) continue;
+                saved.push_back({j, c});
+                M_.set_obj(j, c + sh);
+                cshift_[j] = sh;
+            }
+            compute_y(), compute_d();
+            for (int j = M_.rows(); j < n; ++j) {
+                const char sj = st_[j];
+                if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
+                const double dj = d_[j];
+                const bool bad = (sj == AT_LB && dj < -dtol(j)) || (sj == AT_UB && dj > dtol(j));
+                if (!bad) continue;
+                if (cshift_[j] == 0.0) saved.push_back({j, M_.obj(j)});
+                M_.set_obj(j, M_.obj(j) - dj);
+                cshift_[j] -= dj;
+                d_[j] = 0.0;
+            }
+        } else {
         // (a fixed hashed value per column, as HiGHS draws one per column,
         // was mixed: binkar10_1 +19 % nodes, mc11 -13 %, timtab1 -46 %)
         for (int j = M_.rows(); j < n; ++j) {   // structurals (slacks have no cost)
@@ -1718,9 +1802,11 @@ private:
             cshift_[j] = sh;
             d_[j] += sh;   // nonbasic: y is unchanged
         }
+        }
         Status st = dual_phase_core();
         stats_.dual_status = (int)st;
-        for (auto [j, c] : saved) M_.set_obj(j, c), cshift_[j] = 0.0;
+        // (restored in reverse: a column shifted twice keeps its first saved, true cost)
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) M_.set_obj(it->first, it->second), cshift_[it->first] = 0.0;
         compute_y(), compute_d();
         cand_valid_ = false, next_valid_ = false;
         return st;
@@ -1885,8 +1971,15 @@ private:
         ++stats_.dual_solves;
         cand_valid_ = false;
         if (past_objective_limit()) return Status::ObjectiveLimit;
+        stall_it0_ = stats_.dual_iterations, stall_obj_ = -kInf;
+        const long long stall_window = std::max<long long>(2000, m / 4);
         while (true) {
             if (out_of_budget()) return Status::IterationLimit;
+            if (stall_watch_ && stats_.dual_iterations - stall_it0_ >= stall_window) {
+                const double ob = objective();
+                if (ob < stall_obj_ + 1e-6 * (1.0 + std::fabs(ob))) return Status::Stalled;
+                stall_obj_ = ob, stall_it0_ = stats_.dual_iterations;
+            }
             if ((stats_.dual_iterations & 7) == 7 && past_objective_limit()) return Status::ObjectiveLimit;
             FEDLP_LAP_START;
             // leaving row: the largest violation^2 / beta_i (dual steepest
@@ -2386,7 +2479,7 @@ private:
             if (!df && try_flip) df = flip_to_dual_feasible();
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
-                if (s == Status::ObjectiveLimit) return s;
+                if (s == Status::ObjectiveLimit || s == Status::Stalled) return s;
                 stats_.post_dual_infeas = infeasibility();
                 if (s == Status::Infeasible) {
                     if (certified_infeasible()) return s;

@@ -60,6 +60,7 @@ VARIANTS = {
     "no_node_objective_limit": {"node_objective_limit": False},
     "no_sched_proof_first": {"sched_proof_gap": 0.0},
     "sched_perturb_default": {"sched_dual_perturb_mode": -1},
+    "root_stall_switch": {"root_dual_stall_mode": 2},
     "gomory_frac_001": {"gomory_min_frac": 0.001},
     "rins_after_rens": {"rins_before_rens": False},
     "eager_tree_restart": {"restart_min_fixed": 0.1, "restart_tree_nodes": 10**9},

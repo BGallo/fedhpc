@@ -708,3 +708,17 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
 - Skipping BFRT flips at zero-step breakpoints: worse (the re-solve's objective ran to 980). Reverted.
 - Next: the dual's degeneracy handling itself (HiGHS's perturbation is per column at the dual's
   start incl. basics, and it cleans up with the primal); measure on the dumped LPs.
+
+## Round 25 (2026-12-01): HiGHS's perturbation and a stall switch in fedlp (off)
+
+- fedlp `dual_perturb_mode=2` mirrors HEkk::initialiseCost (basics too, sign by bound type,
+  a fixed hashed random per column, a shift correcting wrong-signed nonbasic duals). Alone it
+  fixes comp07-2idx's cut LP but breaks mzzv11.
+- Stall detection: objective up < 1e-6 relative over max(2000, m/4) pivots -> Status::Stalled;
+  solve() restarts once cold (crash) under `dual_stall_mode`. comp07_r3 4.5 s, neos-933966
+  root 6.4 s, the rest unchanged.
+- In every LP it lost (v34, but that run and kr_v51 were contaminated by other processes on
+  the machine: load 17-27; disregard). Root only (`root_dual_stall_mode=2`), clean v35 vs v32:
+  30 vs 29 solved (piperout-08), 168 vs 171 feasible, objectives 12 better vs 20 worse; kr_v52
+  = kr_v49 (25/36, 16.1 s). A/B at 60 s: csched008 and neos-4413714-turia are path noise,
+  comp07-2idx (21 vs 11) and fastxgemm-n2r6s0t2 (872 vs 527) worse with it. Default -1.
