@@ -58,7 +58,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
+    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
@@ -127,7 +127,10 @@ struct SolverOptions {
     // always, 2 when a scheduling structure (time-indexed or arc-flow) was
     // found. Kramer (kr_v26/27): gap 2.8e-2 -> 5e-4 / 5.6e-2 -> 2.8e-2,
     // solved even; MIPLIB 240 (v11/v12): 2 fewer solved when always on.
-    int root_barrier = 2;
+    // 3: also when root_barrier_flow_share of the rows are flow conservation
+    // (arc-flow bin packing: BPP Hard28 root LP 79 s simplex, 3.9 s barrier)
+    int root_barrier = 3;
+    double root_barrier_flow_share = 0.3;
     bool root_barrier_network = true;        // also on a network-form LP (time-indexed blocks)
     double root_barrier_time_share = 0.3;      // ... for at most this share of the time limit
     double root_barrier_probe_pivots = 3.0;    // the dual's probe first: rows x this many pivots
@@ -948,6 +951,24 @@ private:
         return impl_.separate(x.data(), frac, root_lb_.data(), root_ub_.data(), par);
     }
 
+    // the share of rows that are flow conservation: equalities of +-1
+    // entries with both signs (network / arc-flow structure)
+    static double flow_fraction(const MipModel& P) {
+        if (P.m == 0) return 0.0;
+        long long flow = 0;
+        for (int i = 0; i < P.m; ++i) {
+            if (P.row_lo[i] != P.row_hi[i] || P.row_len(i) < 2) continue;
+            bool unit = true, pos = false, neg = false;
+            for (int e = P.rstart[i]; e < P.rstart[i + 1] && unit; ++e) {
+                const double v = P.val[e];
+                unit = std::fabs(std::fabs(v) - 1.0) < 1e-12;
+                pos |= v > 0, neg |= v < 0;
+            }
+            flow += unit && pos && neg;
+        }
+        return (double)flow / P.m;
+    }
+
     template <class Take>
     void take_cliques(Take& take, const std::vector<double>& x, const CutParams& par) {
         if (opt_.clique_sep != 1) take(clique_cuts(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
@@ -1001,7 +1022,8 @@ private:
         // (miplib240_v11: neos-1354092 2.6 -> 19.9 s, neos-960392 1.1 ->
         // 14.4 s), where it does not the barrier won (qap10 60 -> 5 s,
         // AF_N100_M5_R0 72 -> 5.5 s, rail507 5.3 -> 1.6 s).
-        const bool use_barrier = opt_.root_barrier == 1 || (opt_.root_barrier == 2 && (bool)sched_);
+        const bool use_barrier = opt_.root_barrier == 1 || (opt_.root_barrier >= 2 && (bool)sched_) ||
+                                 (opt_.root_barrier == 3 && flow_fraction(P) >= opt_.root_barrier_flow_share);
         if (use_barrier && (opt_.root_barrier_network || !lp.network()) && P.n >= 2 * P.m && P.n >= 2000) {
             {
                 cold();

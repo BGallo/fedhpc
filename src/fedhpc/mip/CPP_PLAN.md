@@ -817,3 +817,9 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
 - extra_v2 vs v41: 56 vs 53 solved, 14 vs 5 better objectives (routing 3 vs 2, scheduling 1 vs 0,
   mixed_binary 2 vs 1); Gurobi 83, HiGHS 68. MIPLIB v42: 31 = 31 solved vs v39 (new drayage-25-23,
   neos-1171448, pg; lost air05, hypothyroid-k1, n2seq36q), 43 vs 52 better objectives.
+- `root_barrier` 3 (new default): the barrier root also when >= 30% of the rows are flow
+  conservation (`root_barrier_flow_share`). Hard28 BPP119 root LP 79 s (primal or dual simplex,
+  ~300k pivots; HiGHS's simplex 40k, 10 s) -> barrier + crossover 3.9 s, solved at the root in
+  11.5 s. extra_v3: 58 vs 56 solved (Hard28 +4; Falkenauer t501 x2 and Schwerin2 BPP1 lost: no
+  incumbent within ~45 s either way, a primal-heuristic gap); MIPLIB network_flow class (v43,
+  30 instances): 4 vs 5 (supportcase6).
