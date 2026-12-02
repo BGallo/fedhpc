@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -166,7 +166,13 @@ struct SolverOptions {
     // but 1e-3 lost MIPLIB v24 (28 vs 29 solved, 22 vs 25 better objectives)
     double gomory_min_frac = 0.01;
     bool root_recut = true;       // another root cut loop over the domain the root heuristics fixed
-    double restart_min_fixed = 0.3;
+    // a root restart once reduced-cost fixing has fixed this share of the
+    // integer columns. HiGHS restarts at 2.5 % (evaluateRootNode); 0.3 before:
+    // MIPLIB v35 objectives 28 better vs 16 worse at 0.025 (neos-860300 proven,
+    // HiGHS restarts there 8 times), 29 vs 30 solved within noise. On schedules
+    // it cost Kramer time (kr_v52 16.7 vs 16.1 s): 0.3 there
+    double restart_min_fixed = 0.025;
+    double sched_restart_min_fixed = 0.3;
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
     // rooted at 155524 where the first root's cuts had reached 155673)
@@ -611,13 +617,16 @@ private:
         stats_.ints["rc_fixed_cols"] = fixed;
     }
 
+    double restart_frac() const {
+        return (sched_ || opt_.sched_hint) ? opt_.sched_restart_min_fixed : opt_.restart_min_fixed;
+    }
     bool restart_due() const {
         if (!(opt_.restart && opt_.rc_fixing) || !std::isfinite(inc_obj_)) return false;
         const long long n_int = (long long)P_.int_idx.size();
         if (n_int == 0 || elapsed() > 0.8 * opt_.time_limit) return false;
         long long fixed = 0;
         for (int j : P_.int_idx) fixed += root_lb_[j] == root_ub_[j];
-        return fixed - fixed_before_rc_ >= opt_.restart_min_fixed * n_int;
+        return fixed - fixed_before_rc_ >= restart_frac() * n_int;
     }
 
     // MipSolver._restart: the problem restricted to the root domain solved
@@ -1329,7 +1338,7 @@ private:
         so.conflict_max_depth = o.conflict_max_depth, so.conflict_max_size = o.conflict_max_size;
         so.conflict_batch = o.conflict_batch, so.rc_fixing = o.rc_fixing, so.node_rc_fixing = o.node_rc_fixing;
         so.node_objective_limit = o.node_objective_limit;
-        so.restart = o.restart, so.restart_min_fixed = o.restart_min_fixed, so.restart_tree_nodes = o.restart_tree_nodes;
+        so.restart = o.restart, so.restart_min_fixed = restart_frac(), so.restart_tree_nodes = o.restart_tree_nodes;
         so.verbose = o.verbose && !o.sub_mip, so.log_interval = o.log_interval;
         so.iterations0 = lp_->iterations(), so.time_branch_min_spread = o.time_branch_min_spread;
         so.user_frequency = cb_.user_heuristic ? o.callback_frequency : 0;

@@ -722,3 +722,16 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   30 vs 29 solved (piperout-08), 168 vs 171 feasible, objectives 12 better vs 20 worse; kr_v52
   = kr_v49 (25/36, 16.1 s). A/B at 60 s: csched008 and neos-4413714-turia are path noise,
   comp07-2idx (21 vs 11) and fastxgemm-n2r6s0t2 (872 vs 527) worse with it. Default -1.
+
+## Round 26 (2026-12-01): HiGHS's restart threshold
+
+- neos-860300: HiGHS's cuts and RINS reach 3050 / 3201 at the root, then 8 restarts (it restarts
+  at 2.5 % inactive integers at the root's end, any on the first; HighsMipSolverData::
+  evaluateRootNode). Here one restart on 134 of 1224 fixed, 60 s at 3267 / 2987.
+- `restart_min_fixed` 0.3 -> 0.025; `sched_restart_min_fixed` 0.3 (detected schedules).
+  Variants on v35: 0.1 28 solved / 31 vs 12 better objectives, 0.025 29 / 28 vs 16; Kramer
+  0.025 25/36 at 16.7 s vs 16.1. Confirmed v36: 30 solved (neos-860300 in, air05 out), 173 vs
+  168 feasible, 27 vs 16 better objectives; kr_v53 25/36 at 15.9 s.
+- Next: HiGHS rc-fixes with the lurking bounds inside each separation round and re-solves the
+  LP over the propagated domain (HighsSeparation::separationRound); ours does it only after
+  the root heuristics (root_recut).

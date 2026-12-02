@@ -64,6 +64,8 @@ VARIANTS = {
     "gomory_frac_001": {"gomory_min_frac": 0.001},
     "rins_after_rens": {"rins_before_rens": False},
     "eager_tree_restart": {"restart_min_fixed": 0.1, "restart_tree_nodes": 10**9},
+    "late_restart": {"restart_min_fixed": 0.3},
+    "sched_early_restart": {"sched_restart_min_fixed": 0.025},
     "no_cliques": {"cliques": False},
     "no_conflicts": {"conflicts": False},
     "no_fj": {"fj": False},
