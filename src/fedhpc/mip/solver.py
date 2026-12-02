@@ -53,8 +53,8 @@ class MipOptions:
     feas_tol: float = 1e-6
     presolve: bool = True
     presolve_options: dict = field(default_factory=dict)   # presolve()'s switches (doubletons=False, ...)
-    cut_rounds: int = 80
-    cuts_per_round: int = 200
+    cut_rounds: int = 200
+    cuts_per_round: int = 50
     gomory: bool = True
     covers: bool = True
     cmir: bool = True
@@ -204,6 +204,8 @@ class MipOptions:
     branch_implied: bool = False          # the tree branches on implied integers too
     restart_min_fixed: float = 0.025         # HiGHS's 2.5 %
     sched_restart_min_fixed: float = 0.3     # on detected schedules
+    cut_max_parallelism: float = 0.1         # a cut is skipped past this |cos| with one chosen (HiGHS: 0.1)
+    root_cut_age_limit: int = 10             # root cut rows basic this many rounds leave the LP (HiGHS); 0: never
     root_cut_rc_fixing: bool = True          # reduced-cost fixing between root cut rounds, LP re-solved (HiGHS)
     # restarts may chain (a restart's sub-solve restarts again) up to
     # restart_max deep, as HiGHS's root does (5 restarts on neos-911970);

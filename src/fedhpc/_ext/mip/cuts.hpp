@@ -949,6 +949,7 @@ inline std::vector<Cut> cmir_cuts(const MipModel& P, const double* x, const doub
 class CutPool {
 public:
     explicit CutPool(CutParams par = {}) : par_(par) {}
+    void set_max_parallelism(double v) { par_.max_parallelism = v; }
 
     std::vector<Cut> select(std::vector<Cut>& cuts, const std::vector<double>& x, int max_cuts) {
         std::vector<std::pair<double, int>> scored;

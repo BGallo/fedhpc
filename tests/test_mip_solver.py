@@ -67,6 +67,8 @@ VARIANTS = {
     "late_restart": {"restart_min_fixed": 0.3},
     "sched_early_restart": {"sched_restart_min_fixed": 0.025},
     "no_root_cut_rc_fixing": {"root_cut_rc_fixing": False},
+    "no_root_cut_aging": {"root_cut_age_limit": 0},
+    "many_parallel_cuts": {"cuts_per_round": 200, "cut_max_parallelism": 0.99, "cut_rounds": 80},
     "probe_once_20_rounds": {"presolve_options": {"probe_max_calls": 1, "probe_rounds": 20}},
     "no_cliques": {"cliques": False},
     "no_conflicts": {"conflicts": False},

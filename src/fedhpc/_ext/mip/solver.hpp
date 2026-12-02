@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(double, cut_max_parallelism)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -68,7 +68,7 @@ struct SolverOptions {
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6, int_tol = 1e-6, feas_tol = 1e-6;
     bool presolve = true;
-    int cut_rounds = 80, cuts_per_round = 200;
+    int cut_rounds = 200, cuts_per_round = 50;   // v39: 50 near-orthogonal cuts a round beat 200 (31 vs 28 solved)
     bool gomory = true, covers = true, cmir = true, zerohalf = true;
     // HiGHS's path aggregation with lifted covers and c-MIR (cutgen.hpp)
     bool path_cuts = true;
@@ -173,6 +173,8 @@ struct SolverOptions {
     // it cost Kramer time (kr_v52 16.7 vs 16.1 s): 0.3 there
     double restart_min_fixed = 0.025;
     double sched_restart_min_fixed = 0.3;
+    double cut_max_parallelism = 0.1;    // a cut is skipped past this |cos| with one chosen (HiGHS: 0.1)
+    int root_cut_age_limit = 10;     // root cut rows basic this many rounds leave the LP (HiGHS's mip_lp_age_limit); 0: never
     bool root_cut_rc_fixing = true;   // reduced-cost fixing between root cut rounds (HiGHS)
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
@@ -981,6 +983,7 @@ private:
         CutParams par;
         par.gomory_min_frac = o.gomory_min_frac;
         CutPool& pool = pool_;
+        pool.set_max_parallelism(o.cut_max_parallelism);
         int stall = 0;
         double best = root_obj;
         const double lp_secs = stats_.time.count("root_lp") ? stats_.time["root_lp"] : INFINITY;
@@ -1002,6 +1005,9 @@ private:
         const double budget = o.cut_time_share * o.time_limit;
         double last_round = 0.0;
         std::vector<double> y;
+        std::vector<int> age;   // LP cut rows' ages (cut_age_limit)
+        std::vector<Cut> aged;
+        long long age_epochs = 0;
         for (int rnd = 0; rnd < max_rounds; ++rnd) {
             const double used = std::chrono::duration<double>(Clock::now() - t_cuts).count();
             if (elapsed() > 0.5 * o.time_limit || used + last_round > budget) break;
@@ -1062,6 +1068,17 @@ private:
                     std::fprintf(stderr, " %s %g/%g len %.0f eff %.3g;", k.c_str(), a[1], a[0], a[1] > 0 ? a[2] / a[1] : 0.0, a[3]);
                 std::fprintf(stderr, "\n");
             }
+            // aged-out cuts violated again come back (HiGHS separates its pool every round)
+            if (!aged.empty()) {
+                std::vector<Cut> keep;
+                int back = 0;
+                for (Cut& c : aged) {
+                    if (back < o.cuts_per_round && c.efficacy(x.data()) >= par.min_efficacy) sel.push_back(std::move(c)), ++back;
+                    else keep.push_back(std::move(c));
+                }
+                aged.swap(keep);
+                stats_.ints["cuts_readded"] += back;
+            }
             if (sel.empty()) break;
             std::vector<LpRow> rows;
             for (const Cut& c : sel) rows.push_back({c.cols, c.coef, c.rhs, INFINITY, c.rank});
@@ -1121,6 +1138,40 @@ private:
             stats_.ints["cut_rounds"] = rnd + 1;
             last_round = std::chrono::duration<double>(Clock::now() - t_round).count();
             record_lurking();
+            // LP cut aging (HighsLpRelaxation::performAging): a cut whose slack
+            // stayed basic for more than root_cut_age_limit rounds leaves the LP every
+            // max(limit / 2, 2) rounds, kept aside to come back when violated.
+            // mc11: 71 rounds and 6.6 k cuts in the LP took 26 s of LP, HiGHS's
+            // 40 rounds 2.8 s
+            if (o.root_cut_age_limit > 0) {
+                const int m0 = lp.rows() - lp.cut_count();
+                age.resize(lp.cut_count(), 0);
+                std::vector<char> basic(lp.cut_count(), 0);
+                for (int r : lp.slack_cut_rows()) basic[r - m0] = 1;
+                for (size_t k = 0; k < age.size(); ++k) age[k] = basic[k] ? age[k] + 1 : 0;
+                if (++age_epochs % std::max(o.root_cut_age_limit / 2, 2) == 0) {
+                    std::vector<int> del, keep;
+                    for (size_t k = 0; k < age.size(); ++k) {
+                        if (age[k] > o.root_cut_age_limit) {
+                            del.push_back(m0 + (int)k);
+                            const LpRow& rw = lp.cut_row(m0 + (int)k);
+                            if (std::isfinite(rw.lo) && !std::isfinite(rw.hi)) {
+                                Cut c;
+                                c.cols = rw.cols, c.coef = rw.coef, c.rhs = rw.lo, c.rank = rw.rank, c.origin = "aged";
+                                aged.push_back(std::move(c));
+                            }
+                        } else {
+                            keep.push_back(age[k]);
+                        }
+                    }
+                    if (!del.empty()) {
+                        lp.remove_rows(del);
+                        age.swap(keep);
+                        stats_.ints["cuts_aged"] += (long long)del.size();
+                        if (lp.solve(0, deadline_) != LP_OPTIMAL) break;
+                    }
+                }
+            }
             // HiGHS's separation round: with an incumbent, the lurking bounds
             // fix columns, the domain propagates, and the LP is re-solved over it
             // until nothing more is fixed (HighsSeparation::separationRound)

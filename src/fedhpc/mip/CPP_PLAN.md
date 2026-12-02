@@ -754,3 +754,19 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
 - FEDMIP_CUT_ORIGINS=1: each root round's cuts by origin (selected/generated, length, best
   efficacy). neos-860300: our clique cuts ~55 literals vs HiGHS's 90-109; a wider maximality
   extension (500) did not help (2441 -> 2389).
+
+## Round 28 (2026-12-02): fewer, orthogonal root cuts; root cut aging
+
+- Root bound at 60 s with no heuristics, 200 vs 20 cuts a round (HiGHS in parentheses):
+  beasleyC3 ... -> 733 (729), mc11 -> 11359 (11443), h80x6320d -> 6305 (6328), n5-3 -> 7429
+  (7832). The loop kept every cut, so LP rounds slowed down; fewer per round hurt neos-860300
+  (capped at 20 rounds as expensive) and timtab1. Parallelism 0.1: timtab1 539-544k (613k).
+- `root_cut_age_limit` (10): HiGHS's performAging in the root loop: every max(limit/2, 2)
+  rounds, cuts basic (slack) for more than `limit` rounds leave the LP for an "aged" store and
+  come back when violated (efficacy >= min_efficacy, within cuts_per_round).
+- `cut_max_parallelism` (CutPool::set_max_parallelism) for the root pool.
+- v39 (60 s, vs v38 30 solved/172 feasible): aging only 28/172, 40 vs 27 better objectives;
+  20 a round with 200 rounds 29/172; 50 a round, parallelism 0.1, 200 rounds 31/174, 57 vs 41
+  better objectives (new air05, hypothyroid-k1, n2seq36q, supportcase6; lost pg, pk1,
+  supportcase7). kr_v56: 26/36 at 15.3 s (v55 26 at 15.9), TI_N50_M2_R0 in, AF_N50_M2_R0 out.
+  Defaults now cut_rounds 200, cuts_per_round 50, cut_max_parallelism 0.1.
