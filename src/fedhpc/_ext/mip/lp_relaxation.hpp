@@ -459,6 +459,7 @@ public:
         row_lo_.resize(m0_), row_hi_.resize(m0_);
         for (const LpRow& r : cuts_) row_lo_.push_back(r.lo), row_hi_.push_back(r.hi);
     }
+    bool row_basic(int r) const { return S_.var_status(r) == 0; }
     // cut rows whose logical is basic (slack at the LP point)
     std::vector<int> slack_cut_rows() const {
         std::vector<int> out;

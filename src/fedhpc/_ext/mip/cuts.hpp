@@ -951,17 +951,64 @@ public:
     explicit CutPool(CutParams par = {}) : par_(par) {}
     void set_max_parallelism(double v) { par_.max_parallelism = v; }
 
-    std::vector<Cut> select(std::vector<Cut>& cuts, const std::vector<double>& x, int max_cuts) {
+    // lb/ub given: HiGHS's score (HighsCutPool::separate): the violation over
+    // the active entries' count times their norm (an entry at the bound that
+    // minimises its contribution to the violated side is inactive), and only
+    // the cuts within min_score_factor_ of the best score seen (adapted as HiGHS)
+    std::vector<Cut> select(std::vector<Cut>& cuts, const std::vector<double>& x, int max_cuts,
+                            const double* lb = nullptr, const double* ub = nullptr) {
         std::vector<std::pair<double, int>> scored;
-        for (size_t k = 0; k < cuts.size(); ++k) scored.push_back({cuts[k].efficacy(x.data()), (int)k});
-        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second > b.second;
-        });
+        size_t keep = cuts.size();
+        if (lb && ub) {
+            const double tol = 1e-6;
+            for (size_t k = 0; k < cuts.size(); ++k) {
+                const Cut& c = cuts[k];
+                const double viol = c.violation(x.data());
+                if (!(viol > tol)) continue;
+                double nrm = 0.0;
+                int nact = 0;
+                for (size_t t = 0; t < c.cols.size(); ++t) {
+                    const int j = c.cols[t];
+                    const double a = c.coef[t];
+                    // a.x >= rhs: a > 0 helps the violation below ub, a < 0 above lb
+                    if ((a > 0 && x[j] < ub[j] - tol) || (a < 0 && x[j] > lb[j] + tol)) nrm += a * a, ++nact;
+                }
+                if (nact == 0) continue;
+                scored.push_back({viol / (nact * std::sqrt(nrm)), (int)k});
+            }
+            std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second > b.second;
+            });
+            if (scored.empty()) return {};
+            best_score_ = std::max(best_score_, scored[0].first);
+            const double min_score = min_score_factor_ * best_score_;
+            size_t num = 0;
+            while (num < scored.size() && scored[num].first >= min_score) ++num;
+            const size_t lower = scored.size() / 20, upper = scored.size() - 1;
+            if (num <= lower) {
+                num = std::max<size_t>(scored.size() / 2, 1);
+                min_score_factor_ = scored[num - 1].first / best_score_;
+            } else if (num > upper) {
+                min_score_factor_ = scored[upper].first / best_score_;
+            }
+            keep = num;
+            scored.resize(keep);
+        } else {
+            for (size_t k = 0; k < cuts.size(); ++k) scored.push_back({cuts[k].efficacy(x.data()), (int)k});
+            std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second > b.second;
+            });
+        }
+        const bool by_score = lb && ub;
         std::vector<int> chosen;
         std::vector<double> norms;
         if ((int)dense_.size() < (int)x.size()) dense_.assign(x.size(), 0.0);
         for (const auto& [eff, k] : scored) {
-            if (eff < par_.min_efficacy || (int)chosen.size() >= max_cuts) break;
+            if ((int)chosen.size() >= max_cuts) break;
+            if (by_score ? cuts[k].efficacy(x.data()) < par_.min_efficacy : eff < par_.min_efficacy) {
+                if (by_score) continue;
+                break;
+            }
             const Cut& c = cuts[k];
             Key key = make_key(c);
             if (seen_.count(key)) continue;
@@ -1010,6 +1057,7 @@ private:
         return k;
     }
     CutParams par_;
+    double best_score_ = 0.0, min_score_factor_ = 0.9;
     std::set<Key> seen_;
     std::vector<double> dense_;
 };

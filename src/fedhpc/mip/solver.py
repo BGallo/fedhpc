@@ -201,10 +201,13 @@ class MipOptions:
     # the incumbent optimal.
     restart: bool = True
     restart_keep_cuts: bool = True        # the root's cut rows join the restart's problem
+    restart_cut_filter: int = 0             # a restart keeps 0 all root cuts, 1 the binding ones, 2 binding and no longer than a model row
     branch_implied: bool = False          # the tree branches on implied integers too
     restart_min_fixed: float = 0.025         # HiGHS's 2.5 %
     sched_restart_min_fixed: float = 0.3     # on detected schedules
     cut_max_parallelism: float = 0.1         # a cut is skipped past this |cos| with one chosen (HiGHS: 0.1)
+    root_cut_score_mode: int = 0             # 1: HiGHS's pool score (violation / (active entries x norm)), adaptive threshold
+    root_cut_propagation: int = 0            # 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only cuts no longer than a model row
     root_cut_age_limit: int = 10             # root cut rows basic this many rounds leave the LP (HiGHS); 0: never
     root_cut_rc_fixing: bool = True          # reduced-cost fixing between root cut rounds, LP re-solved (HiGHS)
     # restarts may chain (a restart's sub-solve restarts again) up to
@@ -214,6 +217,7 @@ class MipOptions:
     restart_max: int = 3
     restart_depth: int = 0
     restart_tree_nodes: int = 500
+    sched_restart_tree_nodes: int = 0       # restart_tree_nodes on a schedule (no tree restart: kr_v57)
     # an objective value (this problem's minimisation form) only strictly
     # better solutions count against: the restart's sub-solve gets the
     # parent's incumbent value

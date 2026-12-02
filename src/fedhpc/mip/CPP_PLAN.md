@@ -770,3 +770,25 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   better objectives (new air05, hypothyroid-k1, n2seq36q, supportcase6; lost pg, pk1,
   supportcase7). kr_v56: 26/36 at 15.3 s (v55 26 at 15.9), TI_N50_M2_R0 in, AF_N50_M2_R0 out.
   Defaults now cut_rounds 200, cuts_per_round 50, cut_max_parallelism 0.1.
+
+## Round 29 (2026-12-02): restart cut filter, cut scoring, cut propagation (all opt-in)
+
+- `restart_cut_filter` (0): 1 keeps only the root cuts binding at the LP point when restarting
+  (also drops inherited non-binding tail rows); 2 also drops cuts longer than a model row. Dense
+  fractional kept cuts make arc-flow restart LPs degenerate. kr_v57 1: 27 vs 26 (noise level);
+  MIPLIB v40/v41 1 loses air05, ex9, n2seq36q -> left at 0.
+- `sched_restart_tree_nodes` (0): no restart from the tree on schedules (kr_v57 27 vs 26).
+- `root_cut_score_mode` 1: HiGHS's pool score (violation / (active nonzeros x sqrt norm)),
+  adaptive minScoreFactor; root bounds mixed-to-worse (timtab1 535k vs 544k, mc11 11003 vs
+  11149) -> off.
+- `root_cut_propagation` 1/2: root cuts join the propagator (HiGHS propagates its cut pool);
+  partial v41 (132 instances): 14/15 vs 14 solved, 14 vs 11 better objectives vs v40. Neutral,
+  off until a full run.
+- Root bound comparisons with HiGHS must use its last separation round (mip_max_nodes=1 includes
+  child processing): our root is close or better (n5-3 7398 vs 6877); real separation gaps are
+  neos-860300 (clique cuts) and mc11.
+- drayage-25-23: HiGHS proves the restricted problem after its restarts infeasible in 5 root
+  rounds (198 columns fixed between rounds through propagation + clique table + conflicts); our
+  tree does not close it in 44k nodes. ~20 instances HiGHS solves in <15 s fail here, mostly
+  tree-level (propagation/conflicts), not root bound.
+- Benchmark noise: +-2 solved on Kramer, +-2-3 on MIPLIB at 60 s; single runs decide nothing.

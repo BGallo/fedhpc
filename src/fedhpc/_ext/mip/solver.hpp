@@ -58,8 +58,8 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(double, cut_max_parallelism)   \
-    X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism)   \
+    X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
 
@@ -174,12 +174,15 @@ struct SolverOptions {
     double restart_min_fixed = 0.025;
     double sched_restart_min_fixed = 0.3;
     double cut_max_parallelism = 0.1;    // a cut is skipped past this |cos| with one chosen (HiGHS: 0.1)
+    int root_cut_score_mode = 0;    // 1: HiGHS's pool score (violation / (active entries x their norm)), adaptive threshold
     int root_cut_age_limit = 10;     // root cut rows basic this many rounds leave the LP (HiGHS's mip_lp_age_limit); 0: never
-    bool root_cut_rc_fixing = true;   // reduced-cost fixing between root cut rounds (HiGHS)
+    bool root_cut_rc_fixing = true;
+    int root_cut_propagation = 0;   // 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only short ones   // reduced-cost fixing between root cut rounds (HiGHS)
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
     // rooted at 155524 where the first root's cuts had reached 155673)
     bool restart_keep_cuts = true;
+    int restart_cut_filter = 0;   // kr_v57: 1 27 vs 26 solved (noise); MIPLIB v40/v41 1 loses air05, ex9, n2seq36q; 2 weaker
     bool branch_implied = false;   // the tree branches on implied integers too
     // (internal) the original's last cut_rows_tail rows are a restart's cut
     // rows: structure detection leaves them out
@@ -191,6 +194,9 @@ struct SolverOptions {
     bool sched_hint = false;
     int restart_max = 3, restart_depth = 0;
     long long restart_tree_nodes = 500;
+    // on a schedule no tree restart (kr_v57: 27 vs 26 solved, AF_N50_M2_R0's second
+    // restart's root LP took 90k iterations)
+    long long sched_restart_tree_nodes = 0;
     double cutoff = INFINITY;
     int callback_frequency = 0;   // nodes between user-heuristic calls (0: never)
     // cuts in the tree (search.hpp): globally valid separators (cover,
@@ -296,7 +302,8 @@ public:
         if (!prop_->propagate_all(20)) return result("infeasible", false, INFINITY);
         root_lb_ = prop_->lb(), root_ub_ = prop_->ub();
         // the presolved model over the propagated root domain (what the root LP sees)
-        if (const char* dump = std::getenv("FEDMIP_DUMP_PRESOLVED"); dump && !o.sub_mip && opt_.restart_depth == 0) {
+        if (const char* dump = std::getenv("FEDMIP_DUMP_PRESOLVED"); dump && !o.sub_mip &&
+            opt_.restart_depth == (std::getenv("FEDMIP_DUMP_DEPTH") ? std::atoi(std::getenv("FEDMIP_DUMP_DEPTH")) : 0)) {
             MipModel D = P;
             D.lb = root_lb_, D.ub = root_ub_;
             write_mps(D, dump);
@@ -365,8 +372,7 @@ public:
             Timed t(*this, "root_cuts");
             root_obj = root_cuts(root_obj);
         }
-        root_cut_rows_.clear();
-        for (int r = lp_->rows() - lp_->cut_count(); r < lp_->rows(); ++r) root_cut_rows_.push_back(lp_->cut_row(r));
+        collect_root_cut_rows();
         save_root_duals();
         stats_.reals["root_bound"] = P.reported(root_obj);
         poll();
@@ -391,8 +397,7 @@ public:
                         Timed t(*this, "root_cuts");
                         root_obj = root_cuts(root_obj);
                     }
-                    root_cut_rows_.clear();
-                    for (int r = lp_->rows() - lp_->cut_count(); r < lp_->rows(); ++r) root_cut_rows_.push_back(lp_->cut_row(r));
+                    collect_root_cut_rows();
                     const long long before = fixed_before_rc_;
                     save_root_duals();
                     fixed_before_rc_ = before;   // the restart counts from the first root's domain
@@ -555,7 +560,57 @@ private:
     // ------------------------------------------- reduced-cost fixing (root)
     // rc_fix over the lurking bounds, then the LP over the root domain it left,
     // repeated while it fixes more (at most 5 re-solves)
+    // root_cut_propagation: the root's cuts join the propagator's rows (HiGHS
+    // propagates its cut pool, HighsDomain::CutpoolPropagation) - the root
+    // domain, reduced-cost fixing's propagation and the tree's nodes use them;
+    // 2: only cuts no longer than the longest model row
+    void add_cut_propagation(const std::vector<LpRow>& rows) {
+        if (prop_max_len_ < 0) {
+            prop_max_len_ = 0;
+            for (int i = 0; i < P_.m; ++i) prop_max_len_ = std::max(prop_max_len_, P_.row_len(i));
+        }
+        std::vector<int> start{0}, col;
+        std::vector<double> val, lo, hi;
+        for (const LpRow& r : rows) {
+            if (opt_.root_cut_propagation >= 2 && (int)r.cols.size() > prop_max_len_) continue;
+            col.insert(col.end(), r.cols.begin(), r.cols.end());
+            val.insert(val.end(), r.coef.begin(), r.coef.end());
+            start.push_back((int)col.size());
+            lo.push_back(r.lo), hi.push_back(r.hi);
+        }
+        if (lo.empty()) return;
+        prop_->add_rows((int)lo.size(), start.data(), col.data(), val.data(), lo.data(), hi.data());
+        stats_.ints["cuts_propagated"] += (long long)lo.size();
+        prop_pending_ = true;
+    }
+    int prop_max_len_ = -1;
+    bool prop_pending_ = false;
+    // the root domain propagated over the new cut rows; true when it shrank
+    bool propagate_root_cuts() {
+        if (!prop_pending_) return false;
+        prop_pending_ = false;
+        prop_->reset(root_lb_.data(), root_ub_.data());
+        if (!prop_->propagate_all(20)) {
+            if (std::isfinite(inc_obj_)) rc_closed_ = true;
+            return false;
+        }
+        bool changed = false;
+        const std::vector<double>& l = prop_->lb();
+        const std::vector<double>& u = prop_->ub();
+        for (int j = 0; j < P_.n && !changed; ++j) changed = l[j] > root_lb_[j] || u[j] < root_ub_[j];
+        if (!changed) return false;
+        root_lb_ = l, root_ub_ = u;
+        ++stats_.ints["root_cut_prop_tightened"];
+        return true;
+    }
     void rc_fix_into_lp() {
+        if (propagate_root_cuts() && !rc_closed_ && !past_deadline()) {
+            lp_->set_bounds(root_lb_, root_ub_);
+            const int st = lp_->solve(0, deadline_);
+            if (st == LP_INFEASIBLE && std::isfinite(inc_obj_)) rc_closed_ = true;
+            if (st != LP_OPTIMAL) return;
+            record_lurking();
+        }
         if (!std::isfinite(inc_obj_) || lurk_lo_.empty()) return;
         auto nfixed = [&] {
             long long f = 0;
@@ -659,6 +714,21 @@ private:
         MipModel Q = P_;
         Q.lb = root_lb_, Q.ub = root_ub_;
         int tail = cut_tail_;
+        if (std::count(drop_tail_.begin(), drop_tail_.end(), 1) > 0 && (int)drop_tail_.size() == cut_tail_) {
+            MipModel R = Q;
+            R.m = 0, R.rstart.assign(1, 0), R.col.clear(), R.val.clear(), R.row_lo.clear(), R.row_hi.clear();
+            for (int i = 0; i < Q.m; ++i) {
+                const int k = i - (Q.m - cut_tail_);
+                if (k >= 0 && drop_tail_[k]) { --tail; continue; }
+                for (int e = Q.rstart[i]; e < Q.rstart[i + 1]; ++e) R.col.push_back(Q.col[e]), R.val.push_back(Q.val[e]);
+                R.rstart.push_back((int)R.col.size());
+                R.row_lo.push_back(Q.row_lo[i]), R.row_hi.push_back(Q.row_hi[i]);
+                ++R.m;
+            }
+            R.drop_csc();
+            R.finish();
+            Q = std::move(R);
+        }
         if (opt_.restart_keep_cuts && !root_cut_rows_.empty()) {
             tail += (int)root_cut_rows_.size();
             for (const LpRow& r : root_cut_rows_) {
@@ -713,6 +783,33 @@ private:
         const double bound = std::max(root_obj, sub_bound);
         return result(r.status, have_inc_, std::min(bound, inc_obj_));
     }
+    // the root's cut rows a restart takes (restart_keep_cuts). restart_cut_filter
+    // 1: only those binding at the root LP point; 2: and none longer than the
+    // longest model row (AF_N50_M2_R0's second restart: 4547-long fractional
+    // cuts made its root LP take 90k iterations, 0.2 s -> 12.7 s)
+    void collect_root_cut_rows() {
+        root_cut_rows_.clear();
+        const int r0 = lp_->rows() - lp_->cut_count();
+        std::vector<char> slack(lp_->cut_count(), 0);
+        if (opt_.restart_cut_filter >= 1)
+            for (int r : lp_->slack_cut_rows()) if (r >= r0) slack[r - r0] = 1;
+        int maxlen = 0;
+        for (int i = 0; i < P_.m - cut_tail_; ++i) maxlen = std::max(maxlen, P_.rstart[i + 1] - P_.rstart[i]);
+        for (int r = r0; r < lp_->rows(); ++r) {
+            const LpRow& c = lp_->cut_row(r);
+            if (slack[r - r0]) continue;
+            if (opt_.restart_cut_filter >= 2 && (int)c.cols.size() > maxlen) continue;
+            root_cut_rows_.push_back(c);
+        }
+        // the cut rows an earlier restart made model rows (P_'s last cut_tail_)
+        drop_tail_.assign(cut_tail_, 0);
+        if (opt_.restart_cut_filter >= 1)
+            for (int k = 0; k < cut_tail_; ++k) {
+                const int i = P_.m - cut_tail_ + k;
+                drop_tail_[k] = lp_->row_basic(i) || (opt_.restart_cut_filter >= 2 && P_.row_len(i) > maxlen);
+            }
+    }
+    std::vector<char> drop_tail_;
     long long sub_lp_iterations_ = 0;
     double sub_lp_seconds_ = 0.0;
     std::vector<LpRow> root_cut_rows_;
@@ -1055,7 +1152,8 @@ private:
                     cuts.push_back(std::move(c));
                 }
             }
-            std::vector<Cut> sel = pool.select(cuts, x, o.cuts_per_round);
+            std::vector<Cut> sel = o.root_cut_score_mode == 1 ? pool.select(cuts, x, o.cuts_per_round, root_lb_.data(), root_ub_.data())
+                                                              : pool.select(cuts, x, o.cuts_per_round);
             if (std::getenv("FEDMIP_CUT_ORIGINS")) {
                 std::map<std::string, std::array<double, 4>> agg;   // generated, selected, total length, max efficacy
                 for (const Cut& c : cuts) {
@@ -1086,6 +1184,7 @@ private:
             const LpState before = lp.state();
             const int first_new = lp.rows();
             lp.add_rows(rows);
+            if (o.root_cut_propagation > 0) add_cut_propagation(rows);
             // A re-solve gets the loop's budget again at most (and never the
             // solve's deadline): one LP that stalls must not take the root's
             // whole limit (fiball, graphdraw-domain and ten others spent
@@ -1428,7 +1527,7 @@ private:
         so.conflict_max_depth = o.conflict_max_depth, so.conflict_max_size = o.conflict_max_size;
         so.conflict_batch = o.conflict_batch, so.rc_fixing = o.rc_fixing, so.node_rc_fixing = o.node_rc_fixing;
         so.node_objective_limit = o.node_objective_limit;
-        so.restart = o.restart, so.restart_min_fixed = restart_frac(), so.restart_tree_nodes = o.restart_tree_nodes;
+        so.restart = o.restart, so.restart_min_fixed = restart_frac(), so.restart_tree_nodes = (sched_ || o.sched_hint) ? o.sched_restart_tree_nodes : o.restart_tree_nodes;
         so.verbose = o.verbose && !o.sub_mip, so.log_interval = o.log_interval;
         so.iterations0 = lp_->iterations(), so.time_branch_min_spread = o.time_branch_min_spread;
         so.user_frequency = cb_.user_heuristic ? o.callback_frequency : 0;
