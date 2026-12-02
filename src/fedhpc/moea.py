@@ -1340,3 +1340,141 @@ def time_seeds(inst: Instance) -> list[dict]:
         type_cap  = _type_cap(inst),
         init_occ  = _init_occ(inst),
     )
+
+
+# ── Pareto Local Search + neighbourhood checker ───────────────────────────────
+
+def genomes_from_solutions(inst: Instance, solutions) -> list[list[int]]:
+    """Slot-index genomes (into ``_job_slots(inst)``) for solutions that carry an
+    ``assignment`` {job: (type, start)}.
+
+    A job on a cloud type the tables pruned (``_prune_dominated_cloud_types``:
+    another unlimited type is no dearer and no slower) is moved to the table's
+    unlimited-type slot with the least turnaround among those no dearer and no
+    later-finishing than its own — capacity is untouched, so the genome is at
+    least as good. If no such slot exists the job takes the earliest-finishing
+    unlimited slot no dearer than its own; failing that, the solution is
+    skipped."""
+    slots = _job_slots(inst)
+    index = [{(m, t): k for k, (m, t, *_r) in enumerate(js)} for js in slots]
+    unlimited = {m.id for m in inst.instance_types if m.capacity is None}
+    out: list[list[int]] = []
+    for s in solutions:
+        asg = getattr(s, "assignment", None)
+        if not asg:
+            continue
+        g: list[int] = []
+        for j in inst.jobs:
+            m, t = asg[j.id]
+            k = index[j.id].get((m, t), -1)
+            if k < 0 and m in unlimited:
+                cost = inst.c[j.id, m]
+                f1c = j.weight * (t + inst.p_occ[j.id, m] - j.arrival)
+                cand = [(sl[3] > f1c + 1e-9, sl[3], sl[4], kk)
+                        for kk, sl in enumerate(slots[j.id])
+                        if sl[0] in unlimited and sl[4] <= cost + 1e-9]
+                if cand:
+                    k = min(cand)[3]
+            if k < 0:
+                break
+            g.append(k)
+        if len(g) == len(inst.jobs):
+            out.append(g)
+    return out
+
+
+def pareto_local_search(
+    inst: Instance,
+    seeds=None,
+    *,
+    heuristic_seeds: bool = True,
+    time_limit: float = 10.0,
+    max_explore: int = -1,
+    max_archive: int = 0,
+    partners: int = 4,
+    moves: int = 7,
+    compress: int = 1,
+    select: int = 0,
+    batch: int = 8,
+    seed: int = 42,
+    n_threads: int = 0,
+    snapshots=(),
+    bound_prune: bool = False,
+    redecode: int = 0,
+    redecode_every: int = 0,
+    return_stats: bool = False,
+):
+    """Pareto Local Search (``_ext/pls.hpp``) from a set of start solutions.
+
+    Keeps a non-dominated archive of feasible schedules and explores each
+    member's RELOCATE / SWAP / EJECT neighbourhood (``_ext/neighborhood.hpp``)
+    until every member is explored, ``time_limit`` seconds pass or
+    ``max_explore`` members have been explored.
+
+    seeds          : Solutions (e.g. an EA front or exact supported points; their
+                     ``assignment`` is mapped back to genomes) and/or raw genomes.
+    heuristic_seeds: also start from the eight deterministic constructors.
+    max_archive    : >0 caps the archive (crowding-distance thinning).
+    partners       : SWAP / EJECT partners per (job, finite type); 0 = RELOCATE only.
+    moves          : bitmask of neighbourhoods: 1 RELOCATE, 2 SWAP, 4 EJECT.
+    compress       : clean-up of each accepted neighbour, never worsening it —
+                     0 none, 1 schedule_repair (SPT left-shift), 2 that with
+                     free-pool balancing, 3 = 1 then finish_decode (SRPT order),
+                     4 left-shift only the types the move freed, 5 = 3 plus
+                     forward-backward passes.
+    select         : which unexplored members to explore next — 0 random,
+                     1 largest gap to the archive neighbours, 2 newest first.
+    bound_prune    : skip moves whose optimistic bound the archive already
+                     dominates before their capacity scan (identical output).
+    redecode       : re-schedule from scratch with the types kept (keeps the
+                     better schedule): 0 off, 1 SRPT order, 2 SRPT + forward-
+                     backward passes.  Applied to the seeds, to the final
+                     archive, and every ``redecode_every`` rounds (0: never).
+    snapshots      : seconds at which to record the archive's (f1, f2) points
+                     (stats["snapshots"]).
+    batch          : archive members explored per parallel round. The result
+                     for a fixed seed does not depend on n_threads, except where
+                     the time limit cuts the run.
+
+    Returns the archive as ``list[Solution]`` (status "heuristic"), plus the
+    stats dict when ``return_stats``.
+    """
+    _require_ext()
+    genomes: list[list[int]] = []
+    sols = []
+    for s in seeds or []:
+        (genomes if isinstance(s, (list, tuple)) else sols).append(s)
+    genomes = [list(g) for g in genomes] + genomes_from_solutions(inst, sols)
+    raw, stats = _ext.pls(
+        n_jobs=len(inst.jobs), job_slots=_job_slots_ext(inst), type_cap=_type_cap(inst),
+        init_occ=_init_occ(inst), seeds=genomes, heuristic_seeds=heuristic_seeds,
+        time_limit=time_limit, max_explore=max_explore, max_archive=max_archive,
+        partners=partners, move_mask=moves, compress=int(compress), select=select,
+        batch=batch, seed=seed, n_threads=n_threads, snapshots=list(snapshots),
+        bound_prune=bound_prune, redecode=redecode, redecode_every=redecode_every,
+    )
+    out = _to_solutions(inst, raw)
+    return (out, stats) if return_stats else out
+
+
+def check_neighbourhoods(inst: Instance, *, n_random: int = 8, samples_per_base: int = 200,
+                         partners: int = 4, seed: int = 0) -> dict:
+    """Checker for the slot-genome operators (OptFrame CheckCommand-style).
+
+    Builds base genomes (heuristic seeds + ``n_random`` random ones, each raw and
+    repaired) and returns violation counts, all of which should be 0 except the
+    informational ``ls_infeasible_cv_up``:
+
+    * moves: ``delta_f1_err`` / ``delta_f2_err`` (claimed delta ≠ re-evaluation),
+      ``cv_increase``, ``feasible_broken``, ``undo_err``;
+    * operators: ``repair_*`` (schedule_repair raised f1/f2/cv, or changed f2 with
+      the single-type scan), ``ls_*`` (local_search worsened a feasible genome),
+      ``finish_*`` (finish_decode raised f1/cv).
+    """
+    _require_ext()
+    args = dict(n_jobs=len(inst.jobs), job_slots=_job_slots_ext(inst),
+                type_cap=_type_cap(inst), init_occ=_init_occ(inst))
+    moves = _ext.check_moves(**args, n_random=n_random, samples_per_base=samples_per_base,
+                             partners=partners, seed=seed)
+    ops = _ext.check_operators(**args, n_random=n_random, seed=seed)
+    return {"moves": moves, "operators": ops}

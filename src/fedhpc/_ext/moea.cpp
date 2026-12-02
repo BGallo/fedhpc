@@ -6,6 +6,8 @@
  *   nsga2.hpp     — NSGA-II with constrained-dominance ranking
  *   nsga3.hpp     — NSGA-III with reference-point-based selection (Deb & Jain 2014)
  *   moead.hpp     — MOEA/D with normalised Tchebycheff decomposition
+ *   neighborhood.hpp — slot-genome Move interface + move / operator checker
+ *   pls.hpp       — Pareto Local Search over those neighbourhoods
  *
  * All three algorithms return (ResultList, Profile).  The bindings below
  * expose this as a Python tuple (solutions, profile_dict) where profile_dict
@@ -20,6 +22,7 @@
 #include "weighted_dispatch.hpp"
 #include "weighted_memetic.hpp"
 #include "sgs_algos.hpp"
+#include "pls.hpp"
 
 // Convert a Profile (vector<pair<string,double>>) to a Python dict.
 static py::dict profile_to_dict(const Profile& prof) {
@@ -593,4 +596,166 @@ PYBIND11_MODULE(_moea, m) {
         "the main algorithms). Returns a list of per-seed dicts with timings\n"
         "(ms) and f1/f2/constraint-violation before and after repair."
     );
+
+    using RawSlots = std::vector<std::vector<std::tuple<int,int,int,double,double,double>>>;
+    using RawOcc   = std::vector<std::tuple<int,int,int>>;
+
+    m.def("pls",
+        [](int n_jobs, const RawSlots& job_slots, const std::vector<int>& type_cap,
+           const RawOcc& init_occ, const std::vector<std::vector<int>>& seeds,
+           bool heuristic_seeds, double time_limit, long max_explore, int max_archive,
+           int partners, int move_mask, int compress, int select, int batch, int seed,
+           int n_threads, const std::vector<double>& snapshots, bool bound_prune,
+           int redecode, int redecode_every) {
+            ResultList res;
+            PlsStats st;
+            {
+                py::gil_scoped_release release;
+                PlsParams P;
+                P.time_limit = time_limit; P.max_explore = max_explore;
+                P.max_archive = max_archive; P.partners = partners;
+                P.move_mask = move_mask; P.compress = compress; P.select = select;
+                P.batch = batch; P.seed = seed; P.n_threads = n_threads;
+                P.snapshots = snapshots; P.bound_prune = bound_prune;
+                P.redecode = redecode; P.redecode_every = redecode_every;
+                auto r = run_pls(build_problem(n_jobs, job_slots, type_cap, init_occ),
+                                 seeds, heuristic_seeds, P);
+                res = std::move(r.first);
+                st = std::move(r.second);
+            }
+            py::dict d;
+            d["explored"] = st.explored;   d["moves"] = st.moves;
+            d["offered"] = st.offered;     d["inserted"] = st.inserted;
+            d["seeds_feasible"] = st.seeds_feasible;
+            d["ms"] = st.ms;               d["seed_ms"] = st.seed_ms;
+            d["gen_ms"] = st.gen_ms;       d["mat_ms"] = st.mat_ms;
+            d["compress_ms"] = st.compress_ms; d["eval_ms"] = st.eval_ms;
+            d["merge_ms"] = st.merge_ms;   d["select_ms"] = st.select_ms;
+            d["parallel_ms"] = st.parallel_ms;
+            d["redecode_ms"] = st.redecode_ms; d["redecoded"] = st.redecoded;
+            d["converged"] = st.converged; d["max_archive_seen"] = st.max_archive_seen;
+            py::list snaps;
+            for (auto& [t, pts] : st.snaps) snaps.append(py::make_tuple(t, pts));
+            d["snapshots"] = snaps;
+            return py::make_tuple(res, d);
+        },
+        py::arg("n_jobs"), py::arg("job_slots"), py::arg("type_cap"), py::arg("init_occ"),
+        py::arg("seeds") = std::vector<std::vector<int>>{},
+        py::arg("heuristic_seeds") = true,
+        py::arg("time_limit") = 10.0, py::arg("max_explore") = -1L,
+        py::arg("max_archive") = 0, py::arg("partners") = 4,
+        py::arg("move_mask") = (int)MV_ALL, py::arg("compress") = 1,
+        py::arg("select") = 0, py::arg("batch") = 8,
+        py::arg("seed") = 42, py::arg("n_threads") = 0,
+        py::arg("snapshots") = std::vector<double>{},
+        py::arg("bound_prune") = false,
+        py::arg("redecode") = 0, py::arg("redecode_every") = 0,
+        "Pareto Local Search (pls.hpp). Returns (solutions, stats_dict).");
+
+    m.def("decode_variants",
+        [](int n_jobs, const RawSlots& job_slots, const std::vector<int>& type_cap,
+           const RawOcc& init_occ, const std::vector<std::vector<int>>& genomes) {
+            // Diagnostic: keep each genome's types, throw away its start times,
+            // and re-schedule with every decoder; report (f1, f2, cv) of each.
+            const Problem prob = build_problem(n_jobs, job_slots, type_cap, init_occ);
+            EvalWorkspace ws;
+            ws.reset(prob.n_types, prob.max_slot);
+            py::list out;
+            for (const auto& g : genomes) {
+                Individual base;
+                base.genes = g;
+                evaluate(base, prob, ws);
+                py::dict d;
+                d["given"] = py::make_tuple(base.f1, base.f2, base.cv);
+                const auto rec = [&](const char* name, Individual w) {
+                    evaluate(w, prob, ws);
+                    d[name] = py::make_tuple(w.f1, w.f2, w.cv);
+                };
+                for (int mode = 0; mode <= 2; mode++)
+                    for (int fpb = 0; fpb <= 1; fpb++) {
+                        Individual w = base;
+                        reset_genes_to_latest(w, prob);
+                        schedule_repair(w, prob, ws, 4, fpb, mode);
+                        const std::string nm = std::string("repair_o") + std::to_string(mode)
+                                             + (fpb ? "_fpb" : "");
+                        rec(nm.c_str(), w);
+                    }
+                {
+                    Individual w = base;
+                    std::vector<int> order;
+                    wspt_order(prob, w, order);
+                    sgs_forward(w, prob, ws, order, 0);
+                    rec("sgs_wspt", w);
+                }
+                {
+                    Individual w = base;
+                    reset_genes_to_latest(w, prob);
+                    schedule_repair(w, prob, ws, 4, 0, 0);
+                    evaluate(w, prob, ws);
+                    finish_decode(w, prob, ws, 1, 4, 0);
+                    rec("finish_srpt_fbi4", w);
+                }
+                {   // polishing the given schedule (no reset)
+                    Individual w = base;
+                    schedule_repair(w, prob, ws, 4, 0, 0);
+                    rec("polish_repair", w);
+                }
+                out.append(d);
+            }
+            return out;
+        },
+        py::arg("n_jobs"), py::arg("job_slots"), py::arg("type_cap"), py::arg("init_occ"),
+        py::arg("genomes"));
+
+    m.def("check_moves",
+        [](int n_jobs, const RawSlots& job_slots, const std::vector<int>& type_cap,
+           const RawOcc& init_occ, int n_random, int samples_per_base, int partners, int seed) {
+            MoveCheck st;
+            {
+                py::gil_scoped_release release;
+                st = check_moves(build_problem(n_jobs, job_slots, type_cap, init_occ),
+                                 n_random, samples_per_base, partners, seed);
+            }
+            py::dict d;
+            d["checked"] = st.checked;
+            d["delta_f1_err"] = st.delta_f1_err;   d["delta_f2_err"] = st.delta_f2_err;
+            d["cv_increase"] = st.cv_increase;     d["feasible_broken"] = st.feasible_broken;
+            d["undo_err"] = st.undo_err;
+            d["max_f1_err"] = st.max_f1_err;       d["max_f2_err"] = st.max_f2_err;
+            d["relocate"] = st.by_kind[MV_RELOCATE];
+            d["swap"] = st.by_kind[MV_SWAP];       d["eject"] = st.by_kind[MV_EJECT];
+            d["n_bases"] = st.n_bases;             d["n_feasible_bases"] = st.n_feasible_bases;
+            return d;
+        },
+        py::arg("n_jobs"), py::arg("job_slots"), py::arg("type_cap"), py::arg("init_occ"),
+        py::arg("n_random") = 8, py::arg("samples_per_base") = 200,
+        py::arg("partners") = 4, py::arg("seed") = 0,
+        "Checker: sample neighbourhood moves and compare their deltas, feasibility\n"
+        "and undo against a full evaluate(). Returns violation counts.");
+
+    m.def("check_operators",
+        [](int n_jobs, const RawSlots& job_slots, const std::vector<int>& type_cap,
+           const RawOcc& init_occ, int n_random, int seed) {
+            OperatorCheck st;
+            {
+                py::gil_scoped_release release;
+                st = check_operators(build_problem(n_jobs, job_slots, type_cap, init_occ),
+                                     n_random, seed);
+            }
+            py::dict d;
+            d["n_bases"] = st.n_bases;
+            d["repair_f1_up"] = st.repair_f1_up;   d["repair_f2_up"] = st.repair_f2_up;
+            d["repair_f2_changed"] = st.repair_f2_changed;
+            d["repair_cv_up"] = st.repair_cv_up;
+            d["ls_feasible_broken"] = st.ls_feasible_broken;
+            d["ls_f1_up"] = st.ls_f1_up;           d["ls_f2_up"] = st.ls_f2_up;
+            d["ls_infeasible_runs"] = st.ls_infeasible_runs;
+            d["ls_infeasible_cv_up"] = st.ls_infeasible_cv_up;
+            d["finish_f1_up"] = st.finish_f1_up;   d["finish_cv_up"] = st.finish_cv_up;
+            return d;
+        },
+        py::arg("n_jobs"), py::arg("job_slots"), py::arg("type_cap"), py::arg("init_occ"),
+        py::arg("n_random") = 8, py::arg("seed") = 0,
+        "Checker: test the documented contracts of schedule_repair, local_search\n"
+        "and finish_decode on heuristic + random genomes. Returns violation counts.");
 }
