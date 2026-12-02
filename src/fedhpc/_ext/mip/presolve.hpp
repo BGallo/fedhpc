@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -118,6 +118,14 @@ struct PresolveOptions {
     bool tighten_coefficients = true, parallel_rows = true, doubletons = true, free_singletons = true;
     bool aggregate = true;   // implied-free continuous columns in a few rows (aggregate())
     bool probing = true;
+    // probing again while the last call fixed something: a probe
+    // fixing helps the columns probed after it, not those before (neos-860300:
+    // 8 more binaries fixed by a second call, root LP 2121 -> 2210, HiGHS's
+    // value after its separation-time probing)
+    int probe_max_calls = 4;
+    // propagation rounds within a probe branch (HiGHS propagates to a fixpoint;
+    // 20 before: neos-860300's x = 1 reaches an infeasible row in 21)
+    int probe_rounds = 1000;
     long long probe_budget = 200000000;   // propagator entry visits (30n20b8: 2e6 probed 59 binaries, 2e8 fixes 3241)
     bool probe_substitute = true;       // binaries probing ties together substituted out
     bool parallel_cols = true;          // identical columns of equal cost merged
@@ -191,7 +199,8 @@ public:
     PresolveResult run() {
         const auto t0 = Clock::now();
         t_start_ = t0;
-        bool probed_once = false, merged_once = false, dominated_once = false;
+        int probe_calls = 0;
+        bool probe_more = true, merged_once = false, dominated_once = false;
         int general_dom_calls = 0;
         int enum_calls = 0;
         std::string status = "reduced";
@@ -393,9 +402,14 @@ public:
                 if (r) changed = true;
             }
             // --- 10. probing on binaries, once the rest is done
-            if (o_.probing && !changed && !probed_once) {
-                probed_once = true;
+            if (o_.probing && !changed && probe_more && probe_calls < std::max(1, o_.probe_max_calls)) {
+                ++probe_calls;
+                const long long fixed0 = st_.probe_fixed;
                 const long long r = probe();
+                // again only after fixings: repeated calls that tightened and
+                // substituted (radiationm18-12-05: 1499 vs 453 substituted) left
+                // the heuristics without a solution there and on icir97_tension
+                probe_more = st_.probe_fixed > fixed0;
                 if (r < 0) {
                     status = "infeasible";
                     break;
@@ -416,7 +430,7 @@ public:
                 if (k) st_.dominated_general += k, changed = true;
             }
             // --- 10c. clique merging, once, after probing (HiGHS: finaliseProbing)
-            if (o_.clique_merge && !changed && probed_once && !merged_once) {
+            if (o_.clique_merge && !changed && probe_calls > 0 && !merged_once) {
                 merged_once = true;
                 const long long r = clique_merge();
                 if (r < 0) {
@@ -995,7 +1009,7 @@ private:
                 }
                 if (fixc.empty()) return true;
                 dual_fixes += (long long)fixc.size();
-                if (!prop.change(fixc.data(), fixv.data(), fixv.data(), (int)fixc.size(), 20)) return false;
+                if (!prop.change(fixc.data(), fixv.data(), fixv.data(), (int)fixc.size(), o_.probe_rounds)) return false;
                 work += prop.work();
             }
             return true;
@@ -1021,12 +1035,12 @@ private:
             ++st_.probed;
             const size_t lev = prop.level();
             const double zero = 0.0, one = 1.0;
-            bool ok0 = prop.change(&j, &zero, &zero, 1, 20);
+            bool ok0 = prop.change(&j, &zero, &zero, 1, o_.probe_rounds);
             work += prop.work();
             if (ok0) ok0 = branch_dual(lev);
             if (ok0) snapshot(prop, lev, c0, l0, u0);
             prop.undo(lev);
-            bool ok1 = prop.change(&j, &one, &one, 1, 20);
+            bool ok1 = prop.change(&j, &one, &one, 1, o_.probe_rounds);
             work += prop.work();
             if (ok1) ok1 = branch_dual(lev);
             if (ok1) snapshot(prop, lev, c1, l1, u1);
@@ -1034,7 +1048,7 @@ private:
             if (!ok0 && !ok1) return -1;
             if (!ok0 || !ok1) {
                 const double v = !ok0 ? 1.0 : 0.0;
-                if (!prop.change(&j, &v, &v, 1, 20)) return -1;
+                if (!prop.change(&j, &v, &v, 1, o_.probe_rounds)) return -1;
                 ++st_.probe_fixed, ++changes;
                 continue;
             }
@@ -1066,7 +1080,7 @@ private:
                 }
             }
             if (!tc.empty()) {
-                if (!prop.change(tc.data(), tl.data(), tu.data(), (int)tc.size(), 20)) return -1;
+                if (!prop.change(tc.data(), tl.data(), tu.data(), (int)tc.size(), o_.probe_rounds)) return -1;
                 st_.probe_tightened += (long long)tc.size();
                 changes += (long long)tc.size();
             }

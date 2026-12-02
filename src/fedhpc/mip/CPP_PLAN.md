@@ -735,3 +735,22 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
 - Next: HiGHS rc-fixes with the lurking bounds inside each separation round and re-solves the
   LP over the propagated domain (HighsSeparation::separationRound); ours does it only after
   the root heuristics (root_recut).
+
+## Round 27 (2026-12-02): probing to a fixpoint; HiGHS's root on neos-860300 traced
+
+- A HiGHS build with per-separator switches (HSEP_OFF=tableau,path,modk,clique,impl,sched) and
+  traces (HSEP_TRACE, HCUT_TRACE) in the scratchpad. neos-860300's root 2092 -> 3051 with no
+  heuristics: implied bounds off 2325, cliques off 2682, tableau off 2773, path/modk nothing.
+  The implied-bound step's probing fixed 3 binaries first (LP 2092 -> 2210, no cut); then 4
+  cuts take it 2262 -> 2662: a 90-literal clique and long +-1 rows.
+- Our probe() propagated 20 rounds per branch; x_8 = 1 there reaches an infeasible row in 21.
+  `probe_rounds` (1000) and `probe_max_calls` (4, again only after a call fixed columns -
+  repeating after tightenings/substitutions lost radiationm18-12-05 and icir97_tension their
+  incumbents, v37): 16 vs 8 fixed, root LP 2122 -> 2211 (HiGHS's 2210), after cuts 2292 -> 2442.
+- v38 vs v36: 30 = 30 solved, 172 vs 173 feasible, 20 vs 14 better objectives; kr_v55 26 vs 25.
+- `root_cut_rc_fixing` (on): rc fixing with the lurking bounds after each root cut round, the
+  LP re-solved over the domain (HighsSeparation::separationRound). Inert so far: incumbents
+  come after the cut loop here.
+- FEDMIP_CUT_ORIGINS=1: each root round's cuts by origin (selected/generated, length, best
+  efficacy). neos-860300: our clique cuts ~55 literals vs HiGHS's 90-109; a wider maximality
+  extension (500) did not help (2441 -> 2389).

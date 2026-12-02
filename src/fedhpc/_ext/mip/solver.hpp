@@ -58,7 +58,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -173,6 +173,7 @@ struct SolverOptions {
     // it cost Kramer time (kr_v52 16.7 vs 16.1 s): 0.3 there
     double restart_min_fixed = 0.025;
     double sched_restart_min_fixed = 0.3;
+    bool root_cut_rc_fixing = true;   // reduced-cost fixing between root cut rounds (HiGHS)
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
     // rooted at 155524 where the first root's cuts had reached 155673)
@@ -550,6 +551,27 @@ private:
     }
 
     // ------------------------------------------- reduced-cost fixing (root)
+    // rc_fix over the lurking bounds, then the LP over the root domain it left,
+    // repeated while it fixes more (at most 5 re-solves)
+    void rc_fix_into_lp() {
+        if (!std::isfinite(inc_obj_) || lurk_lo_.empty()) return;
+        auto nfixed = [&] {
+            long long f = 0;
+            for (int j : P_.int_idx) f += root_lb_[j] == root_ub_[j];
+            return f;
+        };
+        for (int it = 0; it < 5; ++it) {
+            const long long before = nfixed();
+            rc_fix();
+            if (rc_closed_ || nfixed() == before || past_deadline()) return;
+            lp_->set_bounds(root_lb_, root_ub_);
+            const int st = lp_->solve(0, deadline_);
+            if (st == LP_INFEASIBLE) rc_closed_ = true;   // nothing beats the incumbent
+            if (st != LP_OPTIMAL) return;
+            ++stats_.ints["root_cut_rc_resolves"];
+            record_lurking();
+        }
+    }
     void save_root_duals() {
         if (!opt_.rc_fixing) return;
         RootDuals rd;
@@ -1028,6 +1050,18 @@ private:
                 }
             }
             std::vector<Cut> sel = pool.select(cuts, x, o.cuts_per_round);
+            if (std::getenv("FEDMIP_CUT_ORIGINS")) {
+                std::map<std::string, std::array<double, 4>> agg;   // generated, selected, total length, max efficacy
+                for (const Cut& c : cuts) {
+                    auto& a = agg[c.origin];
+                    a[0] += 1, a[3] = std::max(a[3], c.efficacy(x.data()));
+                }
+                for (const Cut& c : sel) agg[c.origin][1] += 1, agg[c.origin][2] += (double)c.cols.size();
+                std::fprintf(stderr, "round %d cuts:", rnd + 1);
+                for (auto& [k, a] : agg)
+                    std::fprintf(stderr, " %s %g/%g len %.0f eff %.3g;", k.c_str(), a[1], a[0], a[1] > 0 ? a[2] / a[1] : 0.0, a[3]);
+                std::fprintf(stderr, "\n");
+            }
             if (sel.empty()) break;
             std::vector<LpRow> rows;
             for (const Cut& c : sel) rows.push_back({c.cols, c.coef, c.rhs, INFINITY, c.rank});
@@ -1086,9 +1120,14 @@ private:
             stats_.ints["cuts_added"] += (long long)sel.size();
             stats_.ints["cut_rounds"] = rnd + 1;
             last_round = std::chrono::duration<double>(Clock::now() - t_round).count();
+            record_lurking();
+            // HiGHS's separation round: with an incumbent, the lurking bounds
+            // fix columns, the domain propagates, and the LP is re-solved over it
+            // until nothing more is fixed (HighsSeparation::separationRound)
+            if (o.root_cut_rc_fixing) rc_fix_into_lp();
+            if (rc_closed_) break;
             const double obj = round_bound(lp.objective());
             lp.x(x);
-            record_lurking();
             std::string why;
             const bool progress = ctl.update(lp.objective(), x, why);
             {
