@@ -286,10 +286,12 @@ struct Stats {
     long long parallel_passes = 0;
     long long dual_flips = 0, bfrt_flips = 0;
     // why the last dual phase stopped short: 1 no entering column (dual
-    // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one
+    // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one,
+    // 4 noise pivots only
     int dual_exit = 0;
     long long dse_resets = 0;
     long long dual_stall_switches = 0;   // dual phases restarted under dual_stall_mode
+    long long taboo_pivots = 0;   // entering columns refused after a noise pivot on a fresh factor
     long long basis_repairs = 0;   // singular bases repaired with logicals
     // warm starts taken by factor updates, their updates, and warm starts
     // that refactorised (counted since the last reset_stats)
@@ -477,6 +479,8 @@ private:
     bool cand_valid_ = false;
     bool perturbed_ = false;
     int since_refactor_ = 0;
+    std::vector<int> taboo_;   // entering columns refused for leaving variable taboo_var_
+    int taboo_var_ = -1;
     int degenerate_ = 0;        // degenerate pivots in a row, this solve
     bool refresh_duals_ = false;   // a basic column's cost changed
     bool maintain_work_only_ = false;   // in phase 2: refactorisations re-price the working set only
@@ -2213,6 +2217,19 @@ private:
                     K += ok;
                 }
             }
+            if (!taboo_.empty() && taboo_var_ == head_[r]) {
+                int K2 = 0;
+                for (int k = 0; k < K; ++k) {
+                    if (std::find(taboo_.begin(), taboo_.end(), cj_[k]) != taboo_.end()) continue;
+                    cj_[K2] = cj_[k], cdd_[K2] = cdd_[k], ca_[K2] = ca_[k], ++K2;
+                }
+                if (K2 == 0) {   // only noise pivots: no dual-unbounded claim from them
+                    for (int j : nzj) inz[j] = 0;
+                    stats_.dual_exit = 4;
+                    return Status::Numerical;
+                }
+                K = K2;
+            }
             {
                 // clamped: t_k = cdd_k / ca_k >= 0 (the raw value stays for
                 // Harris's bound, which uses it with the tolerance)
@@ -2340,6 +2357,32 @@ private:
             if (q < 0) q = harris_.empty() ? cj_[0] : cj_[harris_.front().second];
             stats_.d_breaks += (long long)remaining;
             FEDLP_LAP(t_dratio);
+            ftran_alpha(q);
+            const double arq = alpha_[r];
+            const bool stable = std::fabs(arow[q] - arq) <= 1e-9 * (1.0 + std::fabs(arq));
+            if (std::fabs(arq) < piv) {
+                for (int j : nzj) inz[j] = 0;
+                // The row's entry passed the pivot tolerance but the column
+                // says it is (nearly) zero: rounding in rho. On an updated
+                // factor, refactorise and price again; on a fresh one the
+                // same entry comes back, so q is taboo for this leaving
+                // variable (HiGHS's bad basis change) and the ratio test
+                // runs without it. The flips were not applied yet: applied
+                // and left in place, the columns they moved past their
+                // breakpoint stayed at the wrong bound for their d_j.
+                if (++stall_refactors > 20) { stats_.dual_exit = 4; return Status::Numerical; }
+                if (since_refactor_ > 0) {
+                    if (!refactor(!ws)) { stats_.dual_exit = 2; return Status::Numerical; }
+                    all_infeas();   // x_B recomputed
+                } else {
+                    if (taboo_var_ != head_[r]) taboo_.clear(), taboo_var_ = head_[r];
+                    taboo_.push_back(q);
+                    ++stats_.taboo_pivots;
+                }
+                continue;
+            }
+            stall_refactors = 0;
+            if (!taboo_.empty()) taboo_.clear(), taboo_var_ = -1;
             const size_t k0 = flipped_.size();
             if (k0 > 0) {
                 // the flips' effect on x_B: one FTRAN of their combined column
@@ -2369,19 +2412,6 @@ private:
                 }
                 stats_.bfrt_flips += (long long)k0;
             }
-            ftran_alpha(q);
-            const double arq = alpha_[r];
-            const bool stable = std::fabs(arow[q] - arq) <= 1e-9 * (1.0 + std::fabs(arq));
-            if (std::fabs(arq) < piv) {
-                for (int j : nzj) inz[j] = 0;
-                // a fresh factor, then the row again; the same tiny pivot
-                // over and over is no progress: hand the LP to the primal
-                if (++stall_refactors > 5) { stats_.dual_exit = 4; return Status::Numerical; }
-                if (!refactor(!ws)) { stats_.dual_exit = 2; return Status::Numerical; }
-                all_infeas();   // x_B recomputed
-                continue;
-            }
-            stall_refactors = 0;
             if (dse) {
                 // tau = B^-1 rho_r, then the Forrest-Goldfarb update over
                 // the rows alpha touches
