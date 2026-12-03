@@ -108,7 +108,12 @@ public:
             C = P.csc();
         }
         std::vector<double> lb(n_), ub(n_);
-        for (int j = 0; j < n_; ++j) lb[j] = free_[j] ? 0.0 : P.lb[j], ub[j] = free_[j] ? INFINITY : P.ub[j];
+        for (int j = 0; j < n_; ++j) {
+            lb[j] = free_[j] ? 0.0 : P.lb[j], ub[j] = free_[j] ? INFINITY : P.ub[j];
+            // bounds crossed by rounding drift (sub-MIPs of propagated
+            // bounds: istanbul-no-cutoff 1 - 3e-16 > 1 - 4e-16) meet
+            if (lb[j] > ub[j] && lb[j] - ub[j] <= 1e-9 * (1.0 + std::fabs(ub[j]))) lb[j] = ub[j];
+        }
         S_.add_columns(n_, P.c.data(), lb.data(), ub.data(), C.start.data(), C.row.data(), C.val.data());
         if (k > n_) {
             std::vector<int> st{0}, ix;
@@ -157,6 +162,7 @@ public:
 
     // l <= x_j <= u for problem column j (nothing reaches fedlp when unchanged)
     void set_bound(int j, double l, double u) {
+        if (l > u && l - u <= 1e-9 * (1.0 + std::fabs(u))) l = u;   // rounding drift
         if (l == lb_[j] && u == ub_[j]) return;   // (NaN: never equal)
         lb_[j] = l, ub_[j] = u;
         if (neg_[j] < 0) {
