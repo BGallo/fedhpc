@@ -185,6 +185,23 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
             out.push_back(std::move(cut));
         }
     }
+    if (const char* dbg = std::getenv("FEDMIP_DEBUG_SOL")) {   // a known solution (one value per line, model order)
+        static std::vector<double> xs;
+        if (xs.empty())
+            if (FILE* f = std::fopen(dbg, "r")) {
+                double v;
+                while (std::fscanf(f, "%lf", &v) == 1) xs.push_back(v);
+                std::fclose(f);
+            }
+        if ((int)xs.size() >= P0.n)
+            for (const Cut& c : out) {
+                double act = 0.0, sc = 0.0;
+                for (size_t k = 0; k < c.cols.size(); ++k) act += c.coef[k] * xs[c.cols[k]], sc += std::fabs(c.coef[k]);
+                if (act < c.rhs - 1e-6 * (1.0 + sc))
+                    std::fprintf(stderr, "DEBUG_SOL: tableau cut violated by %.3g (act %.9g rhs %.9g, %zu terms, %d cut rows)\n",
+                                 c.rhs - act, act, c.rhs, c.cols.size(), lp.rows() - lp.base_rows());
+            }
+    }
     if (std::getenv("FEDMIP_TABLEAU_TRACE"))
         std::fprintf(stderr, "tableau: %zu candidates, %d skipped (row), %d dynamism, %d dir-unusable, %d gen-fail, %zu cuts\n",
                      cand.size(), st_row, st_dyn, st_dir, st_fail, out.size());

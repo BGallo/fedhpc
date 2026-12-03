@@ -149,6 +149,7 @@ struct SearchStats {
     long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
+    long long integral_rejected = 0;   // integral node LP points whose rounding broke a row (integral_point)
     long long time_branches = 0;
     long long tree_cut_period = 0;   // the adaptive separation period at the end
     long long tree_cuts = 0, tree_cut_calls = 0;   // rows added in the tree, separation calls
@@ -266,6 +267,45 @@ public:
         cutoff_changed();
         rc_fix();
         return true;
+    }
+
+    // An integral node LP point. Its integers are only within int_tol of
+    // integral: rounded with the continuous columns left in place, a row can
+    // break (exp-1-500-5-5: node 2717's point 65886.9998, the optimum 65887,
+    // rejected and the node dropped; the search ended "optimal" at 66017).
+    // A rejected rounding fixes the integers there and re-solves the LP for
+    // the continuous columns; if that fails too the node's bound stays in
+    // lost_bound_ rather than vanishing.
+    void integral_point(const std::vector<double>& x, double node_obj, const std::vector<double>& lb,
+                        const std::vector<double>& ub) {
+        if (try_solution(x, "node_lp") || rounding_feasible(x)) return;   // (feasible, just no better)
+        std::vector<double> l(lb), u(ub);
+        bool fixable = true;
+        for (int j : P_.int_idx) {
+            const double r = std::nearbyint(x[j]);
+            if (r < lb[j] - 1e-9 || r > ub[j] + 1e-9) fixable = false;
+            l[j] = u[j] = std::min(std::max(r, lb[j]), ub[j]);
+        }
+        bool done = false;
+        if (fixable) {
+            lp().set_bounds(l, u);
+            const int st = lp().solve(0, deadline_);
+            if (st == LP_OPTIMAL) {
+                std::vector<double> z;
+                lp().x(z);
+                done = try_solution(z, "node_lp_polish") || rounding_feasible(z);
+            }
+            sync_lp(prop_, lp());
+        }
+        ++stats_.integral_rejected;
+        if (!done) lost_bound_ = std::min(lost_bound_, node_obj);
+    }
+    bool rounding_feasible(const std::vector<double>& x) const {
+        if ((int)x.size() != P_.n) return false;
+        std::vector<double> y(x);
+        for (int j : P_.int_idx) y[j] = std::nearbyint(y[j]);
+        for (int j = 0; j < P_.n; ++j) y[j] = std::min(std::max(y[j], P_.lb[j]), P_.ub[j]);
+        return P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol);
     }
 
     SearchResult run(double root_obj, Callbacks cb) {
@@ -819,6 +859,26 @@ private:
         std::vector<int> frac;
         last_log_ = Clock::now();
         install_obj_row();
+        // debug: a known solution (FEDMIP_DEBUG_SOL, model order) followed through the tree
+        static std::vector<double> dbg_x;
+        if (dbg_x.empty())
+            if (const char* f = std::getenv("FEDMIP_DEBUG_SOL"))
+                if (FILE* fp = std::fopen(f, "r")) {
+                    double v;
+                    while (std::fscanf(fp, "%lf", &v) == 1) dbg_x.push_back(v);
+                    std::fclose(fp);
+                }
+        const bool dbg_on = (int)dbg_x.size() == P_.n;
+        double dbg_obj = 0.0;
+        if (dbg_on) for (int j = 0; j < P_.n; ++j) dbg_obj += P_.c[j] * dbg_x[j];
+        auto dbg_in = [&](const std::vector<double>& l, const std::vector<double>& u) {
+            if (!dbg_on) return false;
+            for (int j = 0; j < P_.n; ++j)
+                if (dbg_x[j] < l[j] - 1e-6 || dbg_x[j] > u[j] + 1e-6) return false;
+            return true;
+        };
+        if (dbg_on) std::fprintf(stderr, "DEBUG_SOL tree start: obj %.9g, in global bounds %d\n", dbg_obj,
+                                 (int)dbg_in(prop_.lb(), prop_.ub()));
         while (!heap.empty() || nxt) {
             if (rc_closed_) {
                 heap.clear(), nxt.reset();
@@ -857,6 +917,16 @@ private:
                 warm = false;
             }
             if (node.basis) --stored;
+            bool dbg_path = false;
+            if (dbg_on) {
+                static std::vector<BoundChange> pc;
+                path_changes(node, pc);
+                dbg_path = true;
+                for (const BoundChange& b : pc)
+                    if (b.up ? dbg_x[b.j] < b.v - 1e-6 : dbg_x[b.j] > b.v + 1e-6) dbg_path = false;
+                if (dbg_path && node.bound >= cutoff())
+                    std::fprintf(stderr, "DEBUG_SOL: node (path holds it) pruned by its bound %.9g >= cutoff %.9g\n", node.bound, cutoff());
+            }
             if (node.bound >= cutoff()) {
                 ++stats_.pruned_nodes;
                 continue;
@@ -864,10 +934,20 @@ private:
             ++nodes;
             if (!activate(node)) {
                 ++stats_.infeasible_nodes;
+                if (dbg_on && dbg_in(prop_.lb(), prop_.ub()))
+                    std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) infeasible on activation\n", nodes, node.depth);
                 if (opt_.conflicts) learn_conflict(node);
                 continue;
             }
             lb = prop_.lb(), ub = prop_.ub();
+            const bool dbg_here = dbg_on && dbg_in(lb, ub);
+            if (dbg_path && !dbg_here) {
+                int bad = -1;
+                for (int jj = 0; jj < P_.n && bad < 0; ++jj)
+                    if (dbg_x[jj] < lb[jj] - 1e-6 || dbg_x[jj] > ub[jj] + 1e-6) bad = jj;
+                std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d path holds it, propagation drops it (col %d sol %.6g in [%.6g, %.6g]), cutoff %.9g\n",
+                             nodes, node.depth, bad, dbg_x[bad], lb[bad], ub[bad], cutoff());
+            }
             sync_lp(prop_, lp());
             if (!warm && node.basis) lp().set_state(*node.basis);
             int st;
@@ -895,6 +975,19 @@ private:
                     std::fprintf(stderr, "node %lld depth %d warm %d basis %d st %d its %lld dual %lld\n", nodes, node.depth,
                                  (int)warm, (int)(bool)node.basis, st, lp().iterations() - i0, lp().dual_iterations() - d0);
             }
+            static const bool check_cutoff = std::getenv("FEDMIP_CHECK_CUTOFF") != nullptr;
+            if (st == LP_CUTOFF && check_cutoff) {   // debug: the cutoff against the LP's optimum
+                const double cut = cutoff();
+                lp().set_objective_limit(INFINITY);
+                const int s2 = lp().solve(0, deadline_);
+                if (s2 == LP_OPTIMAL && lp().objective() < cut - 1e-6 * (1.0 + std::fabs(cut)))
+                    std::fprintf(stderr, "CHECK_CUTOFF: node %lld depth %d pruned at cutoff %.9g, LP optimum %.9g\n", nodes,
+                                 node.depth, cut, lp().objective());
+                lp().set_objective_limit(cut);
+                st = LP_CUTOFF;
+            }
+            if (dbg_here && (st == LP_CUTOFF || st == LP_INFEASIBLE))
+                std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) LP status %d, cutoff %.9g\n", nodes, node.depth, st, cutoff());
             if (st == LP_CUTOFF) {
                 if (opt_.dual_proofs >= 2) learn_proof(1);
                 lp().set_objective_limit(INFINITY);
@@ -933,6 +1026,7 @@ private:
                 double wmax = -1.0;
                 for (int j : P_.int_idx)
                     if (ub[j] > lb[j] && ub[j] - lb[j] > wmax) wmax = ub[j] - lb[j], jw = j;
+                if (dbg_here) std::fprintf(stderr, "DEBUG_SOL: node %lld (holding it) LP failed, status %d\n", nodes, st);
                 if (jw < 0) {
                     lost_bound_ = std::min(lost_bound_, node.bound);
                     continue;
@@ -950,6 +1044,9 @@ private:
             }
             double lp_obj = lp().objective();
             double obj = round_bound(lp_obj);
+            if (dbg_here && lp_obj > dbg_obj + 1e-6 * (1.0 + std::fabs(dbg_obj)))
+                std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) LP value %.9g above the solution's %.9g (cuts %d)\n",
+                             nodes, node.depth, lp_obj, dbg_obj, lp().cut_count());
             if (node.branch_j >= 0 && std::isfinite(node.parent_obj))
                 pc_.update(node.branch_j, node.branch_up, lp_obj - node.parent_obj, node.branch_change);
             if (obj >= cutoff()) {
@@ -959,7 +1056,7 @@ private:
             lp().x(x);
             fractional(x, frac);
             if (frac.empty()) {
-                try_solution(x, "node_lp");
+                integral_point(x, obj, lb, ub);
                 continue;
             }
             // cut rows age while slack; aged ones leave the LP in batches
@@ -1040,6 +1137,8 @@ private:
                         ++stats_.infeasible_nodes;
                         continue;
                     }
+                    if (dbg_here && (st2 == LP_INFEASIBLE || (st2 == LP_OPTIMAL && lp().objective() > dbg_obj + 1e-6 * (1.0 + std::fabs(dbg_obj)))))
+                        std::fprintf(stderr, "DEBUG_SOL: node %lld (holding it) tree cuts: status %d value %.9g\n", nodes, st2, lp().objective());
                     if (st2 == LP_OPTIMAL) {
                         lp_obj = lp().objective();
                         obj = round_bound(lp_obj);
@@ -1050,7 +1149,7 @@ private:
                         lp().x(x);
                         fractional(x, frac);
                         if (frac.empty()) {
-                            try_solution(x, "node_lp");
+                            integral_point(x, obj, lb, ub);
                             continue;
                         }
                     }
@@ -1109,6 +1208,13 @@ private:
             ++stats_.strong_branches;
             const int j = dec.var;
             const double v = dec.value;
+            if (dbg_here && (dec.fix_down || dec.fix_up)) {
+                const bool lost = (dec.fix_down && dec.fix_up) || (dec.fix_down && dbg_x[j] < std::ceil(v) - 1e-6) ||
+                                  (dec.fix_up && dbg_x[j] > std::floor(v) + 1e-6);
+                if (lost)
+                    std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) strong branching on %d (x %.6g, sol %.6g) drops it: fix_down %d fix_up %d, cutoff %.9g lp %.9g\n",
+                                 nodes, node.depth, j, v, dbg_x[j], (int)dec.fix_down, (int)dec.fix_up, cutoff(), lp_obj);
+            }
             if (dec.fix_down && dec.fix_up) continue;
             if (dec.fix_down || dec.fix_up) {
                 // one side proven empty: the node continues as the other

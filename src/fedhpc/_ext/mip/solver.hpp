@@ -1894,6 +1894,7 @@ private:
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;
         if (es.node_rc_fixed) stats_.ints["node_rc_fixed"] += es.node_rc_fixed;
+        if (es.integral_rejected) stats_.ints["integral_rejected"] += es.integral_rejected;
         if (es.tree_restart_at >= 0) stats_.ints["tree_restart_at"] = es.tree_restart_at;
         for (const auto& [k, v] : es.time) stats_.time[k] += v.first, stats_.pivots[k] += v.second;
         stats_.strs["search_engine"] = "cpp";
