@@ -24,6 +24,7 @@
 // FTRAN skips etas and U columns whose pivot entry is zero, and BTRAN works
 // in rank order, so both cost what the nonzeros they touch cost.
 #pragma once
+#include <chrono>
 
 #include <algorithm>
 #include <cmath>
@@ -48,9 +49,54 @@ public:
         ftmp_.assign(m, 0.0);
         rowbuf_.assign(m, 0.0), rowbuf_pat_valid_ = false;
         w_.assign(m, 0.0);
+        if (lu_auto_) markowitz_ = false;
+        nfac_ = 0, mk_early_ = 0, mk_ban_ = false;
     }
 
+    // Automatic choice between the left-looking LU and the Markowitz one
+    // (lu_auto). Markowitz pays where it cuts fill: 42 hard root LPs, dano3
+    // 2.7x less L+U, trento1 2.5x, neos-1354092 2.2x, qap10 2x and 2x faster
+    // there; on dense kernels (k1mushroom, var-smallemery) fill is equal and
+    // its factorization 3-11x slower. Every kTrialEvery-th factorization
+    // factors both ways and keeps Markowitz only for clearly less fill at
+    // a comparable time. A Markowitz factor whose updates are rejected early,
+    // kMkEarlyMax times in a row, bans it (splice1k1: 1111 refactorizations
+    // in 3000 pivots against 19).
     bool factorize(const Model& M, std::vector<int>& head) override {
+        if (lu_auto_ && !mk_ban_ && ++nfac_ % kTrialEvery == 2) return factorize_trial(M, head);
+        if (lu_auto_ && mk_ban_) markowitz_ = false;
+        return factorize_(M, head);
+    }
+    size_t factor_fill() const {
+        size_t n = lidx_.size();
+        for (auto& c : ucol_) n += c.size();
+        return n;
+    }
+    bool factorize_trial(const Model& M, std::vector<int>& head) {
+        using clk = std::chrono::steady_clock;
+        std::vector<int> h = head;
+        markowitz_ = true;
+        auto t0 = clk::now();
+        const bool ok1 = factorize_(M, h) && singular_.empty();
+        const double t1 = std::chrono::duration<double>(clk::now() - t0).count();
+        const size_t f1 = factor_fill();
+        markowitz_ = false;
+        t0 = clk::now();
+        const bool ok0 = factorize_(M, head);
+        const double t_0 = std::chrono::duration<double>(clk::now() - t0).count();
+        const size_t f0 = factor_fill();
+        if (!ok0 || !singular_.empty() || !ok1) return ok0;
+        if ((double)f1 < kMkFill * (double)f0 && t1 < kMkTime * t_0 + 1e-4) {
+            markowitz_ = true;
+            return factorize_(M, head);
+        }
+        return ok0;
+    }
+    static constexpr int kTrialEvery = 16, kMkEarlyMax = 3, kMkEarlyUpdates = 12;
+    static constexpr double kMkFill = 0.75, kMkTime = 2.0;
+    bool lu_auto_ = false, mk_ban_ = false;
+    int nfac_ = 0, mk_early_ = 0;
+    bool factorize_(const Model& M, std::vector<int>& head) {
         const int m = m_;
         clear();
         diag_.assign(m, 0.0);
@@ -181,6 +227,7 @@ public:
     double mk_utol_ = 0.01;  // and >= mk_utol_ x the column's largest U entry
     std::vector<double> mk_umax_;
     void set_markowitz(bool on) { markowitz_ = on; }
+    void set_lu_auto(bool on) { lu_auto_ = on; }
     struct Buckets {   // items 0..n-1 in doubly linked lists by count
         std::vector<int> head, next, prev, cnt;
         void init(int n, int maxc) {
@@ -206,7 +253,8 @@ public:
         }
     };
     std::vector<std::vector<int>> mk_cr_, mk_rc_;   // active: rows by column, columns by row
-    std::vector<std::vector<double>> mk_cv_;
+    std::vector<std::vector<double>> mk_cv_, mk_rv_;
+    std::vector<double> mk_cmx_;
     std::vector<int> mk_pos_;
     Buckets mk_cb_, mk_rb_;
 
@@ -239,15 +287,18 @@ public:
         }
         Buckets& cb = mk_cb_;
         Buckets& rb = mk_rb_;
-        cb.init(m, m), rb.init(m, m);
-        for (int c = 0; c < m; ++c) cb.insert(c, (int)cr[c].size());
-        for (int i = 0; i < m; ++i) rb.insert(i, (int)rc[i].size());
         std::vector<char> col_done(m, 0), row_done(m, 0);
         std::vector<int>& pos = mk_pos_;
+        // each column's largest active entry, cached until an elimination
+        // changes the column (recomputing it per candidate of a row search
+        // was 75 % of k1mushroom's LP time: dense kernel columns)
+        std::vector<double>& cmx = mk_cmx_;
+        cmx.assign(m, -1.0);
         auto colmax = [&](int c) {
+            if (cmx[c] >= 0.0) return cmx[c];
             double mx = 0.0;
             for (double v : cv[c]) mx = std::max(mx, std::fabs(v));
-            return mx;
+            return cmx[c] = mx;
         };
         auto value = [&](int r, int c) {
             for (size_t t = 0; t < cr[c].size(); ++t)
@@ -285,6 +336,107 @@ public:
         bool ucheck = true;   // off for the last resort below
         auto u_ok = [&](double a, int c) { return !ucheck || a >= mk_utol_ * umax[c]; };
         int done = 0;
+        // The triangular part first (HiGHS's buildSimple): column and row
+        // singletons of the active matrix by counts alone. Neither changes
+        // another active entry (a column singleton has no L multipliers, a
+        // row singleton no Schur update), so the kernel left over is the
+        // basis's own submatrix and only it is built for the search below.
+        // Rebuilding a column's position map per pivot-row entry was 81 % of
+        // toguru's LP time (106 k rows, a few long columns).
+        {
+            auto& rv = mk_rv_;
+            rv.resize(m);
+            for (int i = 0; i < m; ++i) rv[i].clear();
+            for (int c = 0; c < m; ++c)
+                for (size_t t = 0; t < cr[c].size(); ++t) rv[cr[c][t]].push_back(cv[c][t]);
+            // rc[r] was filled in the same column order as rv[r]
+            std::vector<int> ccnt(m), rcnt(m), q;
+            q.reserve(2 * m);
+            for (int c = 0; c < m; ++c) {
+                ccnt[c] = (int)cr[c].size();
+                if (ccnt[c] == 1) q.push_back(c);
+            }
+            for (int i = 0; i < m; ++i) {
+                rcnt[i] = (int)rc[i].size();
+                if (rcnt[i] == 1) q.push_back(m + i);
+            }
+            for (size_t h = 0; h < q.size(); ++h) {
+                const int item = q[h];
+                if (item < m) {   // column singleton
+                    const int c = item;
+                    if (col_done[c] || ccnt[c] != 1) continue;
+                    int r = -1;
+                    double a = 0.0;
+                    for (size_t t = 0; t < cr[c].size(); ++t)
+                        if (!row_done[cr[c][t]]) r = cr[c][t], a = cv[c][t];
+                    if (r < 0 || std::fabs(a) <= 1e-11 || std::fabs(a) < mk_utol_ * umax[c]) continue;
+                    diag_[c] = a, prow_[c] = r;
+                    lpiv_.push_back(r);
+                    eta_of_row_[r] = (int)lpiv_.size() - 1;
+                    lstart_.push_back((int)lidx_.size());
+                    ord_.push_back(c);
+                    col_done[c] = 1, row_done[r] = 1, ++done;
+                    for (size_t t = 0; t < rc[r].size(); ++t) {
+                        const int c2 = rc[r][t];
+                        if (col_done[c2]) continue;
+                        const double x = rv[r][t];
+                        if (x != 0.0) ucol_[c2].push_back({r, x}), umax[c2] = std::max(umax[c2], std::fabs(x));
+                        if (--ccnt[c2] == 1) q.push_back(c2);
+                    }
+                } else {   // row singleton
+                    const int r = item - m;
+                    if (row_done[r] || rcnt[r] != 1) continue;
+                    int c = -1;
+                    double a = 0.0;
+                    for (size_t t = 0; t < rc[r].size(); ++t)
+                        if (!col_done[rc[r][t]]) c = rc[r][t], a = rv[r][t];
+                    if (c < 0) continue;
+                    double mx = 0.0;
+                    for (size_t t = 0; t < cr[c].size(); ++t)
+                        if (!row_done[cr[c][t]]) mx = std::max(mx, std::fabs(cv[c][t]));
+                    if (std::fabs(a) <= 1e-11 || std::fabs(a) < mk_tol_ * mx || std::fabs(a) < mk_utol_ * umax[c]) continue;
+                    diag_[c] = a, prow_[c] = r;
+                    lpiv_.push_back(r);
+                    eta_of_row_[r] = (int)lpiv_.size() - 1;
+                    for (size_t t = 0; t < cr[c].size(); ++t) {
+                        const int i = cr[c][t];
+                        if (row_done[i] || i == r) continue;
+                        const double mu = cv[c][t] / a;
+                        if (std::fabs(mu) > 1e-14) lidx_.push_back(i), lval_.push_back(mu);
+                        if (--rcnt[i] == 1) q.push_back(m + i);
+                    }
+                    lstart_.push_back((int)lidx_.size());
+                    ord_.push_back(c);
+                    col_done[c] = 1, row_done[r] = 1, ++done;
+                }
+            }
+            // the kernel: active rows of active columns
+            for (int c = 0; c < m; ++c) {
+                if (col_done[c]) {
+                    cr[c].clear(), cv[c].clear();
+                    continue;
+                }
+                size_t k = 0;
+                for (size_t t = 0; t < cr[c].size(); ++t)
+                    if (!row_done[cr[c][t]]) cr[c][k] = cr[c][t], cv[c][k] = cv[c][t], ++k;
+                cr[c].resize(k), cv[c].resize(k);
+            }
+            for (int i = 0; i < m; ++i) {
+                if (row_done[i]) {
+                    rc[i].clear();
+                    continue;
+                }
+                size_t k = 0;
+                for (size_t t = 0; t < rc[i].size(); ++t)
+                    if (!col_done[rc[i][t]]) rc[i][k++] = rc[i][t];
+                rc[i].resize(k);
+            }
+            cb.init(m, m), rb.init(m, m);
+            for (int c = 0; c < m; ++c)
+                if (!col_done[c]) cb.insert(c, (int)cr[c].size());
+            for (int i = 0; i < m; ++i)
+                if (!row_done[i]) rb.insert(i, (int)rc[i].size());
+        }
         while (done + (int)sing_cols.size() < m) {
             int pc = -1, pr = -1;
             ucheck = true;
@@ -421,6 +573,7 @@ public:
                     }
                 }
                 for (int i : R) pos[i] = -1;
+                cmx[c2] = -1.0;
                 cb.move(c2, (int)R.size());
             }
             row_done[pr] = 1, rb.remove(pr);
@@ -781,8 +934,15 @@ public:
         if (!(std::fabs(d) > 1e-11)) return false;
         // no pivoting is possible in a Forrest-Tomlin elimination: large
         // multipliers mean growth, so refactorise instead of carrying it
-        if (mu_max > kMaxGrowth) return false;
-        return std::fabs(d - expected) <= 1e-9 * (1.0 + std::fabs(expected));
+        const bool ok = mu_max <= kMaxGrowth && std::fabs(d - expected) <= 1e-9 * (1.0 + std::fabs(expected));
+        if (lu_auto_ && markowitz_) {
+            if (!ok && updates_ < kMkEarlyUpdates) {
+                if (++mk_early_ >= kMkEarlyMax) mk_ban_ = true;
+            } else if (updates_ >= kMkEarlyUpdates) {
+                mk_early_ = 0;
+            }
+        }
+        return ok;
     }
     const char* name() const override { return "lu"; }
     const std::vector<int>* last_nz() const override { return &out_nz_; }

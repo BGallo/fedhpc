@@ -201,6 +201,7 @@ struct Options {
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
     bool lu_markowitz = false;
+    bool lu_auto = true;    // per-basis choice between the two LUs (LuFT::factorize; 42 hard LPs 35 -> 36 solved, sgm 12.8 -> 11.5 s)
     // barrier's crossover fixes the columns strict complementarity puts at
     // a bound, solves the optimal face, then restores them (Solver::barrier)
     bool crossover_fix_face = true;
@@ -733,6 +734,7 @@ private:
         if (opt.factor == 3 || (opt.factor == 0 && m > opt.dense_max_rows)) {
             auto lu = std::make_unique<LuFT>();
             lu->set_markowitz(opt.lu_markowitz);
+            lu->set_lu_auto(opt.lu_auto && !opt.lu_markowitz);   // an explicit choice wins
             fac_ = std::move(lu);
         }
         else if (opt.factor == 2) fac_ = std::make_unique<SparsePFI>();

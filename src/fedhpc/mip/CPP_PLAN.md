@@ -922,3 +922,8 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   sgm 22.3 -> 12.4 s. MIPLIB v53: 37 solved (v51 36; +n5-3, neos-1445765, rmatr100-p10; -neos-1171448,
   neos17); root LP > 15 s on 45 instances (was 56). satellites2-40, trento1, physiciansched3-3 now reach
   HiGHS's root bound; triptim1, savsched1, satellites2-60-fs still spend ~50 s in the root LP.
+- fedlp `lu_auto` (default on): every 16th factorization factors both ways and keeps Markowitz for >= 25 %
+  less L+U at <= 2x the time; 3 early-rejected Markowitz factors in a row ban it (splice1k1). Markowitz got a
+  triangular pre-pass (singletons by counts, HiGHS buildSimple; toguru 36.5 -> 5.6 s) and cached column maxima
+  (k1mushroom 50 -> 31 s). 42 hard root LPs: 35 -> 36 solved, sgm 12.8 -> 11.5 s, no losses (bab6 47 -> 24 s,
+  dano3 28 -> 14 s, s250r10 solved). MIPLIB v54: 37 = 37 solved, better objective 36 vs 21, root LP sum 2171 -> 2088 s.
