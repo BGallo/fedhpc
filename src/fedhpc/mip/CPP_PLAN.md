@@ -916,3 +916,9 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   Removing the clamp is much worse (neos-933966 21.9k -> 61k pivots, mzzv11 4.6k -> 9.3k), so the inflated
   weights compensate for something else in our dual (HiGHS: 13.9k on neos-933966). Next: a pivot-by-pivot
   comparison against an instrumented HiGHS build with the same starting basis.
+- fedlp DSE fix (d12cb62): the dual's weight update used the stored leaving-row weight; cancellation in
+  w_i - 2 r tau_i + r^2 w_r compounded its error (weights at 1e300 by pivot 10k on neos-933966) and the
+  invalid clamp w_i >= r^2 hid it. Now w_r = |rho|^2 every pivot (HiGHS). 42 hard root LPs 23 -> 35 solved,
+  sgm 22.3 -> 12.4 s. MIPLIB v53: 37 solved (v51 36; +n5-3, neos-1445765, rmatr100-p10; -neos-1171448,
+  neos17); root LP > 15 s on 45 instances (was 56). satellites2-40, trento1, physiciansched3-3 now reach
+  HiGHS's root bound; triptim1, savsched1, satellites2-60-fs still spend ~50 s in the root LP.
