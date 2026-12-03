@@ -911,3 +911,8 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   (HiGHS's simplex fails them too; triptim1 HiGHS MIP root 65k its 34 s vs ours > 80k unfinished);
   the barrier refuses them (profile Cholesky fill). timtab1: HiGHS root after cuts 612.9k vs ours 571.9k,
   incumbent by sub-MIP at 0.6 s, restart at 4254 nodes.
+- fedlp dual steepest edge: the update clamps w_i' >= (alpha_i/alpha_r)^2 (a primal-SE bound, not
+  valid for dual weights: triptim1 iteration 17 stores 1 for an exact 0.152; HiGHS clamps at 1e-4 only).
+  Removing the clamp is much worse (neos-933966 21.9k -> 61k pivots, mzzv11 4.6k -> 9.3k), so the inflated
+  weights compensate for something else in our dual (HiGHS: 13.9k on neos-933966). Next: a pivot-by-pivot
+  comparison against an instrumented HiGHS build with the same starting basis.
