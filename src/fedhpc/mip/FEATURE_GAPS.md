@@ -12,7 +12,7 @@ per-class results come from `scripts/mip_compare.py` on the benchmark files.
 | LP | fedlp dual (DSE, BFRT, FT-LU, perturbation), primal (Devex, sifting), IPM for root | dual/primal simplex, IPX + crossover | all three, concurrent | SoPlex |
 | Presolve | fixings, singletons, propagation, dual fixing, coefficient tightening, parallel rows/cols, doubletons, implied-free singletons, probing (fixpoint), clique merging, dominated columns, implied integers | + sparsification-free aggregator on longer rows, dependent equations, dual (row/col) dominance, more substitution | + sparsify, dual aggregation, symmetry-aware presolve, many more | similar to HiGHS + components |
 | Propagation | activity-based, event driven, incremental activities; cliques as rows; conflicts from propagation-infeasible nodes | + **objective (cutoff) propagation**, cut pool propagation, conflict pool propagation, clique table with implications | all of these | all of these + symmetry propagation |
-| Conflicts | deletion-filtered decision sets at propagation-infeasible nodes | **dual-proof conflicts from LP infeasibility and cutoff** (Farkas / dual ray), conflict pool with aging | yes | full conflict graph analysis + dual proofs |
+| Conflicts | deletion-filtered decision sets at propagation-infeasible nodes; dual proofs (Farkas / cutoff) with conflict reduction (Round 31) | **dual-proof conflicts from LP infeasibility and cutoff** (Farkas / dual ray), conflict pool with aging | yes | full conflict graph analysis + dual proofs |
 | Clique table | rows + probing, clique cuts, propagator rows | + **infeasible-vertex fixing, objective cliques (cutoff row), cliques from cuts, substitution on equal literals** | yes | yes |
 | Symmetry | none | **orbitopes, orbital fixing** | orbital fixing, orbitopes, symmetric presolve | orbitopes, SST, orbital fixing |
 | Cuts | GMI (tableau), c-MIR with aggregation (HiGHS path port), knapsack cover, zero-half, clique; cut pool with aging and parallelism | + **implied bound**, mod-k (k > 2), tableau-based lifted CG; pool propagation | + flow cover, flow path, **network / multi-commodity flow**, lift-and-project, GUB cover, RLT, BQP, relax-and-lift, sub-MIP cuts | + flow cover, lifted knapsack, multi-commodity, CMIR variants |
@@ -110,6 +110,13 @@ Arc-flow bin packing: on Hard28 and Scholl_3/Waescher fedmip's bound stays
 well under the LP bound at 60 s (BPP119 66 vs 77): the root LP of the
 large arc-flow graphs (40-110k columns) is the bottleneck there, not
 search; Gurobi solves them in 3-34 s.
+
+## Bin packing (Round 31)
+
+Arc-flow models get a pattern column-generation bound and pattern rounding / diving before the
+root LP (`arcflow`): packing 59/64 solved at 60 s (Gurobi 62, HiGHS 52). The open ones are
+non-IRUP (optimum = ceil(LP) + 1), where the proof needs branching; Gurobi closes them in the
+tree. Assignment-form bin packing (bppc) has non-identical bins: no orbitope to exploit.
 
 ## Not gaps
 

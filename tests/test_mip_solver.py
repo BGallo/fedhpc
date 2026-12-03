@@ -80,6 +80,8 @@ VARIANTS = {
     "both_clique_seps": {"clique_sep": 2},
     "no_implied_bound_cuts": {"implied_bound_cuts": False},
     "no_dual_proofs": {"dual_proofs": 0},
+    "no_arcflow": {"arcflow": False},
+    "machine_sched": {"machine_sched": True},
     "farkas_proofs_only": {"dual_proofs": 1},
     "proofs_no_heuristics": {"dual_proofs": 2, "heuristics": False, "cut_rounds": 0},
     "probe_once_20_rounds": {"presolve_options": {"probe_max_calls": 1, "probe_rounds": 20}},

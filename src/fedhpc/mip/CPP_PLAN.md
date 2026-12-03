@@ -823,3 +823,32 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   11.5 s. extra_v3: 58 vs 56 solved (Hard28 +4; Falkenauer t501 x2 and Schwerin2 BPP1 lost: no
   incumbent within ~45 s either way, a primal-heuristic gap); MIPLIB network_flow class (v43,
   30 instances): 4 vs 5 (supportcase6).
+
+## Round 31 (2026-12-02): dual proofs, arc-flow bin packing, HiGHS machine-scheduling separator
+
+- `dual_proofs` (2, search.hpp learn_proof): fedlp exposes its Farkas ray (`farkas`) and
+  `dual_proof(kind)`: y'Ax over the row sides, multipliers on an infinite side zeroed, both signs
+  tried; kind 1 is the objective proof (c - A'y)'x <= cutoff - L. Conflict reduction keeps the
+  columns whose node bounds make the proof infeasible (largest activity reduction first), the rest
+  relaxed to root bounds: 82-304 -> 2-45 columns on CVRP. Fixes on the way: NaN from 0 * inf
+  sides, restart sub-solve tree stats (pruned/infeasible/proofs) never merged. extra_v4 59 = 59,
+  MIPLIB v44 30 = 30 (drayage-25-27 solved with them).
+- `arcflow` (on, arcflow.hpp): detection on the original model (presolve substitutes flows into
+  row sides and spreads the back arc's cost) of a pure circulation with one costed back arc and
+  covering rows. Gilmore-Gomory column generation with DP longest-path pricing over the DAG and
+  Farley's bound at every iteration (0.005-0.4 s where the arc-flow root LP took 4-60+ s); the back
+  arc's lower bound raised to ceil(bound). Heuristics: floor + residual rounding of the master's
+  patterns + exact-count completion; dives on the master (fix floor(lambda), else round the most
+  fractional pattern up, CG continues; randomized restarts within arcflow_time_share). Points go to
+  the presolved model by Postsolve::restrict_. Optimal when the incumbent reaches ceil(bound).
+  extra_v5: packing 51 -> 59 of 64 (Gurobi 62, HiGHS 52), overall 59 -> 66 (HiGHS 68, Gurobi 83);
+  BPP814 89 -> optimal 81 in 1.2 s, Waescher TEST0005 / t501 no incumbent -> optimal in 4-6 s.
+  MIPLIB v45 30 = 30 (does not fire). Open: non-IRUP proofs (TEST0022, BPP119 bound = LP + 1)
+  need the tree; the remaining dive budget is wasted there.
+- `machine_sched` (off, machine_sched.hpp): full port of HighsMachineSchedSeparator (big-M
+  ordering rows -> single-machine release-date cuts s_j >= r + sum p_i [i before j], equal and
+  complementary ordering binaries as 2-cliques). Validated on all orderings of a 3-job model.
+  Fires on 2 of 261 MIPLIB/collection models (ic97_potential, neos-5107597-kakapo); extra_v5
+  neutral (66 = 66).
+- Not done: orbitope symmetry for assignment bin packing; bppc's bins are not interchangeable
+  (allowed-bin sets differ), so it would not fire on the benchmark.

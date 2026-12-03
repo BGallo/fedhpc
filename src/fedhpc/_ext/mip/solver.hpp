@@ -30,7 +30,9 @@
 #include "fj_jump.hpp"
 #include "mps.hpp"
 #include "heuristics.hpp"
+#include "arcflow.hpp"
 #include "implications.hpp"
+#include "machine_sched.hpp"
 #include "lp_relaxation.hpp"
 #include "model.hpp"
 #include "presolve.hpp"
@@ -59,7 +61,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -186,6 +188,15 @@ struct SolverOptions {
     // propagator entry visits per nonzero over the root
     bool implied_bound_cuts = true;
     double impl_probe_work = 2000.0;
+    // arc-flow bin packing / cutting stock (arcflow.hpp): a pure circulation
+    // with one costed back arc and covering rows gets the pattern
+    // column-generation bound and pattern rounding / diving before the root
+    // LP, within arcflow_time_share of the time limit
+    bool arcflow = true;
+    double arcflow_time_share = 0.1;
+    // HiGHS's machine-scheduling separator (machine_sched.hpp): big-M
+    // ordering rows -> single-machine release-date cuts and equal-binary cliques
+    bool machine_sched = false;
     int clique_sep = 1;             // clique separation: 0 greedy, 1 HiGHS's Bron-Kerbosch, 2 both
     int dual_proofs = 2;            // node LP dual proofs as propagator rows: 0 none, 1 infeasible, 2 and cut-off
     bool obj_propagation = true;    // the tree propagates c'x <= cutoff (HiGHS's objective propagation)
@@ -353,6 +364,17 @@ public:
         else trivial = round_bound(trivial);
         // (inc_obj_ alone can be a sub-MIP's cutoff, with no point)
         if (have_inc_ && gap_closed(trivial)) return result("optimal", true, trivial);
+        if (o.arcflow && !o.sub_mip && o.restart_depth == 0) {
+            double b;
+            {
+                Timed t(*this, "arcflow");
+                b = arcflow_root();
+            }
+            if (std::isfinite(b)) {
+                trivial = std::max(trivial, b);
+                if (have_inc_ && gap_closed(trivial)) return result("optimal", true, trivial);
+            }
+        }
         int st;
         {
             Timed t(*this, "root_lp");
@@ -362,6 +384,7 @@ public:
             Timed t(*this, "cliques");
             build_cliques();
         }
+        if (o.machine_sched) init_machine_sched(nullptr);
         // an incumbent found before the root LP (Feasibility Jump) survives
         // a root LP that did not finish (results/mip_bench/analysis_2026-11-27.md:
         // validated incumbents were dropped on root-LP timeouts)
@@ -981,6 +1004,72 @@ private:
 
     // MipSolver._build_cliques: from rows and probing; the cliques that are
     // not rows join the propagator
+    // Arc-flow bin packing (arcflow.hpp): the column-generation bound (the
+    // objective's, with the offset; -inf when the structure is absent), its
+    // rounding and dives offered as incumbents, and the back arc's lower
+    // bound raised to the bound's count
+    double arcflow_root() {
+        // on the original model: presolve's substitutions (fixed flows into
+        // row sides, the back arc's cost spread over the source's arcs) hide
+        // the structure; points go down by restrict_
+        const MipModel& P = P0_;
+        ArcFlow F = detect_arcflow(P, P.lb.data(), P.ub.data());
+        if (!F.ok) return -INFINITY;
+        const auto t0 = Clock::now();
+        const double budget = std::max(0.0, std::min(opt_.arcflow_time_share * opt_.time_limit,
+                                                     std::chrono::duration<double>(deadline_ - t0).count()));
+        auto used = [&] { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+        ArcFlowSolver A(P, F, P.ub.data());
+        const double lb = A.bound(0.5 * budget);
+        stats_.ints["arcflow_cg_iterations"] = A.iterations();
+        if (!std::isfinite(lb)) return -INFINITY;
+        const double zlb = std::ceil(lb / F.cb - 1e-6);
+        const double bound = F.cb * zlb + P.offset;
+        stats_.reals["arcflow_lp"] = lb + P.offset;
+        double best = INFINITY;
+        long long rejected = 0;
+        auto offer = [&](const ArcFlowSolver::Solution& s) {
+            if (!s.ok) return;
+            if (try_solution(post_.restrict_(A.point(s)), "arcflow")) best = std::min(best, s.bins);
+            else ++rejected;
+        };
+        offer(A.first_heuristic());
+        offer(A.round(A.patterns(), A.lambda(), A.duals()));
+        int dives = 0;
+        for (unsigned sd = 0; best > zlb && used() < budget; ++sd, ++dives)
+            offer(A.dive(budget - used(), std::isfinite(best) ? best : 1e300, sd));
+        stats_.ints["arcflow_dives"] = dives, stats_.ints["arcflow_dive_steps"] = A.dive_steps();
+        stats_.ints["arcflow_rejected"] = rejected;
+        // the back arc's lower bound, when presolve kept it as it was
+        int jb = -1;
+        for (size_t k = 0; k < post_.kept_cols.size(); ++k)
+            if (post_.kept_cols[k] == F.back) jb = (int)k;
+        for (const auto& sb : post_.stack)
+            if (sb.j == F.back || (!sb.cols.empty() && sb.cols[0] == F.back)) jb = -1;
+        if (jb >= 0 && zlb > root_lb_[jb]) {
+            root_lb_[jb] = std::min(zlb, root_ub_[jb]);
+            prop_->reset(root_lb_.data(), root_ub_.data());
+            if (prop_->propagate_all(20)) root_lb_ = prop_->lb(), root_ub_ = prop_->ub();
+            lp_->set_bounds(root_lb_, root_ub_);
+        }
+        log("arc-flow: bound " + std::to_string(P.reported(bound)) + ", " + std::to_string(A.iterations()) +
+                " pricing rounds, " + std::to_string(dives) + " dives",
+            true);
+        return bound;
+    }
+
+    // HiGHS's machine-scheduling separator: its cuts are kept for the root
+    // rounds, its equal-binary cliques go to the table (when given)
+    void init_machine_sched(CliqueTable* table) {
+        if (ms_done_) return;
+        ms_done_ = true;
+        MachineSchedCuts ms = machine_sched_structure(P_, root_lb_.data(), root_ub_.data(), table);
+        ms_cuts_ = std::move(ms.cuts);
+        stats_.ints["machine_sched_jobs"] = ms.jobs, stats_.ints["machine_sched_equal_pairs"] = ms.equal_pairs;
+    }
+    bool ms_done_ = false;
+    std::vector<Cut> ms_cuts_;
+
     void build_cliques() {
         const MipModel& P = P_;
         cliques_ = CliqueTable(P.n);
@@ -989,6 +1078,7 @@ private:
         if (opt_.clique_probe_budget)
             npb = probe_cliques(P, *prop_, root_lb_.data(), root_ub_.data(), cliques_, opt_.clique_probe_budget, 2000,
                                 Clock::now() + dur(0.05 * opt_.time_limit));
+        if (opt_.machine_sched) init_machine_sched(&cliques_);
         stats_.cliques["rows"] = nr, stats_.cliques["probing"] = npb, stats_.cliques["total"] = cliques_.size();
         if (opt_.clique_propagation) {
             ExtraRows R = clique_rows(cliques_);
@@ -1209,6 +1299,8 @@ private:
                 take(implied_bound_cuts(x, par));
                 if (rc_closed_) break;
             }
+            for (const Cut& c : ms_cuts_)
+                if (c.violation(x.data()) > 10.0 * o.feas_tol) cuts.push_back(c);
             if (o.gomory) take(gmi.separate(lp, x));
             if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
             if (o.cliques && cliques_.size()) {

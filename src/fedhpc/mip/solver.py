@@ -210,6 +210,9 @@ class MipOptions:
     root_cut_score_mode: int = 0             # 1: HiGHS's pool score (violation / (active entries x norm)), adaptive threshold
     implied_bound_cuts: bool = True          # HiGHS's implied-bound cuts from lazy probing of fractional binaries
     impl_probe_work: float = 2000.0          # their probing's propagator work, per nonzero
+    arcflow: bool = True                     # arc-flow bin packing: pattern CG bound + rounding / dives before the root LP
+    arcflow_time_share: float = 0.1
+    machine_sched: bool = False              # HiGHS's machine-scheduling separator (release-date cuts, equal-binary cliques)
     clique_sep: int = 1                      # 0 greedy clique cuts, 1 HiGHS's Bron-Kerbosch, 2 both
     dual_proofs: int = 2                     # node LP dual proofs (Farkas / objective) as propagator rows: 0, 1 infeasible, 2 and cut-off
     obj_propagation: bool = True             # the tree propagates c'x <= cutoff (HiGHS's objective propagation)
