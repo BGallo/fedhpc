@@ -62,7 +62,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -101,6 +101,12 @@ struct SolverOptions {
     // RENS with too few integral LP values rounds the least fractional
     // ones until this share is fixed (heuristics.hpp rens_bounds_rounded)
     bool rens_rounded = true;
+    // HiGHS's RENS neighbourhood: an LP-guided dive narrowing integers to
+    // [floor, ceil] with backtracking (heuristics.hpp rens_bounds_dive), after
+    // the rounded attempts found nothing. Off: MIPLIB v52 better objective 13
+    // vs 25, no incumbent on toguru, proteindesign121/122, traininstance2 (its
+    // LP solves eat the root's heuristic time); timtab1 first incumbent 33 -> 3 s
+    bool rens_dive = false;
     double rens_rounded_target = 0.6;   // HiGHS's first target
     bool rins = true;
     // root RINS around an incumbent found before RENS runs first: RINS after a
@@ -1594,9 +1600,20 @@ private:
             // cutoff) the lower targets found nothing (AF_N50_M5_R0: 9 s a root);
             // elsewhere they improve one (MIPLIB v17 without them: 5 vs 13 better)
             const bool retry = o.rens_rounded && o.rens_retry && !(sched_ && (have_inc_ || std::isfinite(o.cutoff)));
-            for (int attempt = 0; attempt < (retry ? 3 : 1); ++attempt, target *= 0.6) {
+            // rens_dive: after the rounded attempts found nothing (their
+            // sub-MIPs infeasible: timtab1), one more on HiGHS's LP-guided
+            // neighbourhood. As the first choice it lost (MIPLIB v51: better
+            // objective 34 vs 40, 4 instances without an incumbent).
+            const int n_round = retry ? 3 : 1;
+            const int n_att = n_round + (o.rens_dive && o.rens_rounded ? 1 : 0);
+            for (int attempt = 0; attempt < n_att; ++attempt, target *= 0.6) {
                 bool ok;
-                if (o.rens_rounded) {
+                if (attempt >= n_round) {
+                    target = o.rens_rounded_target;
+                    ok = rens_bounds_dive(P, *prop_, lp, x, root_lb_, root_ub_, nl, nu, target,
+                                          std::min(end, Clock::now() + dur(0.5 * share_end)));
+                    prop_->reset(root_lb_.data(), root_ub_.data());
+                } else if (o.rens_rounded) {
                     ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target);
                     prop_->reset(root_lb_.data(), root_ub_.data());
                 } else
@@ -1616,7 +1633,7 @@ private:
                     got = sub_mip(nl, nu, so, y);
                 }
                 if (std::getenv("FEDMIP_HEUR_TRACE"))
-                    std::fprintf(stderr, "rens target %.2f found %d (%.2fs)\n", target, (int)got,
+                    std::fprintf(stderr, "rens%s target %.2f found %d (%.2fs)\n", attempt >= n_round ? " dive" : "", target, (int)got,
                                  std::chrono::duration<double>(Clock::now() - t_rens).count() - used);
                 if (got) {
                     try_solution(y, "rens");

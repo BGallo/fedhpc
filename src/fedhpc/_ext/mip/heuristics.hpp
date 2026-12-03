@@ -372,6 +372,124 @@ inline bool rens_bounds_rounded(const MipModel& P, Propagator& prop, const std::
     return true;
 }
 
+// HiGHS's RENS neighbourhood (HighsPrimalHeuristics::RENS): an LP-guided
+// dive that narrows the open integers to [floor, ceil] of the current LP
+// point (least fractional first, each propagated) in batches of 10 % of what
+// is still open, re-solving the LP after each; a batch that leaves the LP
+// infeasible is undone and retried at half its size (10 backtracks at most).
+// Stops at target of the open integers fixed. The rounded fixing all at once
+// (rens_bounds_rounded) left timtab1's sub-MIPs infeasible at every target.
+// The propagator and the LP come back as they were.
+inline bool rens_bounds_dive(const MipModel& P, Propagator& prop, LpRelaxation& lp, const std::vector<double>& xroot,
+                             const std::vector<double>& lb, const std::vector<double>& ub, std::vector<double>& nl,
+                             std::vector<double>& nu, double target, Clock::time_point deadline,
+                             long long iteration_limit = 1000, double tol = 1e-6) {
+    const LpState basis = lp.state();
+    prop.reset(lb.data(), ub.data());
+    const size_t base = prop.level();
+    std::vector<int> open;
+    for (int j : P.int_idx)
+        if (lb[j] < ub[j]) open.push_back(j);
+    const long long n_open = (long long)open.size();
+    if (n_open == 0) return false;
+    auto n_fixed = [&]() {
+        long long f = 0;
+        for (int j : open) f += prop.lb()[j] == prop.ub()[j];
+        return f;
+    };
+    std::vector<double> x;
+    std::vector<int> order;
+    int backtracks = 0;
+    double step = 0.1;
+    bool ok = true;
+    while (Clock::now() < deadline) {
+        const double rate = (double)n_fixed() / (double)n_open;
+        if (rate >= target) break;
+        lp.x(x);
+        order.clear();
+        for (int j : open)
+            if (prop.lb()[j] < prop.ub()[j]) order.push_back(j);
+        auto frac = [&](int j) { return std::fabs(x[j] - std::nearbyint(x[j])); };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return frac(a) < frac(b); });
+        const double stop = std::min(1.0 - (1.0 - rate) * (1.0 - step), target);
+        const size_t lev = prop.level();
+        int narrowed = 0;
+        long long since = 0;
+        for (int j : order) {
+            const double l0 = prop.lb()[j], u0 = prop.ub()[j];
+            if (l0 == u0) continue;
+            const double dn = std::min(std::floor(x[j] + tol), u0), up = std::max(std::ceil(x[j] - tol), l0);
+            const double l = std::max(l0, dn), u = std::min(u0, up);
+            if (l <= l0 && u >= u0) continue;
+            const size_t lj = prop.level();
+            if (!prop.change(&j, &l, &u, 1, 20)) {
+                prop.undo(lj);
+                continue;
+            }
+            ++narrowed;
+            if (++since >= 8) {
+                since = 0;
+                if ((double)n_fixed() >= stop * (double)n_open) break;
+            }
+        }
+        if (narrowed == 0) {
+            // every open integer sits within [floor, ceil]: fix fractional
+            // ones (HiGHS's calcFixVal: away from the root LP point when it
+            // moved >= 0.4, else towards the worse objective, nearest at
+            // cost 0), least rounding first, until the rounding sums 0.5
+            std::vector<std::pair<double, int>> fr;
+            std::vector<double> fv(P.n, 0.0);
+            for (int j : order) {
+                const double f = x[j] - std::floor(x[j]);
+                if (!(f > tol && f < 1 - tol)) continue;
+                const double ch = x[j] - xroot[j];
+                double v = ch >= 0.4 ? std::ceil(x[j]) : ch <= -0.4 ? std::floor(x[j])
+                         : P.c[j] > 0 ? std::ceil(x[j]) : P.c[j] < 0 ? std::floor(x[j]) : std::floor(x[j] + 0.5);
+                v = std::min(std::max(v, prop.lb()[j]), prop.ub()[j]);
+                fv[j] = v;
+                fr.push_back({std::fabs(v - x[j]), j});
+            }
+            std::stable_sort(fr.begin(), fr.end());
+            double change = 0.0;
+            for (auto [d, j] : fr) {
+                if (prop.lb()[j] == prop.ub()[j]) continue;
+                const size_t lj = prop.level();
+                if (!prop.change(&j, &fv[j], &fv[j], 1, 20)) {
+                    prop.undo(lj);
+                    continue;
+                }
+                ++narrowed;
+                change += d;
+                if (change >= 0.5 || (double)n_fixed() >= target * (double)n_open) break;
+            }
+            if (narrowed == 0) break;   // LP-integral within the domain: nothing to fix
+        }
+        sync_lp(prop, lp);
+        const int st = lp.solve(iteration_limit, deadline);
+        if (st == LP_OPTIMAL) {
+            step = 0.1;
+            continue;
+        }
+        prop.undo(lev);
+        sync_lp(prop, lp);
+        if (++backtracks > 10 || st != LP_INFEASIBLE) {
+            ok = false;
+            break;
+        }
+        step *= 0.5;
+        lp.solve(iteration_limit, deadline);   // back to the parent's point
+    }
+    const long long fixed = n_fixed();
+    if (std::getenv("FEDMIP_HEUR_TRACE"))
+        std::fprintf(stderr, "rens dive: open %lld fixed %lld target %.2f backtracks %d ok %d\n", n_open, fixed, target, backtracks, (int)ok);
+    if (ok) ok = (double)fixed >= target * (double)n_open && fixed < n_open;
+    if (ok) nl = prop.lb(), nu = prop.ub();
+    prop.undo(base);
+    sync_lp(prop, lp);
+    lp.set_state(basis);
+    return ok;
+}
+
 // heuristics.rins_problem: the integers on which the LP point and the
 // incumbent agree fixed at the incumbent's value; false when fewer than
 // min_fixed of the open integers agree, or all do

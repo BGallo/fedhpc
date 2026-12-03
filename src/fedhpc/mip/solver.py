@@ -71,6 +71,7 @@ class MipOptions:
     # entry visits per call (deterministic)
     fj: bool = True
     fj_work: int = 20_000_000
+    rens_dive: bool = False               # HiGHS's RENS neighbourhood (LP-guided dive) after the rounded RENS fails; off (MIPLIB v52 13 vs 25)
     node_perturb_switch: float = 0.0      # off (v50 neutral: 6 vs 8 better objectives); a node LP past this share of the root LP's pivots moves the tree to perturbation mode 2 (0: never)
     tree_root_basis: bool = True          # the tree's first node starts from the root LP's final basis
     fj_restarts: int = 8                  # Feasibility Jump runs with new seeds until one is feasible (within its time cap)

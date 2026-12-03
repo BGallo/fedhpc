@@ -894,3 +894,20 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   perturbation mode 2 and continues warm. v50 vs the same build without it: 35 = 35, better
   objective 6 vs 8 (fhnw-binpack4-4 3.6k vs 732k nodes, ns1830653, net12 worse).
 - `FEDMIP_SUB_TRACE` env: one stderr line per sub-MIP (status, size, lp its, time).
+- fedlp dual (ff52c9c): BFRT flips were applied before the tiny-pivot check; a rejected pivot left
+  them flipped with their d_j unchanged (dual infeasible). Flips now after the check; a noise pivot
+  on a fresh factor is taboo for its leaving variable (HiGHS bad basis change). Neutral on 17 hard LPs.
+- fedlp Markowitz LU (off; 2987aa0, 2cb3dc6): U columns grew to 2.5e4x their diagonal (threshold on the
+  active part only): 1% U check added; Forrest-Tomlin new diagonal = pivot x alpha_r (HiGHS updateFT)
+  instead of the accumulated value: neos-933966 120k -> 23k pivots. 42 hard LPs: Markowitz 20 solved /
+  sgm 21.9 s vs default 25 / 21.4 (wins bab2/6, neos-1354092, qap10; loses k1mushroom, splice1k1,
+  toguru; triptim1 still unstable). Default LU fill is ~2.5x Markowitz's: solve_U is 30 % of the
+  root LP on neos-933966 and triptim1.
+- `rens_dive` (off): HiGHS's RENS neighbourhood (LP-guided [floor, ceil] dive, backtracking, calcFixVal).
+  timtab1's rounded RENS sub-MIPs are infeasible at every target; the dive finds 1.12M at 3 s (first
+  incumbent was 33 s). As first choice v51 34 vs 40 better objectives; as fallback v52 13 vs 25, no
+  incumbent on toguru, proteindesign121/122, traininstance2.
+- Scheduling class (MIPLIB): savsched1, triptim1, satellites2, physiciansched3-3 lose in the root LP
+  (HiGHS's simplex fails them too; triptim1 HiGHS MIP root 65k its 34 s vs ours > 80k unfinished);
+  the barrier refuses them (profile Cholesky fill). timtab1: HiGHS root after cuts 612.9k vs ours 571.9k,
+  incumbent by sub-MIP at 0.6 s, restart at 4254 nodes.
