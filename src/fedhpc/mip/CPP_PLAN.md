@@ -939,3 +939,20 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   its dual under x10 needs 99 k pivots and a 16 k primal cleanup; the multiplier response is erratic there.
   Note: FEDMIP_DUMP_PRESOLVED at a short time limit skips the time-budgeted clique phase (savsched1 289 k rows
   at 2 s vs 155 k at 60 s; HiGHS 134 k): dump at the bench's limit.
+
+### Warm re-solve perturbation + probing cliques (MIPLIB v56/v57, 2026-12-03)
+
+- `dual_perturb_basics=false` (new default): mode-2 perturbation skips basic structurals. On a warm,
+  degenerate basis (cut-round re-solves) perturbing basics pushed many reduced costs to the wrong side:
+  physiciansched6-2's first cut re-solve went 223k pivots / 49 s -> 1.5k / 0.3 s, so cut rounds are no
+  longer reverted. Old behaviour: `lp_options={'dual_perturb_basics': True}`.
+- Presolve `probe_cliques=true`: binary implications found by probing (x=v forces y=w) become clique-table
+  edges before clique_merge (HiGHS does this). physiciansched6-2 root LP 46619 -> 47378 (HiGHS presolve
+  48774; fedmip on HiGHS's presolved model solves in 14.5 s, so the rest of the gap is presolve: HiGHS
+  probing propagates through the clique table, fixes 216 and substitutes 522).
+- 2x2 at 60 s (miplib240_v57.jsonl): fix+pc 36 solved / 185 feas / sgm 44.5; old+pc 37 / 182 / 46.5;
+  fix only (v56) 35 / 186 / 45.2; neither (v55) 38 / 179 / 46.5. probe_cliques helps under both
+  (vs v56 better obj 39:34, vs v55 35:27). The fix: faster 20:3 and better obj 54:50 vs old+pc, but
+  hypothyroid-k1 / piperout-27 now lose (cuts that used to be dropped slow them). air05 borderline.
+- Next: clique-table propagation inside probing; our probing's tightenings break structure HiGHS's
+  probing needs (with our probing off, HiGHS presolve on our output reaches 48874).

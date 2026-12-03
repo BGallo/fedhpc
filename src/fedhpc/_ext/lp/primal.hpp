@@ -201,6 +201,7 @@ struct Options {
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
     bool lu_markowitz = false;
+    bool dual_perturb_basics = false;   // mode 2 perturbs basic structurals too (HiGHS; before the warm-start fix)
     bool lu_auto = true;    // per-basis choice between the two LUs (LuFT::factorize; 42 hard LPs 35 -> 36 solved, sgm 12.8 -> 11.5 s)
     // barrier's crossover fixes the columns strict complementarity puts at
     // a bound, solves the optimal face, then restores them (Solver::barrier)
@@ -1764,8 +1765,8 @@ private:
             base = 5e-7 * bigc, rlo = 1.0;   // (1 + U[0, 1))
         }
         if (mode == 2) {
-            // HiGHS's HEkk::initialiseCost exactly: every structural, basic ones
-            // too, by its bound type (lower: +, upper: -, boxed: the cost's sign,
+            // HiGHS's HEkk::initialiseCost: every nonbasic structural (see below
+            // for the basic ones) by its bound type (lower: +, upper: -, boxed: the cost's sign,
             // free and fixed: none), a fixed random value per column; logicals
             // +-1e-12. Basics move y, so reduced costs are recomputed and any
             // nonbasic left on the wrong side is shifted to zero (its cost moves
@@ -1781,6 +1782,14 @@ private:
                 if (st_[j] == DEAD) continue;
                 const double l = M_.lb(j), u = M_.ub(j), c = M_.obj(j);
                 double sh = 0.0;
+                // basic columns keep their cost. From a slack or crash basis
+                // they are logicals (never perturbed) and this changes
+                // nothing; on a warm, degenerate optimal basis perturbing them
+                // moved every dual and put the many zero reduced costs on the
+                // wrong side: physiciansched6-2's first cut round re-solve
+                // 223 k pivots / 49 s (the round reverted, no cuts at all),
+                // 1.5 k / 0.3 s without
+                if (st_[j] == BASIC && !opt.dual_perturb_basics) continue;
                 if (j < M_.rows()) {
                     continue;   // (logicals carry no cost here: HiGHS's +-1e-12 left out)
                 } else {

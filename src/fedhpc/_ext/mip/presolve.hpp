@@ -96,7 +96,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -129,6 +129,10 @@ struct PresolveOptions {
     int probe_rounds = 1000;
     long long probe_budget = 200000000;   // propagator entry visits (30n20b8: 2e6 probed 59 binaries, 2e8 fixes 3241)
     bool probe_substitute = true;       // binaries probing ties together substituted out
+    // binary implications found by probing (x_j = v forcing binary x_k)
+    // join the clique table clique merging lifts with (HiGHS: probing adds
+    // them to its clique table before finaliseProbing's clique lifting)
+    bool probe_cliques = true;
     bool parallel_cols = true;          // identical columns of equal cost merged
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
@@ -457,6 +461,9 @@ private:
     double offset_;
     std::vector<Postsolve::Sub> stack_;
     double enum_seconds_ = 0.0;   // enumeration's time so far
+    // probing's binary conflicts, as clique literal pairs over the original
+    // columns (2 j: x_j, 2 j + 1: 1 - x_j), for clique_merge
+    std::vector<std::pair<int, int>> probe_edges_;
     PresolveStats st_;
 
     void build_cur() {
@@ -1086,6 +1093,21 @@ private:
                 ++st_.probe_fixed, ++changes;
                 continue;
             }
+            // binary implications: x_j = v forcing binary x_k to w, as the
+            // clique {x_j = v, x_k = 1 - w}
+            if (o_.probe_cliques && probe_edges_.size() < 4000000) {
+                for (int v = 0; v < 2; ++v) {
+                    const std::vector<int>& cc = v ? c1 : c0;
+                    const std::vector<double>& ll = v ? l1 : l0;
+                    const std::vector<double>& uu = v ? u1 : u0;
+                    const int lj = 2 * sub.cols[j] + (v ? 0 : 1);
+                    for (size_t t = 0; t < cc.size(); ++t) {
+                        const int k = cc[t];
+                        if (k == j || !sub.integer[k] || sub.lb[k] != 0.0 || sub.ub[k] != 1.0 || ll[t] != uu[t]) continue;
+                        probe_edges_.push_back({lj, 2 * sub.cols[k] + (ll[t] > 0.5 ? 1 : 0)});
+                    }
+                }
+            }
             // bounds implied by both values (columns changed under both, by column)
             std::vector<int> o0(c0.size()), o1(c1.size());
             std::iota(o0.begin(), o0.end(), 0), std::iota(o1.begin(), o1.end(), 0);
@@ -1581,6 +1603,19 @@ private:
         M.c.assign(sub.n, 0.0);
         CliqueTable T(sub.n);
         row_cliques(M, sub.lb.data(), sub.ub.data(), T);
+        if (!probe_edges_.empty()) {
+            std::vector<int> at(n_, -1);
+            for (int k = 0; k < sub.n; ++k) at[sub.cols[k]] = k;
+            auto sublit = [&](int l) {
+                const int k = at[l >> 1];
+                if (k < 0 || !sub.integer[k] || sub.lb[k] != 0.0 || sub.ub[k] != 1.0) return -1;
+                return 2 * k + (l & 1);
+            };
+            for (auto [a, b] : probe_edges_) {
+                const int la = sublit(a), lb = sublit(b);
+                if (la >= 0 && lb >= 0) T.add({la, lb}), ++st_.probe_cliques;
+            }
+        }
         auto is_bin = [&](int k) { return sub.integer[k] && sub.lb[k] == 0.0 && sub.ub[k] == 1.0; };
         // packing rows: literals (2k: x_k active, 2k+1: 1 - x_k), the side used
         struct Pack {
