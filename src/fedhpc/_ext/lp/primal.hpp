@@ -2430,12 +2430,22 @@ private:
                 stats_.d_alpha_nnz += (long long)anz_.size();
                 stats_.d_tau_nnz += fac_->inplace_nz() ? (long long)fac_->inplace_nz()->size() : (long long)m;
                 FEDLP_LAP(t_dftran);
-                const double br = dse_[r];
+                // the pivotal row's weight from rho itself (HiGHS's
+                // computed_edge_weight), not the stored one: the update
+                // w_i - 2 r tau_i + r^2 w_r cancels to a small value when
+                // alpha_i ~ alpha_r, and a stored w_r off by 1e-4 relative
+                // became 3 % on such rows and compounded (neos-933966:
+                // weights at 1e300 from pivot 10 k on). The old clamp
+                // w_i >= (alpha_i / alpha_r)^2 is a primal steepest-edge bound,
+                // not valid here (HiGHS clamps at a minimum only). 42 hard
+                // root LPs: 23 -> 35 solved, shifted geomean 22.3 -> 12.4 s
+                double br = 0.0;
+                for (int k : rnz_) br += rho_[k] * rho_[k];
                 for (int i : anz_) {
                     if (i == r) continue;
                     const double ratio = alpha_[i] / arq;
                     double b = dse_[i] - 2.0 * ratio * tau_[i] + ratio * ratio * br;
-                    b = std::max(b, std::max(kDseMin, ratio * ratio));
+                    b = std::max(b, kDseMin);
                     dse_[i] = std::isfinite(b) ? std::min(b, kDseMax) : kDseMax;
                 }
                 {
