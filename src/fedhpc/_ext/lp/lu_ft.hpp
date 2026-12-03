@@ -141,6 +141,7 @@ public:
     bool finish_factor(int m) {
         for (int c = 0; c < m; ++c)
             for (auto [p, x] : ucol_[c]) urow_[p].push_back({c, x});
+        if (flat_u_) build_flat_u();
         rowcol_.assign(m, -1);
         for (int c = 0; c < m; ++c) rowcol_[prow_[c]] = c;
         if ((int)mark_.size() != m) mark_.assign(m, 0);
@@ -851,6 +852,7 @@ private:
         rtarget_.clear(), ridx_.clear(), rval_.clear(), rstart_.assign(1, 0);
         ord_.clear(), pos_valid_ = false;
         have_spike_ = false;
+        fu_ok_ = false;   // until finish_factor rebuilds the flat U
     }
     static void erase_from(std::vector<std::pair<int, double>>& v, int key) {
         for (size_t i = 0; i < v.size(); ++i)
@@ -970,6 +972,10 @@ private:
 
     // U x = v (v by rows, consumed), x by position; nz collects x's pattern
     void solve_U(double* v, double* x, std::vector<int>* nz = nullptr, bool clear_rows = false) const {
+        if (fu_ok_) {
+            solve_U_flat(v, x, nz, clear_rows);
+            return;
+        }
         for (int i = (int)ord_.size() - 1; i >= 0; --i) {
             const int c = ord_[i];
             if (c < 0) continue;
@@ -985,6 +991,79 @@ private:
             if (nz) nz->push_back(c);
             for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
         }
+    }
+
+    // U as the factorization left it, flat and in rank order (fu_*): the
+    // dense backward solve reads it sequentially instead of one heap block
+    // per column (chromaticindex512-7: 45 % of solve_U's samples were the
+    // first load of a column's entries). Forrest-Tomlin updates leave it
+    // exact for the ranks they keep: a replaced column's slot is a
+    // tombstone in ord_ (skipped), its new column sits past fu_m_ (solved
+    // from ucol_, first), and the entries an update erases lie in the
+    // replaced column's pivot row, which that new column has already
+    // consumed by the time a stale entry writes into it (the rows are
+    // rtarget_'s; cleared at the end when the caller wants v zero).
+    bool flat_u_ = true;
+    bool fu_ok_ = false;   // the flat copy matches this factorization
+    int fu_m_ = 0;
+    std::vector<int> fu_start_, fu_prow_, fu_col_, fu_row_;
+    std::vector<double> fu_diag_, fu_val_;
+    size_t fu_rt0_ = 0;   // rtarget_'s size at the factorization
+    void build_flat_u() {
+        fu_m_ = (int)ord_.size();
+        fu_start_.assign(fu_m_ + 1, 0);
+        fu_prow_.assign(fu_m_, 0), fu_col_.assign(fu_m_, -1), fu_diag_.assign(fu_m_, 1.0);
+        size_t nnz = 0;
+        for (int k = 0; k < fu_m_; ++k)
+            if (ord_[k] >= 0) nnz += ucol_[ord_[k]].size();
+        fu_row_.resize(nnz), fu_val_.resize(nnz);
+        size_t e = 0;
+        for (int k = 0; k < fu_m_; ++k) {
+            const int c = ord_[k];
+            if (c >= 0) {
+                fu_prow_[k] = prow_[c], fu_col_[k] = c, fu_diag_[k] = diag_[c];
+                for (auto [q, u] : ucol_[c]) fu_row_[e] = q, fu_val_[e] = u, ++e;
+            }
+            fu_start_[k + 1] = (int)e;
+        }
+        fu_rt0_ = rtarget_.size();
+        fu_ok_ = true;
+    }
+    void solve_U_flat(double* v, double* x, std::vector<int>* nz, bool clear_rows) const {
+        for (int i = (int)ord_.size() - 1; i >= fu_m_; --i) {   // columns the updates appended
+            const int c = ord_[i];
+            if (c < 0) continue;
+            const int p = prow_[c];
+            const double vp = v[p];
+            if (vp == 0.0) {
+                x[c] = 0.0;
+                continue;
+            }
+            const double xc = vp / diag_[c];
+            if (clear_rows) v[p] = 0.0;
+            x[c] = xc;
+            if (nz) nz->push_back(c);
+            for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
+        }
+        const int* st = fu_start_.data();
+        const int* fr = fu_row_.data();
+        const double* fv = fu_val_.data();
+        for (int k = fu_m_ - 1; k >= 0; --k) {
+            if (ord_[k] < 0) continue;   // replaced by an update
+            const int c = fu_col_[k], p = fu_prow_[k];
+            const double vp = v[p];
+            if (vp == 0.0) {
+                x[c] = 0.0;
+                continue;
+            }
+            const double xc = vp / fu_diag_[k];
+            if (clear_rows) v[p] = 0.0;
+            x[c] = xc;
+            if (nz) nz->push_back(c);
+            for (int e = st[k], f = st[k + 1]; e < f; ++e) v[fr[e]] -= fv[e] * xc;
+        }
+        if (clear_rows)
+            for (size_t t = fu_rt0_; t < rtarget_.size(); ++t) v[rtarget_[t]] = 0.0;
     }
 };
 

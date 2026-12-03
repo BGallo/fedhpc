@@ -239,6 +239,14 @@ struct Options {
     // base from the largest cost (dual_phase); 2: HiGHS's HEkk::initialiseCost
     // exactly (basic columns too, by bound type, a fixed value per column)
     int dual_perturb_mode = 0;
+    // mode 2: wrong-signed boxed nonbasics flip bounds (HiGHS) instead of a cost shift to d_j = 0
+    bool dual_perturb_flip = true;
+    // mode 2's size over HiGHS's base. x10 on the 25 MIPLIB root LPs either
+    // mode solved in 120 s (fedlp's presolved models, flips on): 25 solved,
+    // shifted geomean 15.8 s, against x1 20 / 24.2 s, x100 24 / 20.8 s and
+    // mode 0 21 / 35.3 s (neos-3402294-bobin: 440 pivots at x10, none
+    // finishing at x1 or x100)
+    double dual_perturb_mult = 10.0;
     // a stalled dual phase starts over under this perturbation mode (-1: never)
     int dual_stall_mode = -1;   // (the MIP's root turns it on; everywhere it lost MIPLIB v34 21 vs 41)
     int work_min = 500;
@@ -1770,7 +1778,7 @@ private:
                 if (j < M_.rows()) {
                     continue;   // (logicals carry no cost here: HiGHS's +-1e-12 left out)
                 } else {
-                    const double xp = (1.0 + rnd(j)) * (std::fabs(c) + 1.0) * base;
+                    const double xp = (1.0 + rnd(j)) * (std::fabs(c) + 1.0) * base * opt.dual_perturb_mult;
                     if (!std::isfinite(l) && !std::isfinite(u)) sh = 0.0;
                     else if (!std::isfinite(u)) sh = xp;
                     else if (!std::isfinite(l)) sh = -xp;
@@ -1782,17 +1790,29 @@ private:
                 cshift_[j] = sh;
             }
             compute_y(), compute_d();
+            bool flipped = false;
             for (int j = M_.rows(); j < n; ++j) {
                 const char sj = st_[j];
                 if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
                 const double dj = d_[j];
                 const bool bad = (sj == AT_LB && dj < -dtol(j)) || (sj == AT_UB && dj > dtol(j));
                 if (!bad) continue;
+                // a boxed column goes to its other bound, as HiGHS's
+                // correctDual flips it, keeping its perturbation (a shift
+                // to d_j = 0 made the ties again: neos-3402294-bobin's boxed
+                // binaries, 0.3 s under mode 0, never finished)
+                if (opt.dual_perturb_flip && std::isfinite(lbw(j)) && std::isfinite(ubw(j))) {
+                    st_[j] = sj == AT_LB ? AT_UB : AT_LB;
+                    x_[j] = sj == AT_LB ? ubw(j) : lbw(j);
+                    flipped = true;
+                    continue;
+                }
                 if (cshift_[j] == 0.0) saved.push_back({j, M_.obj(j)});
                 M_.set_obj(j, M_.obj(j) - dj);
                 cshift_[j] -= dj;
                 d_[j] = 0.0;
             }
+            if (flipped) compute_xb();
         } else {
         // (a fixed hashed value per column, as HiGHS draws one per column,
         // was mixed: binkar10_1 +19 % nodes, mc11 -13 %, timtab1 -46 %)

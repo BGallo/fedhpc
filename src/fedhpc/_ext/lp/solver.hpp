@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(int, dual_stall_mode) X(bool, lu_markowitz) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(double, crossover_min_fixed_share)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(double, crossover_min_fixed_share)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {

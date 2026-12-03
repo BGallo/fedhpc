@@ -95,7 +95,7 @@ struct Postsolve {
 
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
-    X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(aggregated) X(probed) X(probe_fixed)      \
+    X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
     X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general)
 
 struct PresolveStats {
@@ -109,13 +109,14 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
     int max_rounds = 200;   // rounds are cheap; doubletons chain over many (physiciansched6-2: 52)
     double feas_tol = 1e-9;
     bool tighten_coefficients = true, parallel_rows = true, doubletons = true, free_singletons = true;
+    bool singleton_slack = true;   // continuous column singletons of equalities leave, the row ranged
     bool aggregate = true;   // implied-free continuous columns in a few rows (aggregate())
     bool probing = true;
     // probing again while the last call fixed something: a probe
@@ -826,6 +827,12 @@ private:
         std::vector<char> used_row(m_, 0), is_sub(n_, 0);
         std::vector<Postsolve::Sub> subs;
         std::vector<int> drop;
+        struct Ranged {
+            int i;
+            double lo, hi;
+        };
+        std::vector<Ranged> ranged;
+        std::vector<std::pair<std::vector<int>, std::vector<double>>> ranged_rows;
         for (int j = 0; j < n_; ++j) {
             if (!(col_alive_[j] && !int_[j] && cnt[j] == 1)) continue;
             const int i = row_of[j];
@@ -843,22 +850,49 @@ private:
                 mn += e.second > 0 ? e.second * l : e.second * u;
                 mx += e.second > 0 ? e.second * u : e.second * l;
             }
-            if (oc.empty() || clash || !std::isfinite(mn) || !std::isfinite(mx)) continue;
+            if (oc.empty() || clash) continue;
             const double b = row_hi_[i];
-            double lo = (b - mx) / aj, hi = (b - mn) / aj;
-            if (aj < 0) std::swap(lo, hi);
             const double tol = 1e-9;
-            if (lo < lb_[j] - tol * (1 + std::fabs(lb_[j])) || hi > ub_[j] + tol * (1 + std::fabs(ub_[j]))) continue;
+            bool implied_free = std::isfinite(mn) && std::isfinite(mx);
+            if (implied_free) {
+                double lo = (b - mx) / aj, hi = (b - mn) / aj;
+                if (aj < 0) std::swap(lo, hi);
+                implied_free = !(lo < lb_[j] - tol * (1 + std::fabs(lb_[j])) || hi > ub_[j] + tol * (1 + std::fabs(ub_[j])));
+            }
+            // otherwise (HiGHS's slack-column singletons) the row keeps z's
+            // bounds as a range: a'x in [b - a_j u_j, b - a_j l_j], and z
+            // leaves with its cost. physiciansched3-3: z = sum of objective
+            // parts, one cost in the model; its dual simplex (HiGHS's too)
+            // ran > 300 s on the root LP with z kept
+            if (!implied_free && (!o_.singleton_slack || (!std::isfinite(lb_[j]) && !std::isfinite(ub_[j]))))
+                continue;
             used_row[i] = 1, is_sub[j] = 1;
             std::vector<double> cf(oa.size());
             for (size_t t = 0; t < oa.size(); ++t) cf[t] = -oa[t] / aj;
+            if (!implied_free) {
+                double rlo = b - aj * ub_[j], rhi = b - aj * lb_[j];
+                if (aj < 0) std::swap(rlo, rhi);
+                ranged.push_back({i, rlo, rhi});
+                ranged_rows.push_back({oc, oa});
+            } else {
+                drop.push_back(i);
+            }
             subs.push_back({j, std::move(oc), std::move(cf), b / aj});
-            drop.push_back(i);
         }
         if (subs.empty()) return 0;
         substitute(subs);
         for (const auto& s : subs) col_alive_[s.j] = 0, stack_.push_back(s);
         for (int i : drop) row_alive_[i] = 0;
+        // the ranged rows get their other columns back (substitute cancelled them)
+        for (size_t t = 0; t < ranged.size(); ++t) {
+            const int i = ranged[t].i;
+            Row& row = R_[i];
+            for (size_t k = 0; k < ranged_rows[t].first.size(); ++k) row.push_back({ranged_rows[t].first[k], ranged_rows[t].second[k]});
+            std::sort(row.begin(), row.end(), [](const Entry& a, const Entry& b) { return a.first < b.first; });
+            row_lo_[i] = ranged[t].lo, row_hi_[i] = ranged[t].hi;
+        }
+        st_.singleton_slacks += (long long)ranged.size();
+        if (!ranged.empty()) build_cur();
         return (long long)subs.size();
     }
 

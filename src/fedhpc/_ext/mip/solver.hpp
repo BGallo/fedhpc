@@ -145,7 +145,7 @@ struct SolverOptions {
     // HiGHS's size (fedlp mode 1) took comp07-2idx's root LP from 50 k pivots
     // to 4.1 k, mzzv11's 2.5 -> 1.0 s, but MIPLIB v22 lost 4 and gained 1
     // (25 vs 28 solved): off
-    int root_dual_perturb_mode = -1;
+    int root_dual_perturb_mode = 2;   // HiGHS initialiseCost + boxed flips, x10 (MIPLIB v48: 34 vs 31 with lp_options' mode 0)
     bool tree_cut_adaptive = true;      // tree separation's period adapts to its success (search.hpp)
     int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
     bool verbose = true;

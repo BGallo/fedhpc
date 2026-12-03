@@ -861,3 +861,27 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
 - LP relaxation: bounds crossed by <= 1e-9 rounding drift meet instead of throwing (istanbul-no-cutoff sub-MIP).
 - Measured, not shipped: fedmip on HiGHS-presolved models of the 39 HiGHS-only MIPLIB wins solves 8, of which presolve really explains 2-4 (physiciansched6-2 root 46619 -> 48774 by HiGHS probing; neos-860300 cut root 2558 -> 2908). Probing implications as 2-clique rows (1022 substitutions on physiciansched6-2) and fed to clique merging: no root gain, LP 10x slower. HiGHS's probing gain is not found yet.
 - Symmetry matters on 4 of the 39 (awhea 474 generators, krka, 950242, 911970); HiGHS's HighsSymmetry.cpp is ~2200 lines plus search integration.
+
+## Round 33: the root LP (2026-12-03)
+
+- LP-only bench (fedmip-presolved root LPs of the 63 MIPLIB instances spending > 15 s in the root LP;
+  HiGHS simplex presolve off, 1 thread, vs fedlp dual, 120 s): HiGHS solved 22 we did not, we 0.
+- fedlp perturbation, mode 2 (HiGHS initialiseCost): wrong-signed boxed nonbasics now flip bound
+  (HiGHS correctDual, `dual_perturb_flip`) instead of a cost shift to d = 0, and the base is
+  multiplied by `dual_perturb_mult` = 10. On the 25 decisive LPs: 25 solved / shifted geomean
+  15.8 s (mode 0 21 / 35.3, mode 2 old 19 / 25.2, x1 20 / 24.2, x100 24 / 20.8); neos-1354092
+  2.3 s (HiGHS 52.6). Still failing: satellites2-40/60, kumeu (perturbed objective runs far past
+  the optimum at every mode and multiplier), dano3_3/5, thor50dday, rail01.
+- `root_dual_perturb_mode` = 2 (was -1, the LP options' mode 0). MIPLIB v48 (all with
+  `singleton_slack`): root mode 2 34 solved (+neos17, qap10; -air05, neos-1582420, both ~58 s in
+  v47), mode 0 31, mode 2 in the tree too 30. The tree keeps mode 0.
+- Presolve `singleton_slack` (on): a continuous column singleton in an equality row is substituted
+  out, the row becomes ranged, the cost moves onto the row's other columns (HiGHS's slack-column
+  singleton). physiciansched3-3's objective was one such z = sum(parts). Neutral on the bench
+  (ex9's v48 loss is load: 4.9 s on an idle core with and without it).
+- fedlp LU: a flat, rank-ordered copy of U built at each factorization for the dense backward
+  solve (stays exact through Forrest-Tomlin updates: replaced columns are tombstones, appended
+  ones solve first from ucol_, stale entries only write rows already consumed, cleared via
+  rtarget_). Same pivots, chromaticindex512-7 root LP -9 %. Not usable for BTRAN.
+- LP timing under the 6-job bench load is 2-3x inflated and noisy (memory-bound): compare LP
+  variants alternating on an idle core with a fixed iteration limit.
