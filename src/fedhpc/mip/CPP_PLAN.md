@@ -852,3 +852,12 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   neutral (66 = 66).
 - Not done: orbitope symmetry for assignment bin packing; bppc's bins are not interchangeable
   (allowed-bin sets differ), so it would not fire on the benchmark.
+
+## Round 32: HiGHS tableau separator, FJ restarts (2026-12-03)
+
+- `tableau_cuts` (tableau_cuts.hpp, on): HiGHS's tableau separator on the cutgen.hpp port; model-row logicals become slack columns, cut-row logicals slack columns via `with_cut_rows`. Replaces GMI (`gomory` now off by default). MIPLIB v46: tableau without GMI 31 vs 30 solved, 54 vs 38 better objectives; with GMI 29.
+- `fj_restarts` (8): Feasibility Jump reruns with new seeds while nothing feasible is found. ns1116954: no incumbent -> optimal 3.1 s.
+- v47: 34 solved (v46 31). `cmir=0` 30: c-MIR stays on.
+- LP relaxation: bounds crossed by <= 1e-9 rounding drift meet instead of throwing (istanbul-no-cutoff sub-MIP).
+- Measured, not shipped: fedmip on HiGHS-presolved models of the 39 HiGHS-only MIPLIB wins solves 8, of which presolve really explains 2-4 (physiciansched6-2 root 46619 -> 48774 by HiGHS probing; neos-860300 cut root 2558 -> 2908). Probing implications as 2-clique rows (1022 substitutions on physiciansched6-2) and fed to clique merging: no root gain, LP 10x slower. HiGHS's probing gain is not found yet.
+- Symmetry matters on 4 of the 39 (awhea 474 generators, krka, 950242, 911970); HiGHS's HighsSymmetry.cpp is ~2200 lines plus search integration.
