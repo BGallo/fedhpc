@@ -2548,7 +2548,13 @@ private:
             if (!df && try_flip) df = flip_to_dual_feasible();
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
-                if (s == Status::ObjectiveLimit || s == Status::Stalled) return s;
+                // out of budget: stop on the dual's basis. Falling through,
+                // the primal below made up to 63 phase-1 pivots before its
+                // clock check (read every 64 calls) and left a basis no longer
+                // dual feasible, so the resumed solve ran the primal:
+                // satellites2-60-fs's root after a time-capped probe 25.6 k ->
+                // 158 k pivots, 10 -> 86 s
+                if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
                 stats_.post_dual_infeas = infeasibility();
                 if (s == Status::Infeasible) {
                     if (certified_infeasible()) return s;

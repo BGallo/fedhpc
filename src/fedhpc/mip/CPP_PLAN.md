@@ -927,3 +927,9 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   triangular pre-pass (singletons by counts, HiGHS buildSimple; toguru 36.5 -> 5.6 s) and cached column maxima
   (k1mushroom 50 -> 31 s). 42 hard root LPs: 35 -> 36 solved, sgm 12.8 -> 11.5 s, no losses (bab6 47 -> 24 s,
   dano3 28 -> 14 s, s250r10 solved). MIPLIB v54: 37 = 37 solved, better objective 36 vs 21, root LP sum 2171 -> 2088 s.
+- fedlp budget fix: a dual stopped by its budget fell through to the primal path, which made up to 63
+  phase-1 pivots before its clock check and left a basis no longer dual feasible; the resumed solve then ran
+  the primal (satellites2-60-fs root after the time-capped barrier probe: 158 k pivots / 86 s -> 24 k / 9.7 s).
+  MIPLIB v55: 38 solved (v54 37; +neos-1171448), root LP sum 2088 -> 1892 s, > 40 s on 27 (was 31).
+  Open: supportcase42 (root LP numerically lost, obj -1e15, 342 stability refactors; killed at 150 s under
+  bench load in v55, 60.8 s in v54), triptim1 / savsched1 root LPs still ~50 s.
