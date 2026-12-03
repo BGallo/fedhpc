@@ -772,7 +772,12 @@ public:
         for (int c2 : wnz) w_[c2] = 0.0;
         w_[c] = 0.0;
         ++updates_;
-        diag_[c] = d;
+        // the new diagonal: HiGHS takes pivot x alpha_r (exact by the
+        // determinant identity) where this elimination accumulates d. Under
+        // the Markowitz LU the accumulated one drifted: neos-933966 120 k ->
+        // 23 k pivots. On the left-looking LU it only reshuffles paths
+        // (42 hard root LPs: 23 vs 25 solved, map10 53 -> 18 s, puriri 1.3 -> 21 s)
+        diag_[c] = markowitz_ ? expected : d;
         if (!(std::fabs(d) > 1e-11)) return false;
         // no pivoting is possible in a Forrest-Tomlin elimination: large
         // multipliers mean growth, so refactorise instead of carrying it
