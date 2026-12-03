@@ -65,6 +65,11 @@ struct LpRow {
 struct NetworkOptions {
     int min_len = 8;
     double max_ratio = 0.5, link_share = 0.5;
+    // the blocks must save this share of the whole LP's nonzeros: a few
+    // differenced blocks in a general model made its dual slow (net_ab_v49:
+    // bobin root LP 57 -> 0.2 s, mzzv11 56 -> 0.4 s, neos-860300 solved;
+    // shares 0.002-0.15 lost or tied, time-indexed ones save 0.6-0.99)
+    double min_save_share = 0.2;
 };
 
 class LpRelaxation {
@@ -90,7 +95,7 @@ public:
             if (!std::isfinite(P.lb[j]) && !std::isfinite(P.ub[j])) free_[j] = 1, neg_[j] = k++;
         if (network) {
             IntervalBlocks ib = detect_interval_blocks(P, no.min_len, no.max_ratio, no.link_share);
-            if (!ib.blocks.empty()) net_ = std::make_shared<const NetworkForm>(network_form(P, ib));
+            if (!ib.blocks.empty() && (no.min_save_share <= 0 || (double)(ib.nnz_before - ib.nnz_after) >= no.min_save_share * (double)P.col.size())) net_ = std::make_shared<const NetworkForm>(network_form(P, ib));
         }
         slack0_ = k;
         const NetworkForm* N = net_.get();
