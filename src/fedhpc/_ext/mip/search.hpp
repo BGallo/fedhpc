@@ -58,7 +58,7 @@ namespace fedmip {
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
     X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) \
-    X(bool, obj_propagation)
+    X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows)
 
 struct SearchOptions {
     double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
@@ -107,6 +107,12 @@ struct SearchOptions {
     // the objective as a propagator row c'x <= cutoff (HiGHS's objective
     // propagation): every node domain gets the incumbent's deductions
     bool obj_propagation = true;
+    // dual proofs of node LPs as propagator rows (HiGHS's conflict pool):
+    // 0 none, 1 infeasible nodes (Farkas), 2 also cut-off nodes (objective);
+    // at most 10 + proof_max_share n entries, proof_max_rows in all
+    int dual_proofs = 2;
+    double proof_max_share = 0.1;
+    long long proof_max_rows = 20000;
 };
 
 // Start-time branching's jobs (MipSolver._time_branch_setup): per job its
@@ -135,6 +141,7 @@ struct SearchStats {
     long long nodes = 0, pruned_nodes = 0, infeasible_nodes = 0, strong_branches = 0;
     long long strong_iterations = 0, dive_iterations = 0, lp_failures = 0;
     long long lp_cutoffs = 0;   // node LPs the dual stopped at the cutoff
+    long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
     long long time_branches = 0;
@@ -599,6 +606,115 @@ private:
         conflicts_pending_.push_back(std::move(D));
         if ((int)conflicts_pending_.size() >= opt_.conflict_batch) install_conflicts();
     }
+    // HiGHS's dual proof constraints: the node LP's proof (Farkas vector,
+    // or the duals against the cutoff) as a row over the problem columns,
+    // kept when the node's domain violates it (a numerically weak proof is
+    // dropped), tiny coefficients folded into its sides through the root
+    // bounds and the sides relaxed by rounding; installed in batches
+    void learn_proof(int kind) {
+        if (stats_.proofs >= opt_.proof_max_rows) return;
+        const double limit = kind == 1 ? cutoff() : 0.0;
+        if (kind == 1 && !std::isfinite(limit)) return;
+        std::vector<int> cols;
+        std::vector<double> vals;
+        double lo, hi;
+        static const bool trace = std::getenv("FEDMIP_PROOF_TRACE") != nullptr;
+        if (!lp().dual_proof(kind, limit, cols, vals, lo, hi)) {
+            if (trace) std::printf("proof kind %d: none (lo %g hi %g, %zu cols)\n", kind, lo, hi, cols.size());
+            return;
+        }
+        double vmax = 0.0;
+        for (double a : vals) vmax = std::max(vmax, std::fabs(a));
+        size_t w = 0;
+        for (size_t k = 0; k < cols.size(); ++k) {
+            const int j = cols[k];
+            const double a = vals[k];
+            if (std::fabs(a) < 1e-9 * vmax) {
+                const double t1 = a * root_lb_[j], t2 = a * root_ub_[j];
+                if (std::isfinite(t1) && std::isfinite(t2)) {
+                    hi -= std::min(t1, t2), lo -= std::max(t1, t2);
+                    continue;
+                }
+            }
+            cols[w] = j, vals[w] = a, ++w;
+        }
+        cols.resize(w), vals.resize(w);
+        if (cols.empty()) return;
+        // a'x >= b (the finite side; the hi side negated)
+        const bool neg = !std::isfinite(lo);
+        if (neg && !std::isfinite(hi)) return;
+        double b = neg ? -hi : lo;
+        if (neg)
+            for (double& a : vals) a = -a;
+        // Conflict reduction (HiGHS's dual proof analysis, simplified): the
+        // columns whose node bounds lower the maximum activity, largest
+        // reduction first, until the maximum falls below b; the others are
+        // relaxed to their root bounds: sum_S a x >= b - sum_{not S} max_root,
+        // short, globally valid and violated at the node
+        const std::vector<double>& l = prop_.lb();
+        const std::vector<double>& u = prop_.ub();
+        double gmax = 0.0, mag = std::fabs(b);
+        std::vector<std::pair<double, int>> red;   // (reduction, position)
+        std::vector<char> must(cols.size(), 0);
+        for (size_t k = 0; k < cols.size(); ++k) {
+            const int j = cols[k];
+            const double a = vals[k];
+            const double gm = a > 0 ? a * root_ub_[j] : a * root_lb_[j];
+            const double lm = a > 0 ? a * u[j] : a * l[j];
+            if (!std::isfinite(lm)) return;   // the node cannot bound it either
+            mag += std::fabs(lm);
+            if (!std::isfinite(gm)) {
+                must[k] = 1;   // unbounded at the root: it stays
+                continue;
+            }
+            gmax += gm;
+            if (gm - lm > 0) red.push_back({gm - lm, (int)k});
+        }
+        const double tol = 1e-9 * (1.0 + mag);
+        double lmax = 0.0;   // the maximum with S at node bounds (must + chosen), the rest at root ones
+        for (size_t k = 0; k < cols.size(); ++k)
+            if (must[k]) lmax += vals[k] > 0 ? vals[k] * u[cols[k]] : vals[k] * l[cols[k]];
+        lmax += gmax;
+        std::sort(red.begin(), red.end(), [](auto& x, auto& y) { return x.first > y.first; });
+        std::vector<char> inS(must);
+        double rest = gmax;   // the root maximum of the columns not in S
+        for (auto [d, k] : red) {
+            if (lmax < b - 1e3 * tol) break;
+            inS[k] = 1, lmax -= d;
+            rest -= vals[k] > 0 ? vals[k] * root_ub_[cols[k]] : vals[k] * root_lb_[cols[k]];
+        }
+        if (!(lmax < b - 1e3 * tol)) {
+            if (trace) std::printf("proof kind %d: not violated, %zu cols, max %g b %g\n", kind, cols.size(), lmax, b);
+            ++stats_.proofs_rejected;
+            return;
+        }
+        std::vector<int> sc;
+        std::vector<double> sv;
+        for (size_t k = 0; k < cols.size(); ++k)
+            if (inS[k]) sc.push_back(cols[k]), sv.push_back(vals[k]);
+        if ((double)sc.size() > 10.0 + opt_.proof_max_share * P_.n) {
+            if (trace) std::printf("proof kind %d: %zu of %zu cols, too long (n %d)\n", kind, sc.size(), cols.size(), P_.n);
+            ++stats_.proofs_rejected;
+            return;
+        }
+        if (trace) std::printf("proof kind %d: kept %zu of %zu cols\n", kind, sc.size(), cols.size());
+        cols.swap(sc), vals.swap(sv);
+        lo = b - rest - tol, hi = INFINITY;
+        for (size_t k = 0; k < cols.size(); ++k) proof_col_.push_back(cols[k]), proof_val_.push_back(vals[k]);
+        proof_start_.push_back((int)proof_col_.size());
+        proof_lo_.push_back(lo), proof_hi_.push_back(hi);
+        ++stats_.proofs;
+        if ((int)proof_lo_.size() >= opt_.conflict_batch) install_proofs();
+    }
+    std::vector<int> proof_start_{0}, proof_col_;
+    std::vector<double> proof_val_, proof_lo_, proof_hi_;
+    void install_proofs() {
+        if (proof_lo_.empty()) return;
+        prop_.add_rows((int)proof_lo_.size(), proof_start_.data(), proof_col_.data(), proof_val_.data(),
+                       proof_lo_.data(), proof_hi_.data());
+        proof_start_.assign(1, 0), proof_col_.clear(), proof_val_.clear(), proof_lo_.clear(), proof_hi_.clear();
+    }
+
     void install_conflicts() {
         if (conflicts_pending_.empty()) return;
         std::vector<int> start{0}, col;
@@ -758,6 +874,7 @@ private:
                                  (int)warm, (int)(bool)node.basis, st, lp().iterations() - i0, lp().dual_iterations() - d0);
             }
             if (st == LP_CUTOFF) {
+                if (opt_.dual_proofs >= 2) learn_proof(1);
                 lp().set_objective_limit(INFINITY);
                 ++stats_.pruned_nodes, ++stats_.lp_cutoffs;
                 continue;
@@ -782,6 +899,7 @@ private:
             lp().set_objective_limit(INFINITY);
             if (st == LP_INFEASIBLE) {
                 ++stats_.infeasible_nodes;
+                if (opt_.dual_proofs >= 1) learn_proof(0);
                 continue;
             }
             if (st != LP_OPTIMAL) {

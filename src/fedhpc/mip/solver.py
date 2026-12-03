@@ -211,6 +211,7 @@ class MipOptions:
     implied_bound_cuts: bool = True          # HiGHS's implied-bound cuts from lazy probing of fractional binaries
     impl_probe_work: float = 2000.0          # their probing's propagator work, per nonzero
     clique_sep: int = 1                      # 0 greedy clique cuts, 1 HiGHS's Bron-Kerbosch, 2 both
+    dual_proofs: int = 2                     # node LP dual proofs (Farkas / objective) as propagator rows: 0, 1 infeasible, 2 and cut-off
     obj_propagation: bool = True             # the tree propagates c'x <= cutoff (HiGHS's objective propagation)
     root_cut_propagation: int = 0            # 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only cuts no longer than a model row
     root_cut_age_limit: int = 10             # root cut rows basic this many rounds leave the LP (HiGHS); 0: never

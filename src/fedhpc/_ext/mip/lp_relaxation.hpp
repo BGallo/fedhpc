@@ -243,6 +243,31 @@ public:
     double objective() const { return S_.objective() + offset_; }
     // the next solves stop (LP_CUTOFF) once their value provably passes v
     // (the model's objective, offset included); infinite: no limit
+    // A dual proof (fedlp::Solver::dual_proof) over the problem columns:
+    // a split free column's parts share one coefficient (x = x+ - x-), other
+    // LP columns (network slacks: row logicals, fixed by the rows) move into
+    // the sides through their LP bounds. kind 1's sides are for the limit
+    // `limit` (the model's objective, offset included). False when there is
+    // no proof or a side became infinite.
+    bool dual_proof(int kind, double limit, std::vector<int>& cols, std::vector<double>& vals, double& lo, double& hi) {
+        std::vector<double> v;
+        if (!S_.dual_proof(kind, v, lo, hi)) return false;
+        if (kind == 1) hi += limit - offset_;
+        cols.clear(), vals.clear();
+        double vmax = 0.0;
+        for (int j = 0; j < n_; ++j) vmax = std::max(vmax, std::fabs(v[j]));
+        for (int j = 0; j < n_; ++j)
+            if (std::fabs(v[j]) > 1e-12 * vmax) cols.push_back(j), vals.push_back(v[j]);
+        for (int id = slack0_; id < (int)v.size(); ++id) {
+            const double w = v[id];
+            if (w == 0.0) continue;
+            const double l = S_.lbound(id), u = S_.ubound(id);
+            const double tmin = w > 0 ? w * l : w * u, tmax = w > 0 ? w * u : w * l;
+            lo = std::isfinite(tmax) ? lo - tmax : -INFINITY;
+            hi = std::isfinite(tmin) ? hi - tmin : INFINITY;
+        }
+        return !cols.empty() && (std::isfinite(lo) || std::isfinite(hi));
+    }
     void set_objective_limit(double v) { S_.options().objective_limit = std::isfinite(v) ? v - offset_ : 1e300; }
     void x(std::vector<double>& out) const {
         out.resize(n_);

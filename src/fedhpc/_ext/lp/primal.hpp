@@ -376,6 +376,13 @@ public:
         return v;
     }
     const std::vector<double>& duals() const { return y_; }
+    // the last infeasibility verdict's Farkas vector over the (scaled) rows,
+    // when it certifies infeasibility on the model's current bounds
+    bool farkas(std::vector<double>& y) {
+        if (!certified_infeasible()) return false;
+        y = ray_;
+        return true;
+    }
     double reduced_cost(int j) const { return st_[j] == BASIC || st_[j] == DEAD ? 0.0 : d_[j]; }
     char var_status(int j) const { return st_[j]; }
     const Stats& stats() const { return stats_; }

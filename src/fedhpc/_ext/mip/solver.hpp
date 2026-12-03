@@ -59,7 +59,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -187,6 +187,7 @@ struct SolverOptions {
     bool implied_bound_cuts = true;
     double impl_probe_work = 2000.0;
     int clique_sep = 1;             // clique separation: 0 greedy, 1 HiGHS's Bron-Kerbosch, 2 both
+    int dual_proofs = 2;            // node LP dual proofs as propagator rows: 0 none, 1 infeasible, 2 and cut-off
     bool obj_propagation = true;    // the tree propagates c'x <= cutoff (HiGHS's objective propagation)
     int root_cut_propagation = 0;   // 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only short ones   // reduced-cost fixing between root cut rounds (HiGHS)
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
@@ -780,6 +781,9 @@ private:
             if (r.stats.reals.count(k)) rs->reals[k] = r.stats.reals.at(k);
         stats_.restart = rs;
         stats_.ints["nodes"] += r.nodes;
+        for (const char* k : {"pruned_nodes", "infeasible_nodes", "lp_cutoffs", "proofs", "proofs_rejected", "conflict_rows",
+                              "strong_branches", "lp_failures", "rc_fixed"})
+            if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
@@ -1620,6 +1624,7 @@ private:
         so.cut_age_limit = o.cut_age_limit;
         so.tree_cut_adaptive = o.tree_cut_adaptive;
         so.obj_propagation = o.obj_propagation;
+        so.dual_proofs = o.dual_proofs;
         return so;
     }
 
@@ -1734,7 +1739,7 @@ private:
         add("nodes", es.nodes), add("pruned_nodes", es.pruned_nodes), add("infeasible_nodes", es.infeasible_nodes);
         add("strong_branches", es.strong_branches), add("strong_iterations", es.strong_iterations);
         add("dive_iterations", es.dive_iterations), add("lp_failures", es.lp_failures);
-        add("conflict_rows", es.conflict_rows), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
+        add("conflict_rows", es.conflict_rows), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
         add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period);
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;

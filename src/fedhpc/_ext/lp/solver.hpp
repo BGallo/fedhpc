@@ -377,6 +377,8 @@ public:
 
     // --- results ------------------------------------------------------------
     double objective() const { return S_->objective(); }
+    double lbound(int id) const { return M_->lb(col(id)) * cs_[id]; }
+    double ubound(int id) const { return M_->ub(col(id)) * cs_[id]; }
     double value(int id) const { return S_->value(col(id)) * cs_[id]; }      // a structural's value
     double logical(int r) const { return S_->value(r) / rs_[r]; }            // row r's logical s_r
     double reduced_cost(int id) const { return S_->reduced_cost(col(id)) / cs_[id]; }
@@ -386,6 +388,74 @@ public:
             for (size_t i = 0; i < y.size() && i < rs_.size(); ++i) y[i] *= rs_[i];
         return y;
     }
+    // Dual proofs, unscaled. Multipliers y on the rows lo_r <= a_r'x <= hi_r
+    // give sum_id v_id x_id = y'A x in [L, U], L = sum_r min(y_r lo_r, y_r hi_r)
+    // (an infinite side drops). kind 0: y is the certified Farkas vector of
+    // the last infeasible solve (false without one); v holds v_id, [lo, hi]
+    // = [L, U], an inequality every feasible point meets that the current
+    // column bounds cannot. kind 1: y the current duals, the objective proof
+    // sum_id (c_id - v_id) x_id <= limit - L for every point with c'x <=
+    // limit: v holds c - v, lo = -inf, hi = -L (the caller adds its limit);
+    // y or -y, whichever bounds the objective higher over the current
+    // column bounds. Both are valid for any y: only their strength needs
+    // the LP's own.
+    bool dual_proof(int kind, std::vector<double>& v, double& lo, double& hi) {
+        const int m = M_->rows(), ns = M_->structurals();
+        std::vector<double> y;
+        if (kind == 0) {
+            if (!S_->farkas(y)) {
+                ++proof_no_farkas_;
+                return false;
+            }
+        } else {
+            y = S_->duals();
+        }
+        if ((int)y.size() != m) return false;
+        // y'A x >= L with each row's term on its finite side: a multiplier
+        // whose side is infinite (a wrong-signed dual, rounding) becomes 0
+        std::vector<double> ys(m), vv;
+        double best = -kInf;
+        for (double sgn : {1.0, -1.0}) {
+            double L = 0.0;
+            for (int r = 0; r < m; ++r) {
+                double yr = sgn * y[r];
+                double a, b;
+                row_bounds(r, a, b);
+                const double side = yr > 0 ? a : b;
+                if (yr == 0.0 || !std::isfinite(side)) yr = 0.0;
+                ys[r] = yr;   // scaled-row multiplier
+                if (yr != 0.0) L += yr * rs_[r] * side;
+            }
+            vv.assign(ns, 0.0);
+            for (int id = 0; id < ns; ++id) {
+                const int j = id + m;
+                if (!M_->alive(j)) continue;
+                const double vj = M_->dot(ys.data(), j) / cs_[id];
+                vv[id] = kind == 1 ? M_->obj(j) / cs_[id] - vj : vj;
+            }
+            // kind 0: v'x >= L, its violation L - max v'x over the bounds;
+            // kind 1: (c - v)'x <= limit - L, the bound min (c - v)'x + L
+            double ext = 0.0;
+            for (int id = 0; id < ns && std::isfinite(ext); ++id) {
+                const int j = id + m;
+                const double c = vv[id];
+                if (c == 0.0 || !M_->alive(j)) continue;
+                const bool up = kind == 0 ? c > 0 : c < 0;
+                const double x = (up ? M_->ub(j) : M_->lb(j)) * cs_[id];
+                ext = std::isfinite(x) ? ext + c * x : (kind == 0 ? kInf : -kInf);
+            }
+            const double score = kind == 0 ? L - ext : ext + L;
+            if (std::isfinite(score) && score > best) {
+                best = score, v = vv;
+                if (kind == 0) lo = L, hi = kInf;
+                else lo = -kInf, hi = -L;
+            }
+        }
+        if (!std::isfinite(best)) ++proof_infinite_;
+        return std::isfinite(best);
+    }
+    long long proof_no_farkas_ = 0, proof_infinite_ = 0;
+
     // the factors (1 unless scaled): row r's, column id's (x = cs x')
     double row_scale(int r) const { return rs_[r]; }
     double col_scale(int id) const { return cs_[id]; }
