@@ -885,3 +885,12 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   rtarget_). Same pivots, chromaticindex512-7 root LP -9 %. Not usable for BTRAN.
 - LP timing under the 6-job bench load is 2-3x inflated and noisy (memory-bound): compare LP
   variants alternating on an idle core with a fixed iteration limit.
+- Network LP form gated (`NetworkOptions::min_save_share` 0.2 of the LP's nnz): applied whenever one
+  block halved its nnz, it made general root LPs ~100x slower (bobin 57 -> 0.2 s, mzzv11 56 -> 0.4 s).
+  MIPLIB v49: 35 solved (v48 34), better objective 40 vs 29.
+- `tree_root_basis` (on): the tree's root node starts from the root LP's final basis instead of
+  re-solving (neos-933966: 35k pivots -> 0). MIPLIB v50: 35 = 35 solved, better objective 22 vs 14.
+- `node_perturb_switch` (off): a node LP past share x root LP pivots (>= 2000) switches the tree to
+  perturbation mode 2 and continues warm. v50 vs the same build without it: 35 = 35, better
+  objective 6 vs 8 (fhnw-binpack4-4 3.6k vs 732k nodes, ns1830653, net12 worse).
+- `FEDMIP_SUB_TRACE` env: one stderr line per sub-MIP (status, size, lp its, time).

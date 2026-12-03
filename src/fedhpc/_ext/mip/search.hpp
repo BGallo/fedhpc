@@ -65,6 +65,10 @@ struct SearchOptions {
     double elapsed0 = 0.0;           // seconds the solve had used when the search started
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
+    // a node LP past this many pivots (0: never) switches the tree's dual
+    // perturbation to perturb_switch_mode and goes on from where it is
+    long long perturb_switch_its = 0;
+    int perturb_switch_mode = 2;
     double int_tol = 1e-6, feas_tol = 1e-6;
     bool int_obj = false;            // integer costs on integer columns only: bounds round up
     bool heuristics = true;
@@ -141,6 +145,7 @@ struct SearchStats {
     long long nodes = 0, pruned_nodes = 0, infeasible_nodes = 0, strong_branches = 0;
     long long strong_iterations = 0, dive_iterations = 0, lp_failures = 0;
     long long lp_cutoffs = 0;   // node LPs the dual stopped at the cutoff
+    long long perturb_switches = 0;   // trees whose node LPs moved to perturb_switch_mode
     long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
@@ -226,6 +231,10 @@ public:
             if (j < 0 || j >= P_.n) throw std::out_of_range("time branching column");
         tb_ = std::move(tb);
     }
+    // the root LP's final basis: the tree's first node starts from it (the
+    // root heuristics leave the LP elsewhere; neos-933966 re-solved the
+    // root in 35 k pivots)
+    void set_root_basis(std::shared_ptr<const LpState> b) { root_basis_ = std::move(b); }
     void set_root_duals(RootDuals rd, long long fixed_before_rc) {
         rc_ = std::move(rd), have_rc_ = true, fixed_before_rc_ = fixed_before_rc;
     }
@@ -802,7 +811,8 @@ private:
             std::push_heap(heap.begin(), heap.end(), later);
         };
         long long seq = 0, nodes = 0, stored = 0;
-        push(Node{root_obj, 0, seq++, nullptr, nullptr});
+        push(Node{root_obj, 0, seq++, nullptr, root_basis_});
+        if (root_basis_) ++stored;
         std::unique_ptr<Node> nxt;   // a plunge child: the LP continues from its parent
         std::string status = "optimal";
         std::vector<double> x, y, lb, ub;
@@ -868,7 +878,19 @@ private:
                 Timer t(*this, "node_lp");
                 static const bool trace = std::getenv("FEDMIP_NODE_TRACE") != nullptr;
                 const long long i0 = lp().iterations(), d0 = lp().dual_iterations();
-                st = lp().solve(0, deadline_);
+                if (opt_.perturb_switch_its > 0 && !perturb_switched_) {
+                    st = lp().solve(opt_.perturb_switch_its, deadline_);
+                    if (st == LP_ITERATION_LIMIT && !past_deadline()) {
+                        // mode 0 crawling on a degenerate LP (neos-933966: a
+                        // child of the root 59 k pivots unfinished, 6 k under
+                        // HiGHS's perturbation)
+                        perturb_switched_ = true, ++stats_.perturb_switches;
+                        lp().options().dual_perturb_mode = opt_.perturb_switch_mode;
+                        st = lp().solve(0, deadline_);
+                    }
+                } else {
+                    st = lp().solve(0, deadline_);
+                }
                 if (trace)
                     std::fprintf(stderr, "node %lld depth %d warm %d basis %d st %d its %lld dual %lld\n", nodes, node.depth,
                                  (int)warm, (int)(bool)node.basis, st, lp().iterations() - i0, lp().dual_iterations() - d0);
@@ -1164,6 +1186,8 @@ private:
     }
 
     const DiveOptions dive_opt_{};
+    std::shared_ptr<const LpState> root_basis_;
+    bool perturb_switched_ = false;
     std::vector<int> tb_late_, tb_early_;
     double tb_mass_ = 0.0;
 };

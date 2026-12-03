@@ -62,7 +62,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -196,6 +196,10 @@ struct SolverOptions {
     // column-generation bound and pattern rounding / diving before the root
     // LP, within arcflow_time_share of the time limit
     bool arcflow = true;
+    bool tree_root_basis = true;
+    // a node LP past this share of the root LP's pivots (at least 2000) moves the
+    // tree's dual perturbation to mode 2 (0: never)
+    double node_perturb_switch = 0.0;    // off: MIPLIB v50 neutral (6 vs 8 better objectives)
     int fj_restarts = 8;            // Feasibility Jump runs (new seeds) until one is feasible
     double arcflow_time_share = 0.1;
     // HiGHS's machine-scheduling separator (machine_sched.hpp): big-M
@@ -415,6 +419,7 @@ public:
             root_obj = root_cuts(root_obj);
         }
         collect_root_cut_rows();
+        root_basis_ = std::make_shared<const LpState>(lp_->state());
         save_root_duals();
         stats_.reals["root_bound"] = P.reported(root_obj);
         poll();
@@ -440,6 +445,7 @@ public:
                         root_obj = root_cuts(root_obj);
                     }
                     collect_root_cut_rows();
+                    root_basis_ = std::make_shared<const LpState>(lp_->state());
                     const long long before = fixed_before_rc_;
                     save_root_duals();
                     fixed_before_rc_ = before;   // the restart counts from the first root's domain
@@ -480,6 +486,7 @@ private:
     CliqueTable cliques_;
     Implications impl_;
     RootDuals rc_;
+    std::shared_ptr<const LpState> root_basis_;   // the root LP's final basis (the tree's first node)
     bool have_rc_ = false, rc_closed_ = false;
     long long fixed_before_rc_ = 0;
     // HiGHS's lurking bounds (HighsRedcostFixing::addRootRedcost): every root
@@ -1639,6 +1646,12 @@ private:
         scb.poll = cb_.poll;
         MipSolver sub(Q, so, scb);
         SolveResult r = sub.solve();
+        if (std::getenv("FEDMIP_SUB_TRACE")) {
+            std::fprintf(stderr, "sub-MIP %s obj %g bound %g nodes %lld presolved %d x %d lp_its %lld |", r.status.c_str(), r.objective,
+                         r.bound, (long long)r.nodes, sub.presolved().m, sub.presolved().n, (long long)r.stats.ints["lp_iterations"]);
+            for (auto& [k, v] : r.stats.time) if (v > 0.1) std::fprintf(stderr, " %s %.2f", k.c_str(), v);
+            std::fprintf(stderr, "\n");
+        }
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
         if (!r.have_x) return false;
@@ -1725,6 +1738,8 @@ private:
         so.reliability = o.reliability, so.strong_candidates = o.strong_candidates;
         so.strong_iteration_limit = o.strong_iteration_limit, so.strong_budget_ratio = o.strong_budget_ratio;
         so.strong_budget_start = o.strong_budget_start, so.plunge_gap = o.plunge_gap;
+        if (o.node_perturb_switch > 0 && !sched_lp_ && o.lp_options.dual_perturb_mode != 2)
+            so.perturb_switch_its = std::max<long long>(2000, (long long)(o.node_perturb_switch * root_lp_pivots_));
         so.max_stored_bases = o.max_stored_bases, so.conflicts = o.conflicts;
         so.conflict_max_depth = o.conflict_max_depth, so.conflict_max_size = o.conflict_max_size;
         so.conflict_batch = o.conflict_batch, so.rc_fixing = o.rc_fixing, so.node_rc_fixing = o.node_rc_fixing;
@@ -1801,6 +1816,7 @@ private:
             if (time_branch_setup(tb)) tree.set_time_branching(std::move(tb));
         }
         if (have_rc_) tree.set_root_duals(rc_, fixed_before_rc_);
+        if (root_basis_ && opt_.tree_root_basis) tree.set_root_basis(root_basis_);
         Callbacks cb;
         cb.incumbent = [this](const std::vector<double>& x, double obj, const std::string& source) {
             inc_ = x, inc_obj_ = obj, have_inc_ = true;
@@ -1853,6 +1869,7 @@ private:
         add("nodes", es.nodes), add("pruned_nodes", es.pruned_nodes), add("infeasible_nodes", es.infeasible_nodes);
         add("strong_branches", es.strong_branches), add("strong_iterations", es.strong_iterations);
         add("dive_iterations", es.dive_iterations), add("lp_failures", es.lp_failures);
+        add("perturb_switches", es.perturb_switches);
         add("conflict_rows", es.conflict_rows), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
         add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period);
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
