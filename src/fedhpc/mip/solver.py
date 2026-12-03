@@ -55,7 +55,7 @@ class MipOptions:
     presolve_options: dict = field(default_factory=dict)   # presolve()'s switches (doubletons=False, ...)
     cut_rounds: int = 200
     cuts_per_round: int = 50
-    gomory: bool = True
+    gomory: bool = False                     # GMI; tableau_cuts (HiGHS) replaces it
     covers: bool = True
     cmir: bool = True
     # HiGHS's path aggregation separator with lifted covers and c-MIR
@@ -71,6 +71,7 @@ class MipOptions:
     # entry visits per call (deterministic)
     fj: bool = True
     fj_work: int = 20_000_000
+    fj_restarts: int = 8                  # Feasibility Jump runs with new seeds until one is feasible (within its time cap)
     fj_engine: int = 1                    # 0: row sampling; 1: reference Feasibility Jump (as HiGHS)
     # branching on a job's start time (TI structures where it partitions
     # every optimum; MipSolver::time_branch_setup), when some job's LP assignment is
@@ -212,6 +213,7 @@ class MipOptions:
     impl_probe_work: float = 2000.0          # their probing's propagator work, per nonzero
     arcflow: bool = True                     # arc-flow bin packing: pattern CG bound + rounding / dives before the root LP
     arcflow_time_share: float = 0.1
+    tableau_cuts: bool = True                # HiGHS's tableau separator: tableau rows through the c-MIR / lifted-cover generator
     machine_sched: bool = False              # HiGHS's machine-scheduling separator (release-date cuts, equal-binary cliques)
     clique_sep: int = 1                      # 0 greedy clique cuts, 1 HiGHS's Bron-Kerbosch, 2 both
     dual_proofs: int = 2                     # node LP dual proofs (Farkas / objective) as propagator rows: 0, 1 infeasible, 2 and cut-off

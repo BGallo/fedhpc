@@ -40,6 +40,7 @@
 #include "reformulate.hpp"
 #include "scheduling.hpp"
 #include "search.hpp"
+#include "tableau_cuts.hpp"
 
 namespace fedmip {
 
@@ -61,7 +62,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round)
@@ -72,7 +73,9 @@ struct SolverOptions {
     double gap_rel = 1e-4, gap_abs = 1e-6, int_tol = 1e-6, feas_tol = 1e-6;
     bool presolve = true;
     int cut_rounds = 200, cuts_per_round = 50;   // v39: 50 near-orthogonal cuts a round beat 200 (31 vs 28 solved)
-    bool gomory = true, covers = true, cmir = true, zerohalf = true;
+    // gomory: the GMI separator; off by default, tableau_cuts (HiGHS) takes
+    // its place (MIPLIB v46: 31 vs 29 solved, 54 vs 38 better objectives)
+    bool gomory = false, covers = true, cmir = true, zerohalf = true;
     // HiGHS's path aggregation with lifted covers and c-MIR (cutgen.hpp)
     bool path_cuts = true;
     bool fj = true;
@@ -193,10 +196,14 @@ struct SolverOptions {
     // column-generation bound and pattern rounding / diving before the root
     // LP, within arcflow_time_share of the time limit
     bool arcflow = true;
+    int fj_restarts = 8;            // Feasibility Jump runs (new seeds) until one is feasible
     double arcflow_time_share = 0.1;
     // HiGHS's machine-scheduling separator (machine_sched.hpp): big-M
     // ordering rows -> single-machine release-date cuts and equal-binary cliques
     bool machine_sched = false;
+    // HiGHS's tableau separator (tableau_cuts.hpp): tableau rows of fractional
+    // integer basics through the c-MIR / lifted-cover generator
+    bool tableau_cuts = true;
     int clique_sep = 1;             // clique separation: 0 greedy, 1 HiGHS's Bron-Kerbosch, 2 both
     int dual_proofs = 2;            // node LP dual proofs as propagator rows: 0 none, 1 infeasible, 2 and cut-off
     bool obj_propagation = true;    // the tree propagates c'x <= cutoff (HiGHS's objective propagation)
@@ -919,10 +926,18 @@ private:
             std::vector<double> y;
             const auto dl = std::min(deadline_, Clock::now() + dur(0.1 * opt_.time_limit));
             const auto t0 = Clock::now();
-            const bool got = fjump::run_feasibility_jump(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
-                                            P.row_hi.data(), root_lb_.data(), root_ub_.data(), P.integer.data(),
-                                            P.c.data(), have_inc_ ? inc_.data() : nullptr, opt_.feas_tol, dl, y,
-                                            (int)seed);
+            // restarts with new seeds while nothing feasible is found (one run
+            // succeeds for 1-2 of 8 seeds on ns1116954, HiGHS's included)
+            bool got = false;
+            for (int t = 0; t < std::max(1, opt_.fj_restarts) && !got && Clock::now() < dl; ++t) {
+                got = fjump::run_feasibility_jump(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
+                                                  P.row_hi.data(), root_lb_.data(), root_ub_.data(), P.integer.data(),
+                                                  P.c.data(), have_inc_ ? inc_.data() : nullptr, opt_.feas_tol, dl, y,
+                                                  (int)seed + 7919 * t);
+                if (got && !P.feasible(y.data(), 1e-6, 1e-6)) got = false;
+                if (have_inc_) break;   // from the incumbent: one run
+            }
+            stats_.ints["fj_runs"] += 1;
             if (std::getenv("FEDMIP_HEUR_TRACE"))
                 std::fprintf(stderr, "fj_jump found %d feasible %d (%.2fs)\n", (int)got,
                              got ? (int)P.feasible(y.data(), 1e-6, 1e-6) : 0,
@@ -1302,6 +1317,13 @@ private:
             for (const Cut& c : ms_cuts_)
                 if (c.violation(x.data()) > 10.0 * o.feas_tol) cuts.push_back(c);
             if (o.gomory) take(gmi.separate(lp, x));
+            if (o.tableau_cuts) {
+                Timed t(*this, "tableau_cuts");
+                int tried = 0;
+                take(tableau_cuts(P, lp, x, root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr, impint,
+                                  std::min(Clock::now() + dur(0.03 * o.time_limit), sep_deadline), &tried));
+                stats_.ints["tableau_rows"] += tried;
+            }
             if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
             if (o.cliques && cliques_.size()) {
                 Timed t(*this, "clique_cuts");

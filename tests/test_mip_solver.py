@@ -81,6 +81,8 @@ VARIANTS = {
     "no_implied_bound_cuts": {"implied_bound_cuts": False},
     "no_dual_proofs": {"dual_proofs": 0},
     "no_arcflow": {"arcflow": False},
+    "no_tableau_cuts": {"tableau_cuts": False},
+    "tableau_only": {"tableau_cuts": True, "gomory": False, "cmir": False},
     "machine_sched": {"machine_sched": True},
     "farkas_proofs_only": {"dual_proofs": 1},
     "proofs_no_heuristics": {"dual_proofs": 2, "heuristics": False, "cut_rounds": 0},
