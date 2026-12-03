@@ -177,6 +177,9 @@ public:
     // refuse the growth (89 refactorisations, 10x the dual pivots); pivots
     // penalised against the whole column fixed one and not the other
     bool markowitz_ = false;
+    double mk_tol_ = 0.1;    // pivot >= mk_tol_ x the active column's largest entry
+    double mk_utol_ = 0.01;  // and >= mk_utol_ x the column's largest U entry
+    std::vector<double> mk_umax_;
     void set_markowitz(bool on) { markowitz_ = on; }
     struct Buckets {   // items 0..n-1 in doubly linked lists by count
         std::vector<int> head, next, prev, cnt;
@@ -273,24 +276,39 @@ public:
             cb.remove(c), col_done[c] = 2;
             sing_cols.push_back(c);
         };
+        // Each column's largest entry already moved to U: the threshold on
+        // the active part alone let U columns grow to 2.5e4 times their
+        // diagonal (neos-933966), and a Forrest-Tomlin update's multipliers
+        // are those ratios. A pivot must also be mk_utol_ of it.
+        std::vector<double>& umax = mk_umax_;
+        umax.assign(m, 0.0);
+        bool ucheck = true;   // off for the last resort below
+        auto u_ok = [&](double a, int c) { return !ucheck || a >= mk_utol_ * umax[c]; };
         int done = 0;
         while (done + (int)sing_cols.size() < m) {
             int pc = -1, pr = -1;
+            ucheck = true;
             if (cb.head.size() > 0 && cb.head[0] >= 0) {
                 drop_col(cb.head[0]);
                 continue;
             }
             if (cb.head.size() > 1 && cb.head[1] >= 0) {
-                pc = cb.head[1], pr = cr[pc][0];
-                if (std::fabs(cv[pc][0]) <= 1e-11) {
-                    drop_col(pc);
+                int dead = -1;
+                for (int c = cb.head[1]; c >= 0; c = cb.next[c]) {
+                    const double a = std::fabs(cv[c][0]);
+                    if (a <= 1e-11) { dead = c; break; }
+                    if (u_ok(a, c)) { pc = c, pr = cr[c][0]; break; }
+                }
+                if (dead >= 0) {
+                    drop_col(dead);
                     continue;
                 }
-            } else if (rb.head.size() > 1 && rb.head[1] >= 0) {
+            }
+            if (pc < 0 && rb.head.size() > 1 && rb.head[1] >= 0) {
                 for (int r = rb.head[1]; r >= 0 && pc < 0; r = rb.next[r]) {
                     const int c = rc[r][0];
                     const double a = std::fabs(value(r, c));
-                    if (a >= 0.1 * colmax(c) && a > 1e-11) pc = c, pr = r;
+                    if (a >= mk_tol_ * colmax(c) && a > 1e-11 && u_ok(a, c)) pc = c, pr = r;
                 }
             }
             if (pc < 0) {   // Markowitz search
@@ -303,7 +321,7 @@ public:
                             const double mx = colmax(c);
                             for (size_t t = 0; t < cr[c].size(); ++t) {
                                 const double a = std::fabs(cv[c][t]);
-                                if (a < 0.1 * mx || a <= 1e-11) continue;
+                                if (a < mk_tol_ * mx || a <= 1e-11 || !u_ok(a, c)) continue;
                                 const double mk = (double)(k - 1) * (double)(rc[cr[c][t]].size() - 1);
                                 if (mk < best) best = mk, pc = c, pr = cr[c][t];
                             }
@@ -315,7 +333,7 @@ public:
                         for (int r = rb.head[k]; r >= 0 && seen < 4; r = rb.next[r], ++seen)
                             for (int c : rc[r]) {
                                 const double a = std::fabs(value(r, c));
-                                if (a < 0.1 * colmax(c) || a <= 1e-11) continue;
+                                if (a < mk_tol_ * colmax(c) || a <= 1e-11 || !u_ok(a, c)) continue;
                                 const double mk = (double)(k - 1) * (double)(cr[c].size() - 1);
                                 if (mk < best) best = mk, pc = c, pr = r;
                             }
@@ -323,7 +341,10 @@ public:
                     }
                 }
             }
-            if (pc < 0) {   // the limited search found nothing: every active column
+            // the limited search found nothing: every active column, then
+            // without the U check
+            for (int pass = 0; pass < 2 && pc < 0; ++pass) {
+                ucheck = pass == 0;
                 double best = INFINITY;
                 std::vector<int> dead;
                 for (int c = 0; c < m; ++c) {
@@ -335,14 +356,14 @@ public:
                     }
                     for (size_t t = 0; t < cr[c].size(); ++t) {
                         const double a = std::fabs(cv[c][t]);
-                        if (a < 0.1 * mx || a <= 1e-11) continue;
+                        if (a < mk_tol_ * mx || a <= 1e-11 || !u_ok(a, c)) continue;
                         const double mk = (double)(cr[c].size() - 1) * (double)(rc[cr[c][t]].size() - 1);
                         if (mk < best) best = mk, pc = c, pr = cr[c][t];
                     }
                 }
                 for (int c : dead) drop_col(c);
-                if (pc < 0) break;
             }
+            if (pc < 0) break;
             // eliminate: pivot (pr, pc)
             double piv = 0.0;
             lrows.clear(), lmul.clear();
@@ -385,7 +406,7 @@ public:
                     R.pop_back(), V.pop_back();
                     pos[pr] = -1;
                 }
-                if (apc != 0.0) ucol_[c2].push_back({pr, apc});
+                if (apc != 0.0) ucol_[c2].push_back({pr, apc}), umax[c2] = std::max(umax[c2], std::fabs(apc));
                 for (size_t t = 0; t < lrows.size(); ++t) {
                     const int i = lrows[t];
                     const double d = -lmul[t] * apc;
