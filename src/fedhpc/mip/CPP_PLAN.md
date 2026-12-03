@@ -933,3 +933,9 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   MIPLIB v55: 38 solved (v54 37; +neos-1171448), root LP sum 2088 -> 1892 s, > 40 s on 27 (was 31).
   Open: supportcase42 (root LP numerically lost, obj -1e15, 342 stability refactors; killed at 150 s under
   bench load in v55, 60.8 s in v54), triptim1 / savsched1 root LPs still ~50 s.
+- Root perturbation re-checked after the DSE fix (45 LPs = 42 hard + triptim1/savsched1/satellites2-60-fs
+  dumped at the bench's 60 s presolve): mode 2 x10 stays (36 solved, sgm 12.2) vs mode 0 (31, 17.6), x3 (33),
+  x1 (31). triptim1 is the exception (mode 0 40 s, mode 2 x0.3 32 s, x10 128 s; HiGHS 37 s / 67 k pivots):
+  its dual under x10 needs 99 k pivots and a 16 k primal cleanup; the multiplier response is erratic there.
+  Note: FEDMIP_DUMP_PRESOLVED at a short time limit skips the time-budgeted clique phase (savsched1 289 k rows
+  at 2 s vs 155 k at 60 s; HiGHS 134 k): dump at the bench's limit.
