@@ -1059,3 +1059,7 @@ snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
   HiGHS solves and we do not: neos-2978193-inde, neos-3004026-krka, neos-911970, neos5, nu25-pr12,
   seymour1; Gurobi only: fast0507, fastxgemm-n2r6s0t2, fhnw-binpack4-4, fiball, glass4, mcsched,
   neos-4738912-atrato, sct2.
+- v66 (same run): symmetry 42 / 240 vs off 40 (+cod105 44.6 s, off: bound -18 vs -12 at 60 s;
+  +ns1116954), no losses, no wrong answers. Bounds closer with it on neos-2978193-inde, neos-911970
+  (54.62 vs 54.44, opt 54.76), neos5 (14.5 vs 14.25), nu25-pr12, fastxgemm-n2r6s0t2 (35 vs 27),
+  glass4; none further. Per class: easy 32 = 32, flaky 10 vs 8. Default on.
