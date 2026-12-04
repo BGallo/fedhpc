@@ -38,7 +38,15 @@ struct IpmOptions {
     double max_profile = 8e7;         // envelope entries (doubles) the factor may hold
     double max_flops = 3e9;           // per factorisation
     double dense_row_factor = 10.0;   // a row of the normal matrix with this many times the median degree is dense
+    // work units (0: none): an iteration costs kIpmWorkPerFlop x its
+    // factorisation's flops (symbolic, so the cap is deterministic); a budget
+    // for fewer than min_budget_iter iterations refuses after the analysis
+    // (dano3_3: 3e9 flops a factorisation, 1.1 s an iteration, 53 iterations
+    // ran 58 s on the wall safety net of a 14 s share and did not converge)
+    double max_work = 0.0;
+    int min_budget_iter = 20;
 };
+inline constexpr double kIpmWorkPerFlop = 0.25;   // blocked dense kernels: ~4 flops per work unit
 
 struct IpmResult {
     enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4 };
@@ -241,11 +249,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     }
     res.profile = ch.profile(), res.flops = ch.flops(), res.dense_rows = ndense;
     res.analyse_seconds = secs();
-    if (ch.profile() > o.max_profile || ch.flops() > o.max_flops) {
+    const double iter_work = kIpmWorkPerFlop * std::max(1.0, ch.flops());
+    if (ch.profile() > o.max_profile || ch.flops() > o.max_flops ||
+        (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work)) {
         res.status = IpmResult::kRefused;
         res.seconds = secs();
         return res;
     }
+    const int max_iter = o.max_work > 0.0 ? std::min<int>(o.max_iter, (int)(o.max_work / iter_work)) : o.max_iter;
     ch.allocate();
     adj.clear(), adj.shrink_to_fit(), rowcols.clear(), rowcols.shrink_to_fit();
     // columns' entries by position (sorted descending), for assembly
@@ -394,7 +405,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     const bool log = std::getenv("FEDLP_IPM_LOG") != nullptr;
     double last_pinf = INFINITY;
     res.status = IpmResult::kIterationLimit;
-    for (int it = 0; it < o.max_iter; ++it) {
+    for (int it = 0; it < max_iter; ++it) {
         if (secs() > o.time_limit) {
             res.status = IpmResult::kTimeLimit;
             break;

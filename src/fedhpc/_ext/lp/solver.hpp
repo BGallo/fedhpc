@@ -203,13 +203,14 @@ public:
     // (envelope too large) or did not converge: last_ipm() tells which.
     // ipm_time_limit (> 0) bounds the interior point alone; the crossover
     // has the rest of time_limit (default: 0.8 of it for the barrier)
-    Status barrier(double time_limit, long long max_iter = (1LL << 62), double ipm_time_limit = -1.0) {
+    Status barrier(double time_limit, long long max_iter = (1LL << 62), double ipm_time_limit = -1.0, double ipm_max_work = 0.0) {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
         fix_scaling();
         S_->opt = opt_;
         IpmOptions io;
         io.time_limit = ipm_time_limit > 0 ? std::min(ipm_time_limit, time_limit) : 0.8 * time_limit;
+        io.max_work = ipm_max_work;
         last_ipm_ = ipm_solve(*M_, io);
         const IpmResult& r = last_ipm_;
         const double gap = std::fabs(r.primal_obj - r.dual_obj) / (1.0 + std::fabs(r.primal_obj));

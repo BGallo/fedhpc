@@ -184,6 +184,7 @@ class MipOptions:
     root_barrier_time_share: float = 0.3
     root_barrier_probe_pivots: float = 3.0
     root_barrier_probe_share: float = 0.03
+    root_barrier_work_cap: bool = True      # the root's interior point within its share's work (refused if the share cannot pay ~20 iterations)
     # the tree's LPs perturb costs in the dual (as the root's do)
     node_dual_perturb: bool = True
     root_dual_perturb_mode: int = 2       # the root dual's cost perturbation (fedlp mode; -1: lp_options'; 2 won MIPLIB v48, 1 lost v22)

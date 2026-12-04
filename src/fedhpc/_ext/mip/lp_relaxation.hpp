@@ -199,11 +199,12 @@ public:
     // the deadline; ITERATION_LIMIT with the basis untouched when it refused
     // or did not converge (barrier_status() tells which: 2 refused)
     // ipm_deadline bounds the interior point alone, the crossover runs to deadline
-    int barrier(Clock::time_point deadline, Clock::time_point ipm_deadline) {
+    // ipm_work: the interior point's work units (0: none; fedlp::IpmOptions::max_work)
+    int barrier(Clock::time_point deadline, Clock::time_point ipm_deadline, long long ipm_work = 0) {
         const double left = std::chrono::duration<double>(deadline - Clock::now()).count();
         const double ipm_left = std::chrono::duration<double>(ipm_deadline - Clock::now()).count();
         S_.reset_stats();
-        const fedlp::Status st = S_.barrier(std::max(0.01, left), 1LL << 62, std::max(0.01, ipm_left));
+        const fedlp::Status st = S_.barrier(std::max(0.01, left), 1LL << 62, std::max(0.01, ipm_left), (double)std::max(0LL, ipm_work));
         ++solves_;
         iterations_ += S_.stats().iterations;
         dual_iterations_ += S_.stats().dual_iterations;
@@ -212,7 +213,7 @@ public:
         // the interior point's work: its factorisations' flops (symbolic, deterministic)
         {
             // (blocked dense kernels: ~4 flops per unit; dano3_5 counted 2.3e9 units/s at 1)
-            const long long w = S_.stats().work + (long long)(0.25 * (double)S_.last_ipm().iterations * S_.last_ipm().flops);
+            const long long w = S_.stats().work + (long long)(fedlp::kIpmWorkPerFlop * (double)S_.last_ipm().iterations * S_.last_ipm().flops);
             work_ += w, add_work(w);
         }
         barrier_status_ = S_.crossover_skipped_ ? 5 : S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;
