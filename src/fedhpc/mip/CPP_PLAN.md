@@ -1091,3 +1091,19 @@ reproducible to debug, and a parallel search could never be made deterministic.
   60 s hard stop. `test_solves_are_deterministic_in_work_units`.
 - Still on the clock: the IPM's own budget inside `barrier` (its flops count only once it ends), the
   hard stop, logging and `poll`.
+- Benches (MIPLIB 240, 60 s, vs v66's 42 solved):
+  - v67 (rate 4e8 on fedlp work alone): 37. Phases ran ~27 % long; the whole solve's rate under bench
+    load was 3.1e8.
+  - v68 (3.1e8, FJ on a Worker joined after the root LP): 37. Lost ns1116954 and hypothyroid-k1 to the
+    late FJ point. FJ is back before the root LP.
+  - v69: per-phase `work.<phase>` stats found phases that counted no work (path cuts' aggregations,
+    presolve rounds, probing's clique insertions, FJ x3, IPM flops /4). Spread x1.9 -> x1.6, rate 4e8.
+    40 solved.
+  - v70: lu_auto's operation counts fitted to trial times (the first count chose Markowitz far less
+    than timing and the tree ran ~10 % slower); RENS's rounded fixing within a budget (square47 ran
+    139 s). 41 solved, all 32 easy, only cod105 lost (its dense LP fill is undercounted). Shifted
+    geometric mean on the 41 both solve: 12.07 vs 12.75 s. Objectives better 43 vs worse 31. No wrong
+    answers.
+  - Merged.
+- Hard stop: sub-MIPs, root heuristics, arc-flow and symmetry no longer start past the limit, and
+  symmetry's exact checks are budgeted. Overruns in v70: at most 74 s (square47), was 153 s.
