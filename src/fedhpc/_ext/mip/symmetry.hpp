@@ -1041,11 +1041,21 @@ inline Symmetries detect_symmetries(const MipModel& P, const double* lb, const d
     if (S.empty()) return S;
     SymmetryChecker C(P, lb, ub);
     std::vector<int> sigma(P.n);
+    // each check reads the whole model: counted, and within the budget
+    // (neos-3402454-bohle, 9 M nonzeros: the orbitope checks ran 18 s past the limit)
+    const long long check_work = 2LL * P.nnz() + P.n + P.m;
+    auto out_of_budget = [&](const char* what) {
+        add_work(check_work);
+        if (!deadline.over()) return false;
+        if (why) *why = what;
+        return true;
+    };
     const int L = (int)S.permutationColumns.size();
     for (int p = 0; p < S.numPerms; ++p) {
         std::iota(sigma.begin(), sigma.end(), 0);
         const int* perm = S.permutations.data() + (size_t)p * L;
         for (int i = 0; i < L; ++i) sigma[S.permutationColumns[i]] = perm[i];
+        if (out_of_budget("generator checks out of budget")) return Symmetries{};
         if (!C.check(sigma)) {
             if (why) *why = "a generator failed its check";
             return Symmetries{};
@@ -1056,13 +1066,9 @@ inline Symmetries detect_symmetries(const MipModel& P, const double* lb, const d
         for (int j = 0; j + 1 < O.rowLength; ++j) {
             std::iota(sigma.begin(), sigma.end(), 0);
             for (int i = 0; i < O.numRows; ++i) sigma[O(i, j)] = O(i, j + 1), sigma[O(i, j + 1)] = O(i, j);
+            if (out_of_budget("orbitope checks out of budget")) return Symmetries{};
             if (!C.check(sigma)) {
                 if (why) *why = "an orbitope failed its check";
-                return Symmetries{};
-            }
-            if (deadline.deadline != Budget::Clock::time_point::max() &&
-                std::chrono::steady_clock::now() > deadline.deadline + std::chrono::seconds(5)) {
-                if (why) *why = "orbitope checks out of time";
                 return Symmetries{};
             }
         }

@@ -19,6 +19,10 @@
 #pragma once
 #include <chrono>
 #include <climits>
+#include <exception>
+#include <functional>
+#include <thread>
+#include <utility>
 
 namespace fedmip {
 
@@ -70,6 +74,51 @@ struct Budget {
     Budget min(const Budget& o) const {
         return Budget(deadline < o.deadline ? deadline : o.deadline, work_end < o.work_end ? work_end : o.work_end);
     }
+};
+
+// A task on its own thread with its own work meter, joined at a fixed point
+// of the caller's sequence: what the caller sees (the result, and the
+// task's work added to its meter at the join) does not depend on how the
+// threads were scheduled. The task must not touch the caller's state (it
+// gets copies). Not async: the task runs at the join, inline (one thread).
+template <class R>
+class Worker {
+public:
+    Worker(std::function<R()> f, bool async) : f_(std::move(f)) {
+        if (async)
+            t_ = std::thread([this] {
+                WorkScope s(&m_);   // no enclosing meter on a new thread: the join adds it
+                try {
+                    r_ = f_();
+                } catch (...) {
+                    err_ = std::current_exception();
+                }
+            });
+    }
+    ~Worker() {
+        if (t_.joinable()) t_.join();
+    }
+    Worker(const Worker&) = delete;
+    Worker& operator=(const Worker&) = delete;
+
+    R join() {
+        if (t_.joinable()) {
+            t_.join();
+            add_work(m_.units);
+            if (err_) std::rethrow_exception(err_);
+        } else {
+            WorkScope s(&m_);   // inline: the scope hands the work to the caller's meter
+            r_ = f_();
+        }
+        return std::move(r_);
+    }
+
+private:
+    std::function<R()> f_;
+    WorkMeter m_;
+    R r_{};
+    std::exception_ptr err_;
+    std::thread t_;
 };
 
 }  // namespace fedmip

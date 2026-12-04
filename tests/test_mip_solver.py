@@ -486,3 +486,17 @@ def test_solves_are_deterministic_in_work_units(seed):
         assert a.stats.get(k) == b.stats.get(k), k
     assert a.status == b.status and a.objective == b.objective and a.bound == b.bound
     assert a.stats["work"] > 0
+
+
+@pytest.mark.parametrize("seed", range(2))
+def test_worker_threads_do_not_change_the_result(seed):
+    # Worker tasks (feasibility jump during the root LP) join at fixed
+    # points with their work: one thread or two, the same solve
+    from fedhpc.mip import solve
+    P = _coloring(seed, nv=16, nc=7, p=0.5)
+    opts = dict(time_limit=60, node_limit=150, lp_options={"threads": 1})
+    a = solve(P, threads=1, **opts)
+    b = solve(P, threads=2, **opts)
+    for k in ("work", "lp_iterations", "nodes", "fj_runs"):
+        assert a.stats.get(k) == b.stats.get(k), k
+    assert a.status == b.status and a.objective == b.objective and a.bound == b.bound

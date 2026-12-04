@@ -47,7 +47,7 @@ namespace fedmip {
 
 // MipOptions' numeric and boolean fields: X(type, name)
 #define FEDMIP_SOLVER_OPTION_FIELDS(X)                                                                         \
-    X(double, time_limit) X(double, work_limit) X(double, work_rate) X(double, work_wall_factor)                \
+    X(double, time_limit) X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(int, threads)  \
     X(long long, node_limit) X(double, gap_rel) X(double, gap_abs) X(double, int_tol)     \
     X(double, feas_tol) X(bool, presolve) X(int, cut_rounds) X(int, cuts_per_round) X(bool, gomory)             \
     X(bool, covers) X(bool, cmir) X(bool, path_cuts) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(int, fj_engine) X(bool, time_branching)   \
@@ -77,6 +77,9 @@ struct SolverOptions {
     // for components whose work is underestimated). The time limit alone
     // ends the solve.
     double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
+    // threads for the solve (work.hpp Worker tasks; 1: all inline). The
+    // result depends on the count, never on the scheduling.
+    int threads = 1;
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6, int_tol = 1e-6, feas_tol = 1e-6;
     bool presolve = true;
@@ -337,7 +340,7 @@ public:
             PresolveOptions po = o.presolve_options;
             po.enum_seconds = std::min(po.enum_seconds, 0.15 * o.time_limit);
             po.max_seconds = std::min(po.max_seconds, std::max(1.0, 0.1 * o.time_limit));
-            po.work_rate = o.work_rate;
+            po.work_rate = o.work_rate, po.hard_seconds = 0.5 * o.time_limit;
             PresolveResult pr = fedmip::presolve(P0_, po);
             stats_.have_presolve = true, stats_.presolve = pr.stats;
             post_ = std::move(pr.post);
@@ -390,10 +393,14 @@ public:
         if ((o.heuristics && o.schedule_heuristic) || o.time_branching) detect_schedules();
         sched_lp_ = ((bool)sched_ || o.sched_hint) && o.sched_dual_perturb_mode >= 0;
         if (sched_lp_) lp_->options().dual_perturb_mode = o.sched_dual_perturb_mode;
+        // Feasibility jump on a worker (threads >= 2) while the root LP
+        // solves; its point is offered after the root LP either way
+        std::unique_ptr<Worker<FjOut>> fj_worker;
         if (o.heuristics && o.fj && !o.sub_mip && !sched_) {
             // (scheduling structure: list scheduling after the LP does better)
             Timed t(*this, "feasibility_jump");
-            feasibility_jump(nullptr, 0, 0.0);
+            if (o.fj_engine == 1 && !fj_jump_ran_) fj_worker = start_fj_jump(0);
+            else feasibility_jump(nullptr, 0, 0.0);
         }
         // the bound from the column bounds alone (0 on a feasibility problem):
         // reported when the root LP does not finish, and enough with an incumbent on it
@@ -421,6 +428,11 @@ public:
             const long long w0 = work();
             st = root_lp();
             root_lp_work_ = work() - w0;
+        }
+        if (fj_worker) {
+            Timed t(*this, "feasibility_jump");
+            finish_fj_jump(fj_worker->join());
+            fj_worker.reset();
         }
         if (o.cliques) {
             Timed t(*this, "cliques");
@@ -1027,32 +1039,52 @@ private:
         return true;
     }
 
-    void feasibility_jump(const std::vector<double>* x0, unsigned long long seed, double obj_weight) {
-        const MipModel& P = P_;
-        if (opt_.fj_engine == 1) {
-            // once, from the incumbent or the bounds (HiGHS: before the root LP)
-            if (fj_jump_ran_) return;
-            fj_jump_ran_ = true;
-            std::vector<double> y;
-            const auto dl = phase(0.1);
+    // HiGHS's feasibility jump (fj_jump.hpp), once, from the incumbent or
+    // the bounds: a task over copies of its inputs (it may run on a worker)
+    struct FjOut {
+        bool got = false;
+        std::vector<double> y;
+        double seconds = 0.0;
+    };
+    std::unique_ptr<Worker<FjOut>> start_fj_jump(unsigned long long seed) {
+        fj_jump_ran_ = true;
+        // a relative budget: the worker's meter starts at 0
+        const Budget dl(phase(0.1).deadline, work_share(0.1));
+        auto lb = std::make_shared<std::vector<double>>(root_lb_), ub = std::make_shared<std::vector<double>>(root_ub_);
+        auto inc = have_inc_ ? std::make_shared<std::vector<double>>(inc_) : nullptr;
+        const MipModel* Pp = &P_;   // not changed while the root LP solves
+        const int restarts = std::max(1, opt_.fj_restarts);
+        const double tol = opt_.feas_tol;
+        auto task = [=]() {
+            const MipModel& P = *Pp;
+            FjOut out;
             const auto t0 = Clock::now();
             // restarts with new seeds while nothing feasible is found (one run
             // succeeds for 1-2 of 8 seeds on ns1116954, HiGHS's included)
-            bool got = false;
-            for (int t = 0; t < std::max(1, opt_.fj_restarts) && !got && !dl.over(); ++t) {
-                got = fjump::run_feasibility_jump(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
-                                                  P.row_hi.data(), root_lb_.data(), root_ub_.data(), P.integer.data(),
-                                                  P.c.data(), have_inc_ ? inc_.data() : nullptr, opt_.feas_tol, dl, y,
-                                                  (int)seed + 7919 * t);
-                if (got && !P.feasible(y.data(), 1e-6, 1e-6)) got = false;
-                if (have_inc_) break;   // from the incumbent: one run
+            for (int t = 0; t < restarts && !out.got && !dl.over(); ++t) {
+                out.got = fjump::run_feasibility_jump(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
+                                                      P.row_hi.data(), lb->data(), ub->data(), P.integer.data(), P.c.data(),
+                                                      inc ? inc->data() : nullptr, tol, dl, out.y, (int)seed + 7919 * t);
+                if (out.got && !P.feasible(out.y.data(), 1e-6, 1e-6)) out.got = false;
+                if (inc) break;   // from the incumbent: one run
             }
-            stats_.ints["fj_runs"] += 1;
-            if (std::getenv("FEDMIP_HEUR_TRACE"))
-                std::fprintf(stderr, "fj_jump found %d feasible %d (%.2fs)\n", (int)got,
-                             got ? (int)P.feasible(y.data(), 1e-6, 1e-6) : 0,
-                             std::chrono::duration<double>(Clock::now() - t0).count());
-            if (got && P.feasible(y.data(), 1e-6, 1e-6)) try_solution(y, "feasibility_jump");
+            out.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+            return out;
+        };
+        return std::make_unique<Worker<FjOut>>(task, opt_.threads >= 2);
+    }
+    void finish_fj_jump(FjOut r) {
+        stats_.ints["fj_runs"] += 1;
+        if (std::getenv("FEDMIP_HEUR_TRACE"))
+            std::fprintf(stderr, "fj_jump found %d (%.2fs)\n", (int)r.got, r.seconds);
+        if (r.got) try_solution(r.y, "feasibility_jump");
+    }
+
+    void feasibility_jump(const std::vector<double>* x0, unsigned long long seed, double obj_weight) {
+        const MipModel& P = P_;
+        if (opt_.fj_engine == 1) {
+            if (fj_jump_ran_) return;
+            finish_fj_jump(start_fj_jump(seed)->join());
             return;
         }
         const long long work = std::min(opt_.fj_work, 100LL * std::max(1, P.nnz()));
@@ -1175,6 +1207,7 @@ private:
     // rounding and dives offered as incumbents, and the back arc's lower
     // bound raised to the bound's count
     double arcflow_root() {
+        if (past_deadline()) return -INFINITY;
         // on the original model: presolve's substitutions (fixed flows into
         // row sides, the back arc's cost spread over the source's arcs) hide
         // the structure; points go down by restrict_
@@ -1683,6 +1716,7 @@ private:
 
     // -------------------------------------------------- root heuristics
     void root_heuristics(double root_obj) {
+        if (past_deadline()) return;
         const MipModel& P = P_;
         LpRelaxation& lp = *lp_;
         const SolverOptions& o = opt_;
@@ -1816,6 +1850,9 @@ private:
     // in P's columns
     bool sub_mip(const std::vector<double>& lb, const std::vector<double>& ub, const SolverOptions& so,
                  std::vector<double>& y) {
+        // a sub-MIP's presolve cannot stop midway (neos-3402454-bohle: 2.9 M
+        // rows, a RENS started at the limit ran 7 s past it)
+        if (past_deadline()) return false;
         MipModel Q = P_;
         Q.lb = lb, Q.ub = ub;
         SolverCallbacks scb;
@@ -1997,7 +2034,7 @@ private:
         }
         if (have_rc_) tree.set_root_duals(rc_, fixed_before_rc_);
         if (root_basis_ && opt_.tree_root_basis) tree.set_root_basis(root_basis_);
-        if (opt_.symmetry && !opt_.sub_mip) {
+        if (opt_.symmetry && !opt_.sub_mip && !past_deadline()) {
             Timed t(*this, "symmetry");
             // (a restart's cut rows left out: valid inequalities, built from an
             // LP point, they break symmetries the problem has)

@@ -110,7 +110,7 @@ struct PresolveStats {
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
     X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds)            \
-    X(double, max_ratio) X(double, work_rate)
+    X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
     int max_rounds = 200;   // rounds are cheap; doubletons chain over many (physiciansched6-2: 52)
@@ -168,6 +168,7 @@ struct PresolveOptions {
     // (work.hpp: entry visits, deterministic); max_seconds also holds on the
     // clock at 4x (work the counts miss)
     double work_rate = 4e8;
+    double hard_seconds = 1e30;   // the solve's limit: no new round or probe past it, on the clock
 };
 
 inline bool set_option(PresolveOptions& o, const std::string& name, double v) {
@@ -1714,8 +1715,8 @@ private:
     double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 4e8); }
     // past max_seconds of work, or of 4x the time (work the counts miss)
     bool over_max_seconds() const {
-        return wsecs(work_now() - w_start_) > o_.max_seconds ||
-               std::chrono::duration<double>(Clock::now() - t_start_).count() > 4.0 * o_.max_seconds;
+        const double el = std::chrono::duration<double>(Clock::now() - t_start_).count();
+        return wsecs(work_now() - w_start_) > o_.max_seconds || el > 4.0 * o_.max_seconds || el > o_.hard_seconds;
     }
 
     // ---------------------------------------------------- clique merging

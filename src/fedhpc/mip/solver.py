@@ -52,6 +52,9 @@ class MipOptions:
     work_limit: float = 0.0
     work_rate: float = 4e8
     work_wall_factor: float = 4.0
+    # threads: tasks on workers (C++ Worker), joined at fixed points; the
+    # result depends on the count, never on the scheduling
+    threads: int = 1
     node_limit: int = 10**9
     gap_rel: float = 1e-4
     gap_abs: float = 1e-6
