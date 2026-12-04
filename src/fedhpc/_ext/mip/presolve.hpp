@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -160,6 +160,9 @@ struct PresolveOptions {
     double aggregate_seconds = 2.0;
     // the whole presolve's time: no new round past it (the solver gives 10 % of its limit)
     double max_seconds = 1e30;
+    // past max_seconds: the cheap rounds to a fixpoint, and an enumeration that
+    // reduced keeps its budget (run()); false: max_seconds ends the presolve
+    bool wind_down = true;
     int enum_max_rows = 20000, enum_max_fails = 50;   // rows tried per call; consecutive rows finding nothing
     long long enum_budget = 2000000000;   // propagator entry visits per call
     double enum_seconds = 10.0;         // enumeration time over all calls (ex9 needs 4.4 s; the solver caps it at 15 % of its limit)
@@ -220,12 +223,55 @@ public:
         bool probe_more = true, merged_once = false, dominated_once = false;
         int general_dom_calls = 0;
         int enum_calls = 0;
+        // past max_seconds of work the presolve winds down: no new expensive
+        // pass (aggregation, probing, dominated columns, clique merging), but
+        // the cheap rounds go on until nothing changes, so what the last
+        // expensive pass found is used (ex10 at 60 s: the cap fell right after
+        // an enumeration that had fixed 3.7 k columns, before the rounds that
+        // propagate them; 62.9 k rows left, HiGHS presolves it to 3). An
+        // enumeration whose last call reduced keeps its own budget
+        // (enum_seconds; HiGHS's has none): ex10's second call takes the model
+        // from 12 k columns to 284. Winding down, a round that removed at most
+        // 0.01 % of the rows and of the columns has settled the cheap passes
+        // (HiGHS's fastPresolveLoop rule): the enumeration's turn, else the end.
+        bool wind_down = false, enum_paid = true;
+        long long prev_rows = -1, prev_cols = -1;
         std::string status = "reduced";
         for (int rnd = 0; rnd < o_.max_rounds && status == "reduced"; ++rnd) {
-            if (rnd > 0 && over_max_seconds()) break;
+            if (rnd > 0 && over_wall_cap()) break;
+            if (rnd > 0 && over_max_seconds()) {
+                if (!o_.wind_down) break;
+                wind_down = true;
+            }
             st_.rounds = rnd + 1;
             bool changed = false;
             build_cur();
+            {
+                long long rows = 0, cols = 0, nz = 0;
+                for (int i = 0; i < m_; ++i)
+                    if (row_alive_[i]) ++rows, nz += (long long)cur_[i].size();
+                for (int j = 0; j < n_; ++j) cols += col_alive_[j];
+                if (std::getenv("FEDMIP_PRESOLVE_ROUNDS"))
+                    std::fprintf(stderr, "presolve round %d: %lld rows %lld cols %lld nz, work %.2f s, wall %.2f s%s\n", rnd, rows, cols,
+                                 nz, wsecs(work_now() - w_start_), std::chrono::duration<double>(Clock::now() - t_start_).count(),
+                                 wind_down ? " (winding down)" : "");
+                const bool settled = wind_down && prev_rows >= 0 && 1e4 * (double)(prev_rows - rows) <= (double)prev_rows &&
+                                     1e4 * (double)(prev_cols - cols) <= (double)prev_cols;
+                prev_rows = rows, prev_cols = cols;
+                if (settled) {
+                    if (!(o_.enumerate && enum_calls < 3 && enum_paid)) break;
+                    ++enum_calls;
+                    const long long r = enumerate_rows();
+                    enum_paid = r > 0;
+                    if (r < 0) {
+                        status = "infeasible";
+                        break;
+                    }
+                    if (r == 0) break;
+                    st_.rounds = rnd + 1;
+                    continue;
+                }
+            }
             {   // a round's passes over the rows (singletons, doubletons, parallel rows, ...): an estimate
                 long long nz = 0;
                 for (int i = 0; i < m_; ++i)
@@ -470,7 +516,7 @@ public:
             }
             // --- 9b. implied-free continuous columns in a few rows,
             //         substituted out through an equality (aggregation)
-            if (o_.aggregate && !changed && wsecs(agg_work_) < o_.aggregate_seconds) {
+            if (o_.aggregate && !changed && !wind_down && wsecs(agg_work_) < o_.aggregate_seconds) {
                 long long nz = 0;
                 for (int i = 0; i < m_; ++i)
                     if (row_alive_[i]) nz += (long long)cur_[i].size();
@@ -485,9 +531,10 @@ public:
             }
             // --- 10b. enumeration of short binary rows (a few calls, each
             //          after the rest has settled)
-            if (o_.enumerate && !changed && enum_calls < 3) {
+            if (o_.enumerate && !changed && enum_calls < 3 && (!wind_down || enum_paid)) {
                 ++enum_calls;
                 const long long r = enumerate_rows();
+                enum_paid = r > 0;
                 if (r < 0) {
                     status = "infeasible";
                     break;
@@ -495,7 +542,7 @@ public:
                 if (r) changed = true;
             }
             // --- 10. probing on binaries, once the rest is done
-            if (o_.probing && !changed && probe_more && probe_calls < std::max(1, o_.probe_max_calls)) {
+            if (o_.probing && !changed && !wind_down && probe_more && probe_calls < std::max(1, o_.probe_max_calls)) {
                 ++probe_calls;
                 const long long fixed0 = st_.probe_fixed;
                 const long long r = probe();
@@ -510,20 +557,20 @@ public:
                 if (r) changed = true;
             }
             // --- 10d. dominated binary columns, once the rest has settled
-            if (o_.dominated_cols && !changed && !dominated_once) {
+            if (o_.dominated_cols && !changed && !wind_down && !dominated_once) {
                 dominated_once = true;
                 const long long k = dominated_columns();
                 if (k) st_.dominated_cols += k, changed = true;
             }
             // --- 10e. dominated columns in general (a few calls: each fixing
             //          makes rows shorter, and doubletons follow)
-            if (o_.dominated_general && !changed && general_dom_calls < 3) {
+            if (o_.dominated_general && !changed && !wind_down && general_dom_calls < 3) {
                 ++general_dom_calls;
                 const long long k = dominated_columns_general();
                 if (k) st_.dominated_general += k, changed = true;
             }
             // --- 10c. clique merging, once, after probing (HiGHS: finaliseProbing)
-            if (o_.clique_merge && !changed && probe_calls > 0 && !merged_once) {
+            if (o_.clique_merge && !changed && !wind_down && probe_calls > 0 && !merged_once) {
                 merged_once = true;
                 const long long r = clique_merge();
                 if (r < 0) {
@@ -1721,9 +1768,11 @@ private:
     // work units as seconds at the nominal rate: the budgets' deterministic clock
     double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 4e8); }
     // past max_seconds of work, or of 4x the time (work the counts miss)
-    bool over_max_seconds() const {
+    bool over_max_seconds() const { return wsecs(work_now() - w_start_) > o_.max_seconds || over_wall_cap(); }
+    // the wall safety net: 4x max_seconds of time, or hard_seconds
+    bool over_wall_cap() const {
         const double el = std::chrono::duration<double>(Clock::now() - t_start_).count();
-        return wsecs(work_now() - w_start_) > o_.max_seconds || el > 4.0 * o_.max_seconds || el > o_.hard_seconds;
+        return el > 4.0 * o_.max_seconds || el > o_.hard_seconds;
     }
 
     // ---------------------------------------------------- clique merging
