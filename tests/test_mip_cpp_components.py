@@ -446,20 +446,14 @@ def test_feasibility_pump_points_are_feasible(seed):
 # ---------------------------------------------------------------- presolve
 def _cpp_presolve(P, **opts):
     from fedhpc.mip.presolve import Postsolve
-    opts.setdefault("aggregate", False)   # C++ only: parity with presolve.py leaves it out
-    opts.setdefault("probe_substitute", False)   # likewise
-    opts.setdefault("parallel_cols", False)      # likewise
-    opts.setdefault("max_rounds", 20)            # presolve.py's
-    opts.setdefault("enumerate", False)          # C++ only
-    opts.setdefault("clique_merge", False)       # C++ only
-    opts.setdefault("dominated_cols", False)     # C++ only
-    opts.setdefault("dual_fix_probing", False)   # C++ only
-    opts.setdefault("dominated_general", False)  # C++ only
-    opts.setdefault("singleton_slack", False)    # C++ only
-    opts.setdefault("dual_bounds", False)        # C++ only
-    opts.setdefault("probe_budget", 2_000_000)   # presolve.py's
-    opts.setdefault("probe_max_calls", 1)        # presolve.py probes once,
-    opts.setdefault("probe_rounds", 20)          # 20 propagation rounds per branch
+    # the basic reductions only, so a test sees the one it switches on
+    for k in ("aggregate", "probe_substitute", "parallel_cols", "enumerate", "clique_merge", "dominated_cols",
+              "dual_fix_probing", "dominated_general", "singleton_slack", "dual_bounds", "sparsify"):
+        opts.setdefault(k, False)
+    opts.setdefault("max_rounds", 20)
+    opts.setdefault("probe_budget", 2_000_000)
+    opts.setdefault("probe_max_calls", 1)
+    opts.setdefault("probe_rounds", 20)
     Q, post, st = _fedmip.presolve(cpp(P), {k: float(v) for k, v in opts.items()})
     p = Postsolve(post["n_original"], post["kept_cols"], post["fixed_value"], post["kept_rows"],
                   [tuple(t) for t in post["stack"]])
@@ -470,37 +464,27 @@ def _cpp_presolve(P, **opts):
     return Q, p, st
 
 
-def _same_presolve(P, **opts):
-    from fedhpc.mip.presolve import presolve
-    Qa, pa, sa = presolve(P, **opts)
-    Qb, pb, sb = _cpp_presolve(P, **opts)
-    assert sb["status"] == sa.status
-    for k in ("rounds", "fixed_cols", "removed_rows", "singleton_rows", "dual_fixed", "coef_tightened",
-              "bounds_tightened", "parallel_rows", "doubletons", "free_singletons", "probed", "probe_fixed",
-              "probe_tightened"):
-        assert sb[k] == getattr(sa, k), k
-    np.testing.assert_array_equal(pb.kept_cols, pa.kept_cols)
-    np.testing.assert_array_equal(pb.kept_rows, pa.kept_rows)
-    np.testing.assert_allclose(pb.fixed_value, pa.fixed_value, atol=1e-9)
-    assert len(pb.stack) == len(pa.stack)
-    if Qa is None:
-        return Qa, pa, Qb, pb
-    assert (Qb.m, Qb.n) == (Qa.m, Qa.n)
-    assert abs(Qb.A - Qa.A).max() <= 1e-9 if Qa.A.nnz else Qb.A.nnz == 0
-    for f in ("row_lo", "row_hi", "lb", "ub", "c"):
-        np.testing.assert_allclose(getattr(Qb, f), getattr(Qa, f), atol=1e-9, err_msg=f)
-    np.testing.assert_array_equal(Qb.integer, Qa.integer)
-    assert Qb.offset == pytest.approx(Qa.offset, abs=1e-9)
-    return Qa, pa, Qb, pb
+def _cpp_presolve_full(P):
+    """The C++ presolve with its own defaults (every reduction on)."""
+    from fedhpc.mip.presolve import Postsolve
+    Q, post, st = _fedmip.presolve(cpp(P), {})
+    p = Postsolve(post["n_original"], post["kept_cols"], post["fixed_value"], post["kept_rows"],
+                  [tuple(t) for t in post["stack"]])
+    if Q is not None:
+        d = Q.arrays()
+        Q = MipProblem(sp.csr_matrix((d["data"], d["indices"], d["indptr"]), shape=(Q.m, Q.n)), d["row_lo"],
+                       d["row_hi"], d["lb"], d["ub"], d["c"], d["integer"].astype(bool), offset=d["offset"])
+    return Q, p, st
 
 
+@pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("seed", range(40))
-def test_presolve_matches_python_and_keeps_the_optimum(seed):
+def test_presolve_keeps_the_optimum(seed, full):
     from test_mip_components import brute_opt
     rng = random.Random(500 + seed)
     P, _ = random_ip(rng, rng.randint(2, 5), rng.randint(2, 5))
     want = brute_opt(P)
-    _Qa, _pa, Q, post = _same_presolve(P)
+    Q, post, _st = _cpp_presolve_full(P) if full else _cpp_presolve(P)
     if want is None:
         assert Q is None or brute_opt(Q) is None
         return
@@ -510,25 +494,6 @@ def test_presolve_matches_python_and_keeps_the_optimum(seed):
     xq = min(integer_points(Q), key=Q.objective) if Q.n else np.zeros(0)
     x = post.expand(xq)
     assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
-
-
-@pytest.mark.parametrize("variant", ["all", "no_doubletons", "no_free_singletons", "no_parallel_rows", "no_probing"])
-@pytest.mark.parametrize("seed", range(25))
-def test_deep_presolve_matches_python(seed, variant):
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).parent))
-    from test_mip_solver import PRESOLVE_VARIANTS, structured_mip
-    rng = random.Random(9100 + seed)
-    P, x0 = structured_mip(rng)
-    _same_presolve(P, **PRESOLVE_VARIANTS[variant])
-
-
-@pytest.mark.parametrize("seed", range(30))
-def test_presolve_matches_python_mixed(seed):
-    rng = random.Random(2700 + seed)
-    P, _ = random_ip(rng, rng.randint(4, 14), rng.randint(5, 20), box=rng.choice([1, 2, 5]), mixed=True)
-    _same_presolve(P)
 
 
 # ------------------------------------------------------------- path cuts

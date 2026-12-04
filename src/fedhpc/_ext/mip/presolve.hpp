@@ -31,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <map>
 #include <vector>
 
 #include "model.hpp"
@@ -96,7 +97,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -109,7 +110,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -141,6 +142,10 @@ struct PresolveOptions {
     // needs no more than its rows ask for); see dual bounds in presolve()
     bool dual_bounds = true;
     bool parallel_cols = true;          // identical columns of equal cost merged
+    // HiGHS's sparsify: multiples of equations added to rows they cancel
+    // nonzeros of (sparsify()); before probing and after each probing call
+    bool sparsify = true;
+    double sparsify_seconds = 1.0;      // its work over all calls
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
     // clique merging; ns1116954: 5875 rows dropped, FJ finds the zero-cost point)
@@ -221,7 +226,7 @@ public:
         const auto t0 = Clock::now();
         t_start_ = t0, w_start_ = work_now();
         int probe_calls = 0;
-        bool probe_more = true, merged_once = false, dominated_once = false;
+        bool probe_more = true, merged_once = false, dominated_once = false, try_sparsify = true;
         int general_dom_calls = 0;
         int enum_calls = 0;
         // past max_seconds of work the presolve winds down: no new expensive
@@ -542,6 +547,13 @@ public:
                 }
                 if (r) changed = true;
             }
+            // --- 10a. sparsify: once the rest has settled, again after a
+            //          probing call (HiGHS)
+            if (o_.sparsify && !changed && !wind_down && try_sparsify && wsecs(sparsify_work_) < o_.sparsify_seconds) {
+                try_sparsify = false;
+                const long long k = sparsify();
+                if (k) changed = true;
+            }
             // --- 10. probing on binaries, once the rest is done
             if (o_.probing && !changed && !wind_down && probe_more && probe_calls < std::max(1, o_.probe_max_calls)) {
                 ++probe_calls;
@@ -551,6 +563,7 @@ public:
                 // substituted (radiationm18-12-05: 1499 vs 453 substituted) left
                 // the heuristics without a solution there and on icir97_tension
                 probe_more = st_.probe_fixed > fixed0;
+                try_sparsify = true;
                 if (r < 0) {
                     status = "infeasible";
                     break;
@@ -599,6 +612,7 @@ private:
     double offset_;
     std::vector<Postsolve::Sub> stack_;
     long long enum_work_ = 0;   // enumeration's work so far
+    long long sparsify_work_ = 0;   // sparsify()'s work so far
     // probing's binary conflicts, as clique literal pairs over the original
     // columns (2 j: x_j, 2 j + 1: 1 - x_j), for clique_merge
     std::vector<std::pair<int, int>> probe_edges_;
@@ -796,6 +810,160 @@ private:
             for (size_t t = 0; t < s.cols.size(); ++t) c2[s.cols[t]] += c_[s.j] * s.coef[t];
         }
         c_.swap(c2);
+    }
+
+    // HiGHS's sparsify (HPresolveSparsify.cpp): for each equation e
+    // (shortest first), the rows holding its sparsest column (or, when that
+    // column is continuous or binary, all its columns but the sparsest one)
+    // get e times the scale that cancels the most of their entries, when it
+    // cancels more than it fills in: at most one fill (none when a
+    // continuous e meets a row with integers, never a general integer), a
+    // scale of at most 1e3, no scale that leaves a near-cancelled entry. The
+    // feasible set is the same (only multiples of equations added), so the
+    // postsolve has nothing to undo. Rows changed here are not used again
+    // within the call (the column lists are the call's start's).
+    // Returns the nonzeros removed.
+    long long sparsify() {
+        const long long w0 = work_now();
+        std::vector<std::vector<Entry>> colrows(n_);
+        std::vector<int> rowint(m_, 0);
+        std::vector<std::pair<int, int>> eqs;
+        long long work = 0;
+        for (int i = 0; i < m_; ++i) {
+            if (!row_alive_[i]) continue;
+            for (const Entry& e : cur_[i]) colrows[e.first].push_back({i, e.second}), rowint[i] += int_[e.first] ? 1 : 0;
+            work += (long long)cur_[i].size();
+            if (cur_[i].size() >= 2 && row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i])) eqs.push_back({(int)cur_[i].size(), i});
+        }
+        std::sort(eqs.begin(), eqs.end());
+        const double min_nz = std::sqrt(1e-6), small = 1e-9;
+        std::vector<char> touched(m_, 0);
+        auto find = [&](int r, int j) -> const double* {
+            const Row& row = cur_[r];
+            auto it = std::lower_bound(row.begin(), row.end(), j, [](const Entry& a, int c) { return a.first < c; });
+            return it != row.end() && it->first == j ? &it->second : nullptr;
+        };
+        std::map<double, int> scales;
+        // the scale cancelling the most of row cand's entries against e's;
+        // misses: e's columns cand lacks (fill), -1: none acceptable
+        auto best_scale = [&](int e, int cand, int skip_col, double skip_val, int max_miss, int& misses) -> std::pair<double, int> {
+            scales.clear();
+            misses = 0;
+            for (const Entry& ne : cur_[e]) {
+                double cv;
+                if (ne.first == skip_col) cv = skip_val;
+                else {
+                    const double* p = find(cand, ne.first);
+                    ++work;
+                    if (!p) {
+                        if (int_[ne.first] && ub_[ne.first] - lb_[ne.first] > 1.5) return {0.0, -1};   // no general-integer fill
+                        if (++misses > max_miss) return {0.0, -1};
+                        continue;
+                    }
+                    cv = *p;
+                }
+                const double s = -cv / ne.second;
+                if (std::fabs(s) > 1e3) continue;
+                const double stol = min_nz / std::fabs(ne.second);
+                auto it = scales.lower_bound(s - stol);
+                if (it != scales.end() && std::fabs(it->first - s) <= stol) {
+                    if (it->second == -1) continue;
+                    if (std::fabs(it->first * ne.second + cv) <= small) it->second += 1;
+                    else it->second = -1;
+                } else {
+                    scales.emplace(s, 1);
+                }
+            }
+            double scale = 0.0;
+            int ncancel = 0;
+            for (const auto& s : scales) {
+                if (s.second <= misses) continue;
+                if (s.second > ncancel || (s.second == ncancel && std::fabs(s.first) < std::fabs(scale))) scale = s.first, ncancel = s.second;
+            }
+            return {scale, ncancel};
+        };
+        long long removed = 0, rows = 0;
+        std::vector<std::pair<int, double>> adds;
+        std::vector<double> acc(n_, 0.0);
+        std::vector<char> mark(n_, 0);
+        std::vector<int> cols;
+        for (const auto& eq : eqs) {
+            if (wsecs(sparsify_work_ + work) >= o_.sparsify_seconds) break;
+            const int e = eq.second;
+            if (!row_alive_[e] || touched[e]) continue;
+            int c1 = -1, c2 = -1;
+            size_t l1 = SIZE_MAX, l2 = SIZE_MAX;
+            for (const Entry& ne : cur_[e]) {
+                const size_t l = colrows[ne.first].size();
+                if (l < l1) c2 = c1, l2 = l1, c1 = ne.first, l1 = l;
+                else if (l < l2) c2 = ne.first, l2 = l;
+            }
+            if (c1 < 0 || c2 < 0) continue;
+            adds.clear();
+            for (const Entry& cr : colrows[c1]) {
+                const int cand = cr.first;
+                if (cand == e || touched[cand] || !row_alive_[cand]) continue;
+                const int max_miss = rowint[e] == 0 && rowint[cand] != 0 ? 0 : 1;
+                int misses = 0;
+                const auto bs = best_scale(e, cand, c1, cr.second, max_miss, misses);
+                if (bs.second > misses) adds.push_back({cand, bs.first});
+            }
+            if (!int_[c1] || ub_[c1] - lb_[c1] < 1.5) {
+                for (const Entry& cr : colrows[c2]) {
+                    const int cand = cr.first;
+                    if (cand == e || touched[cand] || !row_alive_[cand]) continue;
+                    if (rowint[e] == 0 && rowint[cand] != 0) continue;
+                    ++work;
+                    if (find(cand, c1)) continue;   // done above
+                    int misses = 0;
+                    const auto bs = best_scale(e, cand, c2, cr.second, 0, misses);
+                    if (bs.second > 1) adds.push_back({cand, bs.first});
+                }
+            }
+            if (adds.empty()) continue;
+            const double b = row_hi_[e];
+            for (const auto& a : adds) {
+                const int r = a.first;
+                const double s = a.second;
+                for (const Entry& x : cur_[r]) mark[x.first] = 1, acc[x.first] = x.second, cols.push_back(x.first);
+                for (const Entry& x : cur_[e]) {
+                    if (!mark[x.first]) mark[x.first] = 1, acc[x.first] = 0.0, cols.push_back(x.first);
+                    acc[x.first] += s * x.second;
+                }
+                std::sort(cols.begin(), cols.end());
+                Row nr;
+                for (int j : cols) {
+                    if (std::fabs(acc[j]) > small) nr.push_back({j, acc[j]});
+                    mark[j] = 0, acc[j] = 0.0;
+                }
+                work += 2 * (long long)cols.size();
+                cols.clear();
+                removed += (long long)cur_[r].size() - (long long)nr.size();
+                // the row's dead columns' entries (fixed: in its bounds already) kept
+                Row full;
+                {
+                    size_t p = 0;
+                    for (const Entry& x : R_[r]) {
+                        if (col_alive_[x.first]) continue;
+                        while (p < nr.size() && nr[p].first < x.first) full.push_back(nr[p++]);
+                        full.push_back(x);
+                    }
+                    while (p < nr.size()) full.push_back(nr[p++]);
+                }
+                R_[r].swap(full);
+                cur_[r].swap(nr);
+                if (std::isfinite(row_lo_[r])) row_lo_[r] += s * b;
+                if (std::isfinite(row_hi_[r])) row_hi_[r] += s * b;
+                touched[r] = 1;
+                ++rows;
+            }
+        }
+        sparsify_work_ += work;
+        add_work(std::max(0LL, work - (work_now() - w0)));
+        st_.sparsify_rows += rows, st_.sparsify_nz += removed;
+        if (std::getenv("FEDMIP_PRESOLVE_ROUNDS"))
+            std::fprintf(stderr, "sparsify: %lld rows changed, %lld nonzeros removed\n", rows, removed);
+        return removed > 0 ? removed : 0;
     }
 
     long long doubletons() {
