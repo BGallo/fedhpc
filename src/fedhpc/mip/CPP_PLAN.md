@@ -989,3 +989,19 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   lifted (`cuts_per_round=1000`): 37 vs 38 solved (+neos-3381206-awhea, ns1116954; -neos-1445765,
   physiciansched6-2, piperout-08), better obj 54:51. Also a wash: selection count/score is not the lever.
   No wrong answers.
+
+### Root LPs HiGHS finishes and we don't (2026-12-04)
+
+HiGHS dual, presolve off, on our presolved roots: ex10 31.6 s / 24 k pivots, ns1116954 4.3 s / 4.5 k,
+snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
+- snp-02-004-104: the crash's singleton structurals left columns with one infinite bound dual
+  infeasible and unflippable, so the dual was skipped and the primal ran (78 s). 7407003 re-crashes to
+  the slack basis: 17 s / 80 k dual pivots. buildingenergy and ps62_orig are unflippable from the
+  slack basis too: a dual phase 1 (HiGHS boxes the infinite bounds) would be next for them.
+- ns1116954: no numerical trouble with mode 2, but 3.6 ms a pivot (HiGHS ~1 ms) with FTRAN 26 of 40 s
+  (alpha 39 k, tau 46 k nonzeros of 126 k rows), and > 16 k pivots without finishing vs HiGHS 4.5 k.
+- ex10: ~1000 refactors in 40 s, from the FT update's growth guard (multiplier > 1e4); the
+  diagonal check (1e-9) and the row/column pivot check are not it. HiGHS has no growth guard (only its
+  1e-7 row/column check). Without the guard: 107 refactors but 21 taboo pivots and 9 basis repairs,
+  stuck at 96 (optimum 100); guard at 1e8 similar, at 1e6 worse. Not adopted: needs Markowitz-threshold
+  escalation (HiGHS raises it on trouble) rather than a different guard.
