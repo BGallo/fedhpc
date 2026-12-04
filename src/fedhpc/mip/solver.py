@@ -63,6 +63,8 @@ class MipOptions:
     presolve: bool = True
     presolve_options: dict = field(default_factory=dict)   # presolve()'s switches (doubletons=False, ...)
     cut_rounds: int = 200
+    sub_work_stop: bool = True            # a sub-MIP's (RENS, RINS) tree stops at its work budget, not only the wall clock
+    node_lp_cold: bool = True             # a warm node LP past 3x the cold root LP's pivots goes on cold (as cut re-solves)
     cuts_per_round: int = 50
     gomory: bool = False                     # GMI; tableau_cuts (HiGHS) replaces it
     covers: bool = True

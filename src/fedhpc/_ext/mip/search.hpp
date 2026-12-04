@@ -52,7 +52,7 @@ namespace fedmip {
 // SearchOptions' fields, for option dictionaries: X(type, name)
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
-    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor)                              \
+    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap)                              \
     X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
@@ -70,6 +70,8 @@ struct SearchOptions {
     // the solve's work limit (work.hpp; the thread's meter counts the whole
     // solve's work), its nominal rate and the phases' wall safety factor
     double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
+    bool stop_at_work_limit = false;   // the tree stops at work_limit (sub-MIPs: their budget)
+    long long node_cold_cap = 0;       // a warm node LP past this many pivots goes on cold (0: never)
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
@@ -164,6 +166,7 @@ struct SearchStats {
     long long strong_iterations = 0, dive_iterations = 0, lp_failures = 0;
     long long lp_cutoffs = 0;   // node LPs the dual stopped at the cutoff
     long long perturb_switches = 0;   // trees whose node LPs moved to perturb_switch_mode
+    long long node_lps_cold = 0;      // warm node LPs past node_cold_cap re-solved cold
     long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
@@ -1013,6 +1016,12 @@ private:
                 status = "time_limit";
                 break;
             }
+            // a sub-MIP's budget is its work (RENS on neos-933966: 9 s of work
+            // given, 28 s taken: the tree stopped only on the wall clock)
+            if (opt_.stop_at_work_limit && opt_.work_limit > 0 && work_frac() >= 1.0) {
+                status = "time_limit";
+                break;
+            }
             poll();
             if (opt_.restart && nodes && nodes <= opt_.restart_tree_nodes && nodes % 25 == 0 && restart_due()) {
                 // new incumbents fixed enough by reduced cost: the caller
@@ -1090,6 +1099,15 @@ private:
                         st = lp().solve(0, deadline_);
                     }
                 } else {
+                    st = lp().solve(opt_.node_cold_cap, deadline_);
+                }
+                // a warm node LP past node_cold_cap pivots (3x the cold root
+                // LP's, at least 5000) goes on cold from a crash basis, as the
+                // root's cut re-solves do: a RENS sub-MIP of neos-933966 had a
+                // node of 119 k warm pivots where the same LP takes 4.3 k cold
+                if (opt_.node_cold_cap > 0 && st == LP_ITERATION_LIMIT && !past_deadline()) {
+                    ++stats_.node_lps_cold;
+                    lp().invalidate_basis();
                     st = lp().solve(0, deadline_);
                 }
                 // debugging: a node LP past FEDMIP_NODELP_PROBE pivots re-solved
