@@ -67,7 +67,7 @@ struct SearchOptions {
     double elapsed0 = 0.0;           // seconds the solve had used when the search started
     // the solve's work limit (work.hpp; the thread's meter counts the whole
     // solve's work), its nominal rate and the phases' wall safety factor
-    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
+    double work_limit = 0.0, work_rate = 3.1e8, work_wall_factor = 4.0;
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual

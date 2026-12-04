@@ -76,7 +76,7 @@ struct SolverOptions {
     // also stops at work_wall_factor x its share of the time (a safety net
     // for components whose work is underestimated). The time limit alone
     // ends the solve.
-    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
+    double work_limit = 0.0, work_rate = 3.1e8, work_wall_factor = 4.0;
     // threads for the solve (work.hpp Worker tasks; 1: all inline). The
     // result depends on the count, never on the scheduling.
     int threads = 1;
@@ -940,6 +940,7 @@ private:
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
+        if (r.stats.ints.count("lp_work")) sub_lp_work_ += r.stats.ints.at("lp_work");
         if (r.have_x) try_solution(r.x, "restart");
         const double sub_bound = std::isfinite(r.bound) ? Q.reported(r.bound) : -INFINITY;
         // infeasible under the cutoff: the incumbent is proven. Optimal: the
@@ -978,7 +979,7 @@ private:
             }
     }
     std::vector<char> drop_tail_;
-    long long sub_lp_iterations_ = 0;
+    long long sub_lp_iterations_ = 0, sub_lp_work_ = 0;
     double sub_lp_seconds_ = 0.0;
     std::vector<LpRow> root_cut_rows_;
     int cut_tail_ = 0;   // P_'s last cut_tail_ rows are cut rows (cut_rows_tail)
@@ -1867,6 +1868,7 @@ private:
         }
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
+        if (r.stats.ints.count("lp_work")) sub_lp_work_ += r.stats.ints.at("lp_work");
         if (!r.have_x) return false;
         y = std::move(r.x);
         return true;
@@ -2152,7 +2154,7 @@ private:
         }
         r.bound = P0_.reported(bound_min);
         if (r.have_x) r.gap = std::isfinite(r.bound) ? std::fabs(r.objective - r.bound) / std::max(1e-10, std::fabs(r.objective)) : INFINITY;
-        if (lp_) stats_.ints["lp_work"] = lp_->work();
+        stats_.ints["lp_work"] = (lp_ ? lp_->work() : 0) + sub_lp_work_;   // the LP work, sub-solves' included
         stats_.ints["work"] = work();
         r.nodes = stats_.ints["nodes"];
         r.seconds = elapsed();

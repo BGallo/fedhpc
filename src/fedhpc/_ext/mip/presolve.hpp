@@ -167,7 +167,7 @@ struct PresolveOptions {
     // The *_seconds budgets above are seconds at this rate of work units
     // (work.hpp: entry visits, deterministic); max_seconds also holds on the
     // clock at 4x (work the counts miss)
-    double work_rate = 4e8;
+    double work_rate = 3.1e8;
     double hard_seconds = 1e30;   // the solve's limit: no new round or probe past it, on the clock
 };
 
@@ -1712,7 +1712,7 @@ private:
     Clock::time_point t_start_ = Clock::now();   // run()'s start (max_seconds)
     long long w_start_ = 0;                      // the work then
     // work units as seconds at the nominal rate: the budgets' deterministic clock
-    double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 4e8); }
+    double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 3.1e8); }
     // past max_seconds of work, or of 4x the time (work the counts miss)
     bool over_max_seconds() const {
         const double el = std::chrono::duration<double>(Clock::now() - t_start_).count();

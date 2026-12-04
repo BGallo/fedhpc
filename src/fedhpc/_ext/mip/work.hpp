@@ -14,8 +14,10 @@
 // Work goes to the thread's current meter (tl_work), set by the solve that
 // runs on the thread (WorkScope); a nested solve (sub-MIP) adds its work to
 // the parent's when it ends. Components call add_work and need no plumbing.
-// 4e8 units per second: the geometric mean of fedlp's rate over 32 MIPLIB
-// instances on an i7-14700KF (spread x1.7).
+// 3.1e8 units per second (work_rate): the geometric mean of the whole
+// solve's rate over 60 MIPLIB instances, 6 at a time on an i7-14700KF (the
+// bench's load; median 3.5e8, spread x1.9). At 4e8 (fedlp's rate alone)
+// phases took ~27 % more time than the shares meant (MIPLIB v67).
 #pragma once
 #include <chrono>
 #include <climits>
