@@ -956,3 +956,32 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   hypothyroid-k1 / piperout-27 now lose (cuts that used to be dropped slow them). air05 borderline.
 - Next: clique-table propagation inside probing; our probing's tightenings break structure HiGHS's
   probing needs (with our probing off, HiGHS presolve on our output reaches 48874).
+
+### Wrong answers, probing implications, cut count (MIPLIB v58-v60, 2026-12-04)
+
+- Wrong "optimal" answers, all now fixed (check every bench: status optimal with an objective off
+  Gurobi's by > 1e-4 relative, or a bound above Gurobi's optimum):
+  - exp-1-500-5-5 (196fccc): an integral node LP point whose rounding broke a row dropped the node.
+    `integral_point` fixes the integers and re-solves; a failure keeps the node's bound (`lost_bound_`).
+  - irish-electricity (c96bc88): its RHS set is named `*RHS*`, and both MPS readers took any line
+    whose first token starts with '*' as a comment. Every right-hand side was dropped, so since v4 it
+    reported "optimal 0" (true ~3.72e6). A comment is now '*' in column 1 only.
+  - supportcase7 (c96bc88): the node holding the optimum produced it, but the original model refused
+    the postsolved point (2-5e-6 off rows of 1.8 k-2.7 k terms with right-hand side 0). fedlp's 1e-9
+    holds on the scaled rows, so these rows end up about 1e-6 off unscaled. `integral_point` read the
+    refusal as "no better" and dropped the node. Now `no_better` requires the point not to beat the
+    incumbent, and refused points get HiGHS's repair: fix the integers and re-solve, unscaled over the
+    presolved model, then over the original (`repair_time_share`=0.05). 743 refusals -> 3, all repaired.
+  - The reported bound is capped at the cutoff (non-integral objectives): irp and supportcase7 had
+    reported bound = incumbent while pruning at incumbent - gap.
+- Presolve `probe_implications=true`: binary implications found by probing (and their contrapositives)
+  are applied in later probe branches. Clique edges and implications come from propagation only: a
+  branch's dual fixings keep an optimal solution but are not implications (895ecb1 used them as edges).
+  physiciansched6-2: 38 -> 1052 substitutions; root LP equals HiGHS's on the same presolved model. v60:
+  38 solved vs 36 off (+mzzv42z, physiciansched6-2, piperout-27; -ns1116954), better obj 26:24.
+  `probe_after_merge` (probing again after clique merging) found nothing more on physiciansched6-2; off.
+- physiciansched6-2's remaining gap is cuts, not presolve. On our presolved model HiGHS's tableau cuts
+  alone reach the optimum, 49324 (tableau off: 48352). We generate ~1000 tableau cuts a round, add 50,
+  and the root loop runs out of time near 47487; 200/round reaches 48624 there. MIPLIB v60
+  `cuts_per_round=200`: 38 = 38 solved, better obj 33:31. A wash; 50 stays. The lead is HiGHS-like
+  adaptive selection (score cut-off, no fixed count), not a larger fixed count.

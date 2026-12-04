@@ -96,7 +96,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -133,6 +133,10 @@ struct PresolveOptions {
     // join the clique table clique merging lifts with (HiGHS: probing adds
     // them to its clique table before finaliseProbing's clique lifting)
     bool probe_cliques = true;
+    // implications learned by probing (and their contrapositives) applied in
+    // later probe branches (HiGHS probes on its clique table)
+    bool probe_implications = true;
+    bool probe_after_merge = false;   // physiciansched6-2: nothing more
     bool parallel_cols = true;          // identical columns of equal cost merged
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
@@ -443,6 +447,8 @@ public:
                     break;
                 }
                 if (r) changed = true;
+                // probing once more on the lifted rows (HiGHS probes on its merged clique table)
+                if (r && o_.probe_after_merge) probe_more = true;
             }
             if (!changed) break;
         }
@@ -1058,6 +1064,39 @@ private:
         // the budget grows with every probe that reduces something (HiGHS's
         // probing contingent): neos-787933 probed 5.6 k of its 64 k binaries
         // at the fixed budget, every one of them substitutes one out
+        // literal 2k + w: x_k = w. imp[L]: literals L forces (learned below)
+        std::vector<std::vector<int>> imp(o_.probe_implications ? 2 * (size_t)sub.n : 0);
+        long long imp_count = 0;
+        auto imp_close = [&](size_t lev) -> bool {
+            if (imp.empty() || imp_count == 0) return true;
+            size_t from = lev;
+            for (int round = 0; round < 100; ++round) {
+                fixc.clear(), fixv.clear();
+                const size_t to = prop.level();
+                for (int k : prop.changed_since(from)) {
+                    if (prop.lb()[k] != prop.ub()[k] || !sub.integer[k] || sub.lb[k] != 0.0 || sub.ub[k] != 1.0) continue;
+                    const int L = 2 * k + (prop.lb()[k] > 0.5 ? 1 : 0);
+                    work += (long long)imp[L].size();
+                    for (int t : imp[L]) {
+                        const int k2 = t >> 1;
+                        const double w = (double)(t & 1);
+                        if (prop.lb()[k2] == prop.ub()[k2]) {
+                            if (prop.lb()[k2] != w) return false;
+                            continue;
+                        }
+                        fixc.push_back(k2), fixv.push_back(w);
+                    }
+                }
+                if (fixc.empty()) return true;
+                st_.probe_imp_fixed += (long long)fixc.size();
+                if (!prop.change(fixc.data(), fixv.data(), fixv.data(), (int)fixc.size(), o_.probe_rounds)) return false;
+                work += prop.work();
+                from = to;
+            }
+            return true;
+        };
+        std::vector<int> pc0, pc1;
+        std::vector<double> pl0, pu0, pl1, pu1;
         long long budget = o_.probe_budget;
         size_t nprobe = 0;
         for (int j : order) {
@@ -1076,13 +1115,20 @@ private:
             ++st_.probed;
             const size_t lev = prop.level();
             const double zero = 0.0, one = 1.0;
+            const bool learn = o_.probe_cliques || !imp.empty();
             bool ok0 = prop.change(&j, &zero, &zero, 1, o_.probe_rounds);
             work += prop.work();
+            if (ok0) ok0 = imp_close(lev);
+            // (implications from propagation only: a branch's dual fixings
+            // keep an optimal solution, they are not implied)
+            if (ok0 && learn) snapshot(prop, lev, pc0, pl0, pu0);
             if (ok0) ok0 = branch_dual(lev);
             if (ok0) snapshot(prop, lev, c0, l0, u0);
             prop.undo(lev);
             bool ok1 = prop.change(&j, &one, &one, 1, o_.probe_rounds);
             work += prop.work();
+            if (ok1) ok1 = imp_close(lev);
+            if (ok1 && learn) snapshot(prop, lev, pc1, pl1, pu1);
             if (ok1) ok1 = branch_dual(lev);
             if (ok1) snapshot(prop, lev, c1, l1, u1);
             prop.undo(lev);
@@ -1095,19 +1141,26 @@ private:
             }
             // binary implications: x_j = v forcing binary x_k to w, as the
             // clique {x_j = v, x_k = 1 - w}
-            if (o_.probe_cliques && probe_edges_.size() < 4000000) {
+            if (learn)
                 for (int v = 0; v < 2; ++v) {
-                    const std::vector<int>& cc = v ? c1 : c0;
-                    const std::vector<double>& ll = v ? l1 : l0;
-                    const std::vector<double>& uu = v ? u1 : u0;
+                    const std::vector<int>& cc = v ? pc1 : pc0;
+                    const std::vector<double>& ll = v ? pl1 : pl0;
+                    const std::vector<double>& uu = v ? pu1 : pu0;
                     const int lj = 2 * sub.cols[j] + (v ? 0 : 1);
                     for (size_t t = 0; t < cc.size(); ++t) {
                         const int k = cc[t];
                         if (k == j || !sub.integer[k] || sub.lb[k] != 0.0 || sub.ub[k] != 1.0 || ll[t] != uu[t]) continue;
-                        probe_edges_.push_back({lj, 2 * sub.cols[k] + (ll[t] > 0.5 ? 1 : 0)});
+                        const int w = ll[t] > 0.5 ? 1 : 0;
+                        if (o_.probe_cliques && probe_edges_.size() < 4000000)
+                            probe_edges_.push_back({lj, 2 * sub.cols[k] + (w ? 1 : 0)});
+                        // x_j = v -> x_k = w, and x_k = 1 - w -> x_j = 1 - v
+                        if (!imp.empty() && imp_count < 20000000) {
+                            imp[2 * j + v].push_back(2 * k + w);
+                            imp[2 * k + (1 - w)].push_back(2 * j + (1 - v));
+                            imp_count += 2;
+                        }
                     }
                 }
-            }
             // bounds implied by both values (columns changed under both, by column)
             std::vector<int> o0(c0.size()), o1(c1.size());
             std::iota(o0.begin(), o0.end(), 0), std::iota(o1.begin(), o1.end(), 0);
