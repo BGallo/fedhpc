@@ -106,7 +106,7 @@ inline MpsData parse_mps(std::string_view text, const std::string& default_name 
             if (k > i) tok.push_back(line.substr(i, k - i));
             i = k;
         }
-        if (tok.empty() || tok[0][0] == '*') continue;
+        if (tok.empty() || line[0] == '*') continue;   // a comment has '*' in column 1 (names may start with one)
         if (!std::isspace((unsigned char)line[0])) {   // a section header
             const std::string head = upper(tok[0]);
             if (head == "NAME") {

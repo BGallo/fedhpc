@@ -65,7 +65,7 @@ namespace fedmip {
     X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
-    X(int, tree_cuts_per_round)
+    X(int, tree_cuts_per_round) X(double, repair_time_share)
 
 struct SolverOptions {
     double time_limit = 3600.0;
@@ -229,6 +229,10 @@ struct SolverOptions {
     int cut_rows_tail = 0;
     // (internal) RENS's lower-target retries; a restart of a schedule turns them off
     bool rens_retry = true;
+    // a point the original model refuses after postsolve (long rows add up
+    // the reduced point's error) gets HiGHS's repair: its integers fixed in
+    // the original model and that LP solved; within this share of the time limit
+    double repair_time_share = 0.05;
     // (internal) the problem a restart came from had a schedule structure (a
     // restart does not re-detect it): sched_dual_perturb_mode holds there too
     bool sched_hint = false;
@@ -486,6 +490,9 @@ private:
     std::shared_ptr<LpRelaxation> lp_;
     std::vector<double> inc_;
     bool have_inc_ = false;
+    // the original-space point standing for inc_ == inc_key_ (a repaired postsolve)
+    std::vector<double> inc_key_, inc_orig_;
+    double repair_seconds_ = 0.0;
     double inc_obj_ = INFINITY;
     ScheduleStructure sched_;
     bool sched_original_ = false;   // the structure was found on the original problem
@@ -589,10 +596,52 @@ private:
     // more than feas_tol once postsolve expands it (substitutions scale the
     // error: sp150x300d's incumbent was 2.4e-6 off a row): checked there
     bool feasible_in_original(const std::vector<double>& y) {
-        const std::vector<double> x0 = post_.expand(y);
+        std::vector<double> x0 = post_.expand(y);
         if (P0_.feasible(x0.data(), opt_.feas_tol, opt_.int_tol)) return true;
         ++stats_.ints["rejected_postsolve"];
+        if (repair_in_original(y, x0)) {
+            ++stats_.ints["repaired_postsolve"];
+            inc_key_ = y, inc_orig_ = std::move(x0);
+            return true;
+        }
         return false;
+    }
+    // HiGHS's repair (HighsMipSolverData::transformNewIntegerFeasibleSolution):
+    // y's integers fixed and the continuous columns re-solved, x0 becoming
+    // the point the original takes. First over the presolved model, its LP
+    // unscaled (fedlp's 1e-9 holds on the scaled rows: unscaled, long rows
+    // keep ~1e-6, what refused the polished points), then, in the time left,
+    // over the original model. supportcase7 with probing's implications: its
+    // optimum came out 2-5e-6 off rows of 1.8 k-2.7 k terms with right-hand
+    // side 0, 743 better points refused and the search ended 1e-3 short.
+    bool repair_in_original(const std::vector<double>& y, std::vector<double>& x0) {
+        if (!(opt_.repair_time_share > 0.0)) return false;
+        const auto t0 = Clock::now();
+        auto left = [&] { return opt_.repair_time_share * opt_.time_limit - repair_seconds_ - std::chrono::duration<double>(Clock::now() - t0).count(); };
+        auto fixed_lp = [&](const MipModel& M, const std::vector<double>& p, std::vector<double>& z) {
+            MipModel F = M;
+            for (int j = 0; j < F.n; ++j)
+                if (F.integer[j]) F.lb[j] = F.ub[j] = std::min(std::max(std::nearbyint(p[j]), M.lb[j]), M.ub[j]);
+            fedlp::Options lo = opt_.lp_options;
+            lo.threads = 1, lo.scale = 0;
+            LpRelaxation lp(F, lo, false);
+            if (lp.solve(0, std::min(deadline_, Clock::now() + dur(std::max(0.0, left())))) != LP_OPTIMAL) return false;
+            lp.x(z);
+            for (int j = 0; j < F.n; ++j)
+                if (F.integer[j]) z[j] = F.lb[j];
+            return true;
+        };
+        bool ok = false;
+        std::vector<double> z;
+        if (left() > 0.0 && fixed_lp(P_, y, z)) {
+            std::vector<double> e = post_.expand(z);
+            if (P0_.feasible(e.data(), opt_.feas_tol, opt_.int_tol)) x0 = std::move(e), ok = true;
+        }
+        if (!ok && left() > 0.0 && fixed_lp(P0_, x0, z) && P0_.feasible(z.data(), opt_.feas_tol, opt_.int_tol))
+            x0 = std::move(z), ok = true;
+        repair_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+        ++stats_.ints["repair_lps"];
+        return ok;
     }
     bool try_solution(const std::vector<double>& x, const char* source) {
         if ((int)x.size() != P_.n) return false;
@@ -1917,7 +1966,7 @@ private:
             stats_.ints["lp_restores_refactored"] = lp_->restores_refactored();
         }
         if (have_x && std::isfinite(inc_obj_)) {
-            r.x = post_.expand(inc_);
+            r.x = !inc_orig_.empty() && inc_ == inc_key_ ? inc_orig_ : post_.expand(inc_);
             r.objective = P0_.reported(P0_.objective(r.x.data()));
             r.have_x = true;
         }

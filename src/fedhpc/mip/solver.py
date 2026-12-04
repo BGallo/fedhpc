@@ -251,6 +251,10 @@ class MipOptions:
     tree_cut_max_depth: int = 10
     tree_cut_max_rows: int = 1000
     tree_cuts_per_round: int = 50
+    # a better point the original model refuses after postsolve: its
+    # integers fixed there and that LP solved (HiGHS's repair), within this
+    # share of the time limit (0: off)
+    repair_time_share: float = 0.05
 
 
 @dataclass

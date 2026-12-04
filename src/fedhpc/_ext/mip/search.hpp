@@ -278,7 +278,7 @@ public:
     // lost_bound_ rather than vanishing.
     void integral_point(const std::vector<double>& x, double node_obj, const std::vector<double>& lb,
                         const std::vector<double>& ub) {
-        if (try_solution(x, "node_lp") || rounding_feasible(x)) return;   // (feasible, just no better)
+        if (try_solution(x, "node_lp") || no_better(x)) return;
         std::vector<double> l(lb), u(ub);
         bool fixable = true;
         for (int j : P_.int_idx) {
@@ -293,19 +293,24 @@ public:
             if (st == LP_OPTIMAL) {
                 std::vector<double> z;
                 lp().x(z);
-                done = try_solution(z, "node_lp_polish") || rounding_feasible(z);
+                done = try_solution(z, "node_lp_polish") || no_better(z);
             }
             sync_lp(prop_, lp());
         }
         ++stats_.integral_rejected;
         if (!done) lost_bound_ = std::min(lost_bound_, node_obj);
     }
-    bool rounding_feasible(const std::vector<double>& x) const {
+    // x rounded is feasible and no better than the incumbent: nothing lost.
+    // (Feasible but better and still refused, the original model rejected
+    // its postsolved point: supportcase7's node 669 held the optimum
+    // -1132.22, postsolve's substitutions broke a row, and the node went
+    // as "feasible"; the search ended "optimal" at -1130.93.)
+    bool no_better(const std::vector<double>& x) const {
         if ((int)x.size() != P_.n) return false;
         std::vector<double> y(x);
         for (int j : P_.int_idx) y[j] = std::nearbyint(y[j]);
         for (int j = 0; j < P_.n; ++j) y[j] = std::min(std::max(y[j], P_.lb[j]), P_.ub[j]);
-        return P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol);
+        return P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol) && !(P_.objective(y.data()) < inc_obj_ - 1e-9);
     }
 
     SearchResult run(double root_obj, Callbacks cb) {
@@ -869,7 +874,7 @@ private:
                     std::fclose(fp);
                 }
         const bool dbg_on = (int)dbg_x.size() == P_.n;
-        double dbg_obj = 0.0;
+        double dbg_obj = P_.offset;   // (node LP values carry the offset)
         if (dbg_on) for (int j = 0; j < P_.n; ++j) dbg_obj += P_.c[j] * dbg_x[j];
         auto dbg_in = [&](const std::vector<double>& l, const std::vector<double>& u) {
             if (!dbg_on) return false;
@@ -1260,6 +1265,13 @@ private:
             if (status == "optimal" && !gap_closed(bound)) status = "time_limit";   // a node that could not be solved
         }
         if (std::isfinite(inc_obj_)) bound = std::min(bound, inc_obj_);
+        // nodes, reduced-cost fixings and propagation prune at cutoff(), the
+        // incumbent less the gap tolerance: what they removed is only known to
+        // lie above it (it only falls as the incumbent improves). With an
+        // integral objective the cutoff inc - 1 + 1e-6 removes nothing below
+        // inc; otherwise the bound cannot claim more (irp, supportcase7 had
+        // reported bound = incumbent, above the true optimum).
+        if (std::isfinite(inc_obj_) && !opt_.int_obj) bound = std::min(bound, cutoff());
         return {status, bound};
     }
 

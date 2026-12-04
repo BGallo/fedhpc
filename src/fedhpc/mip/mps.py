@@ -86,7 +86,7 @@ def parse_mps(lines, default_name: str = "") -> MipProblem:
 
     for raw in lines:
         line = raw.rstrip("\n")
-        if not line.strip() or line.lstrip().startswith("*"):
+        if not line.strip() or line.startswith("*"):   # a comment has '*' in column 1 (names may start with one)
             continue
         if not line[0].isspace():   # a section header
             tok = line.split()
