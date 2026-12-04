@@ -44,6 +44,8 @@
 #include "model.hpp"
 #include "propagate.hpp"
 #include "symmetry.hpp"
+#include "mps.hpp"
+#include "tableau_cuts.hpp"
 
 namespace fedmip {
 
@@ -1080,6 +1082,22 @@ private:
                     }
                 } else {
                     st = lp().solve(0, deadline_);
+                }
+                // debugging: a node LP past FEDMIP_NODELP_PROBE pivots re-solved
+                // cold (warm start or the LP itself?) and dumped (FEDMIP_NODELP_DUMP)
+                if (const char* pr = std::getenv("FEDMIP_NODELP_PROBE"); pr && lp().iterations() - i0 > std::atoll(pr)) {
+                    if (const char* dump = std::getenv("FEDMIP_NODELP_DUMP")) {
+                        MipModel D = with_cut_rows(P_, lp());
+                        D.lb = lb, D.ub = ub;
+                        D.finish();
+                        write_mps(D, dump);
+                    }
+                    const double z = lp().objective();
+                    const long long c0 = lp().iterations();
+                    lp().invalidate_basis();
+                    const int st2 = lp().solve(0, deadline_);
+                    std::fprintf(stderr, "NODELP node %lld: warm %lld pivots obj %.9g | cold st %d %lld pivots obj %.9g\n", nodes,
+                                 c0 - i0, z, st2, lp().iterations() - c0, lp().objective());
                 }
                 if (trace)
                     std::fprintf(stderr, "node %lld depth %d warm %d basis %d st %d its %lld dual %lld\n", nodes, node.depth,

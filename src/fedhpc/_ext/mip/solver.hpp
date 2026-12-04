@@ -1858,6 +1858,11 @@ private:
         if (past_deadline()) return false;
         MipModel Q = P_;
         Q.lb = lb, Q.ub = ub;
+        if (const char* dump = std::getenv("FEDMIP_DUMP_SUB")) {   // debugging: the k-th sub-MIP (FEDMIP_DUMP_SUB_K)
+            static thread_local int k = 0;
+            const char* want = std::getenv("FEDMIP_DUMP_SUB_K");
+            if (k++ == (want ? std::atoi(want) : 0)) write_mps(Q, dump);
+        }
         SolverCallbacks scb;
         scb.poll = cb_.poll;
         MipSolver sub(Q, so, scb);
