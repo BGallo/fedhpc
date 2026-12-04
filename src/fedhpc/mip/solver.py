@@ -258,6 +258,8 @@ class MipOptions:
     # pool, tree_cut_max_rows in all; node bases saved before an append get
     # the new rows' logicals basic
     tree_cut_frequency: int = 0
+    tree_cut_queue: bool = False          # HiGHS's node separation: every node from the queue, rounds while the bound rises
+    tree_cut_rounds: int = 10
     tree_cut_max_depth: int = 10
     tree_cut_max_rows: int = 1000
     tree_cuts_per_round: int = 50

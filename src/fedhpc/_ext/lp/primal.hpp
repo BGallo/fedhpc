@@ -200,6 +200,8 @@ struct Options {
     // often enough that without flips binkar10_1 spent 460 k pivots in primal
     // phase 1 (34.8 k nodes with flips against 23.3 k, timtab1 50 k against 17 k)
     int dual_flip_min_rows = -1;
+    // the primal's clean-up after the dual without bound perturbation (HiGHS)
+    bool dual_cleanup_unperturbed = true;
     // true: the sparse LU factorises right-looking with Markowitz pivoting
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
@@ -2551,6 +2553,7 @@ private:
 
     Status solve_impl() {
         bool crashed_here = false;
+        bool dual_done = false;   // the dual reached its optimum: the primal below only cleans up
         if (!basis_valid_) {
             crash();
             if (!basis_valid_) return Status::Numerical;
@@ -2588,6 +2591,7 @@ private:
             }
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
+                dual_done = s == Status::Optimal;
                 // out of budget: stop on the dual's basis. Falling through,
                 // the primal below made up to 63 phase-1 pivots before its
                 // clock check (read every 64 calls) and left a basis no longer
@@ -2611,7 +2615,13 @@ private:
             }
         }
         bool recrashed = false;
-        bool allow_perturb = true;
+        // the clean-up after the dual runs on the true bounds (HiGHS's
+        // HEkkDual switches the primal's bound perturbation off for it):
+        // perturbed, its basis took the next warm dual into 1.4 k stability
+        // refactorisations (neos-3216931-puriri's first cut round, 36 k dual
+        // pivots, a false infeasibility and 73 k primal phase-1 pivots
+        // where the re-solve takes 12 k)
+        bool allow_perturb = !(dual_done && opt.dual_cleanup_unperturbed);
         int cleanups_here = 0;
         for (int round = 0; round < 50; ++round) {
             if (infeasibility() > opt.primal_tol) {

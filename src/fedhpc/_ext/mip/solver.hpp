@@ -66,7 +66,7 @@ namespace fedmip {
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
     X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
-    X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
+    X(int, callback_frequency) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
 
 struct SolverOptions {
@@ -268,6 +268,8 @@ struct SolverOptions {
     // tree_cut_frequency nodes (0: off) at depth <= tree_cut_max_depth,
     // tree_cuts_per_round at a time, tree_cut_max_rows in all
     int tree_cut_frequency = 0, tree_cut_max_depth = 10;
+    bool tree_cut_queue = false;   // separation at every node from the queue (HiGHS; search.hpp)
+    int tree_cut_rounds = 10;
     long long tree_cut_max_rows = 1000;
     int tree_cuts_per_round = 50;
     // not numbers
@@ -566,8 +568,8 @@ private:
     bool fj_jump_ran_ = false;
     bool sched_lp_ = false;   // the LPs run with sched_dual_perturb_mode
     long long root_lp_pivots_ = 0;   // the cold root LP's pivots (cut re-solves' cap)
-    long long root_lp_work_ = -1;
-    long long rins_work_ = 0;        // RINS sub-MIPs' work so far    // the root LP's work (-1: not solved)
+    long long root_lp_work_ = -1;    // the root LP's work (-1: not solved)
+    long long rins_work_ = 0;        // RINS sub-MIPs' work so far
     CutPool pool_;                 // the root's and the tree's: a cut is added once
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
@@ -1489,6 +1491,8 @@ private:
         GomorySeparator gmi(P, par, impint);
         // the loop's budget: cut_time_share of the work (the wall safety net:
         // work_wall_factor x that share of the time)
+        // (a floor of the root LP's own work, so that puriri's first round's
+        // re-solve could finish, lost hypothyroid-k1 and mzzv42z: 2026-12-04)
         const long long budget = work_share(o.cut_time_share);
         const Budget sep_deadline(std::min(deadline_, t_cuts + dur(o.work_wall_factor * o.cut_time_share * o.time_limit)),
                                   w_cuts + budget);
@@ -1977,6 +1981,7 @@ private:
         so.iterations0 = lp_->iterations(), so.time_branch_min_spread = o.time_branch_min_spread;
         so.user_frequency = cb_.user_heuristic ? o.callback_frequency : 0;
         so.tree_cut_frequency = o.tree_cut_frequency, so.tree_cut_max_depth = o.tree_cut_max_depth;
+        so.tree_cut_queue = o.tree_cut_queue, so.tree_cut_rounds = o.tree_cut_rounds;
         so.tree_cut_max_rows = o.tree_cut_max_rows;
         so.cut_age_limit = o.cut_age_limit;
         so.tree_cut_adaptive = o.tree_cut_adaptive;
@@ -2099,7 +2104,7 @@ private:
         };
         cb.log = [this](const std::string& msg) { log(msg, true); };
         cb.poll = cb_.poll;
-        if (opt_.tree_cut_frequency > 0) cb.separate = [this](const std::vector<double>& x) { return separate_in_tree(x); };
+        if (opt_.tree_cut_frequency > 0 || opt_.tree_cut_queue) cb.separate = [this](const std::vector<double>& x) { return separate_in_tree(x); };
         cb.accept = [this](const std::vector<double>& x) { return feasible_in_original(x); };
         tree_ = &tree;
         SearchResult sr;

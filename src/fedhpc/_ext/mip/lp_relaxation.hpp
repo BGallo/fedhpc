@@ -404,6 +404,12 @@ public:
             if (sk == 0) ++wk;
             st[m + k] = sk, wv[m + k] = w;
         }
+        // a tight row gone: no repair (an arbitrary logical made nonbasic left
+        // a basis neither primal nor dual feasible: mik-250-20-75-4's nodes
+        // from the queue took 403 pivots on it, 70-100 from the current
+        // basis); the caller goes on from the current basis (HiGHS)
+        static const bool repair = std::getenv("FEDMIP_MAPPED_REPAIR") != nullptr;   // the old repair (A/B)
+        if (excess > 0 && !repair) return false;
         for (int pass = 0; pass < 2 && excess > 0; ++pass)
             for (int r = m - 1; r >= m0_ && excess > 0; --r)
                 if (st[r] == 0 && (pass == 1 || fresh[r])) st[r] = 1, --excess;

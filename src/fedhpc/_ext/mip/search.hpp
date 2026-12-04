@@ -61,7 +61,7 @@ namespace fedmip {
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) \
+    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) \
     X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, symmetry)
 
 struct SearchOptions {
@@ -110,6 +110,12 @@ struct SearchOptions {
     // nodes (0: never) at depth <= tree_cut_max_depth, until the LP holds
     // tree_cut_max_rows of them; the node LP is re-solved with them
     int tree_cut_frequency = 0;
+    // HiGHS's node separation (HighsMipSolver's separateAndStoreBasis): at
+    // every node taken from the queue (not a plunge child), rounds while
+    // the last one raised the bound by over 1 % of what the rounds have
+    // (HighsSeparation::separate), at most tree_cut_rounds
+    bool tree_cut_queue = false;
+    int tree_cut_rounds = 10;
     // cut rows slack at this many node LPs in a row leave the LP (0: never)
     int cut_age_limit = 0;
     bool tree_cut_adaptive = true;
@@ -414,6 +420,7 @@ private:
     // cut LPs took over 30 % of the search's time, and halves back towards
     // tree_cut_frequency when over half did
     long long cut_period_ = 1;
+    long long queue_nodes_ = 0;   // nodes taken from the queue (tree_cut_queue's period counts them)
     int cut_tries_ = 0, cut_gains_ = 0;
     long long cut_work_ = 0;
     void adapt_cut_period(bool gained) {
@@ -1192,8 +1199,13 @@ private:
             // (HiGHS's LP ageing: node LPs stay near the model's size) into
             // a stash, from which violated ones come back
             if (cut_period_ < opt_.tree_cut_frequency) cut_period_ = opt_.tree_cut_frequency;
-            const bool separate_here = cb_.separate && opt_.tree_cut_frequency && node.depth <= opt_.tree_cut_max_depth &&
-                                       nodes % cut_period_ == 0;
+            // (queue nodes under the adaptive period too: where separation
+            // rarely raises the bound it backs off; kasai's 2.3 k nodes
+            // against 56 k without it)
+            const bool sep_queue = cb_.separate && opt_.tree_cut_queue && !warm && node.depth <= opt_.tree_cut_max_depth &&
+                                   (queue_nodes_++ % std::max<long long>(1, cut_period_)) == 0;
+            const bool separate_here = sep_queue || (cb_.separate && opt_.tree_cut_frequency && node.depth <= opt_.tree_cut_max_depth &&
+                                                     nodes % cut_period_ == 0);
             if (opt_.cut_age_limit > 0 && lp().cut_count() > 0) {
                 lp().age_cuts();
                 // in batches, and only where cuts are separated: every row
@@ -1208,14 +1220,17 @@ private:
             }
             // cuts in the tree: globally valid rows appended to the LP (the
             // stash's violated ones, and new ones every tree_cut_frequency
-            // nodes), the node re-solved (a failed re-solve keeps the
-            // cut-free values, still a valid bound)
+            // nodes, or at every node from the queue), the node re-solved (a
+            // failed re-solve keeps the cut-free values, still a valid bound)
             // (tree_cut_max_rows bounds the cut rows in the LP at a time: with
             // ageing the LP sheds slack ones and separation goes on; without,
             // it ends once that many are in). The stash is looked at only
             // there too: checked at every node it churned rows in and out
             // (neos5: 148 k each way in 60 s).
-            if (separate_here && (long long)lp().cut_count() < opt_.tree_cut_max_rows) {
+            bool node_done = false;   // pruned, infeasible or integral by the cuts
+            const double first_obj = lp_obj;
+            const int sep_rounds = sep_queue ? std::max(1, opt_.tree_cut_rounds) : 1;
+            for (int sr = 0; sr < sep_rounds && separate_here && (long long)lp().cut_count() < opt_.tree_cut_max_rows; ++sr) {
                 std::vector<LpRow> rows;
                 const long long ws0 = work_now();
                 {
@@ -1247,43 +1262,49 @@ private:
                     }
                 }
                 cut_work_ += work_now() - ws0;
-                if (rows.empty()) adapt_cut_period(false);
-                if (!rows.empty()) {
-                    lp().add_rows(rows);
-                    int st2;
-                    const long long wc0 = work_now();
-                    {
-                        Timer t(*this, "tree_cut_lp");
-                        st2 = lp().solve(0, deadline_);
-                    }
-                    cut_work_ += work_now() - wc0;
-                    const double before = lp_obj;
-                    const bool gained = st2 == LP_INFEASIBLE ||
-                                        (st2 == LP_OPTIMAL && (lp().objective() >= cutoff() ||
-                                                               lp().objective() - before > 1e-4 * (1.0 + std::fabs(before))));
-                    adapt_cut_period(gained);
-                    if (st2 == LP_INFEASIBLE) {
-                        ++stats_.infeasible_nodes;
-                        continue;
-                    }
-                    if (dbg_here && (st2 == LP_INFEASIBLE || (st2 == LP_OPTIMAL && lp().objective() > dbg_obj + 1e-6 * (1.0 + std::fabs(dbg_obj)))))
-                        std::fprintf(stderr, "DEBUG_SOL: node %lld (holding it) tree cuts: status %d value %.9g\n", nodes, st2, lp().objective());
-                    if (st2 == LP_OPTIMAL) {
-                        lp_obj = lp().objective();
-                        obj = round_bound(lp_obj);
-                        if (obj >= cutoff()) {
-                            ++stats_.pruned_nodes;
-                            continue;
-                        }
-                        lp().x(x);
-                        fractional(x, frac);
-                        if (frac.empty()) {
-                            integral_point(x, obj, lb, ub);
-                            continue;
-                        }
-                    }
+                if (rows.empty()) {
+                    adapt_cut_period(false);
+                    break;
                 }
+                lp().add_rows(rows);
+                int st2;
+                const long long wc0 = work_now();
+                {
+                    Timer t(*this, "tree_cut_lp");
+                    st2 = lp().solve(0, deadline_);
+                }
+                cut_work_ += work_now() - wc0;
+                const double before = lp_obj;
+                const bool gained = st2 == LP_INFEASIBLE ||
+                                    (st2 == LP_OPTIMAL && (lp().objective() >= cutoff() ||
+                                                           lp().objective() - before > 1e-4 * (1.0 + std::fabs(before))));
+                adapt_cut_period(gained);
+                if (st2 == LP_INFEASIBLE) {
+                    ++stats_.infeasible_nodes;
+                    node_done = true;
+                    break;
+                }
+                if (dbg_here && (st2 == LP_INFEASIBLE || (st2 == LP_OPTIMAL && lp().objective() > dbg_obj + 1e-6 * (1.0 + std::fabs(dbg_obj)))))
+                    std::fprintf(stderr, "DEBUG_SOL: node %lld (holding it) tree cuts: status %d value %.9g\n", nodes, st2, lp().objective());
+                if (st2 != LP_OPTIMAL) break;
+                lp_obj = lp().objective();
+                obj = round_bound(lp_obj);
+                if (obj >= cutoff()) {
+                    ++stats_.pruned_nodes;
+                    node_done = true;
+                    break;
+                }
+                lp().x(x);
+                fractional(x, frac);
+                if (frac.empty()) {
+                    integral_point(x, obj, lb, ub);
+                    node_done = true;
+                    break;
+                }
+                // on while the round raised the bound considerably (HiGHS)
+                if (lp_obj - first_obj <= std::max(before - first_obj, 1e-6) * 1.01) break;
             }
+            if (node_done) continue;
             // the subtree's reduced-cost fixings, read before the heuristics
             // move the LP: a segment both children share
             SegPtr parent_seg = sym_seg_ ? sym_seg_ : node.path;
