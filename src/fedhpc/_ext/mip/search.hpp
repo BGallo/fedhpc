@@ -516,7 +516,8 @@ private:
         std::vector<double> val;
         for (int j = 0; j < P_.n; ++j)
             if (P_.c[j] != 0.0) col.push_back(j), val.push_back(P_.c[j]);
-        if (col.size() < 2) return;
+        // (one column, a makespan's say: its bound, propagated through the rows defining it)
+        if (col.empty()) return;
         start.push_back((int)col.size());
         const double lo = -INFINITY, hi = INFINITY;
         prop_.add_rows(1, start.data(), col.data(), val.data(), &lo, &hi);

@@ -1043,3 +1043,19 @@ snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
 - v64 (same run): path_cut_rows 41 solved / 186 feasible vs off 38 / 183 (+air05, mzzv42z, n2seq36q,
   neos-1582420, neos17; -nu25-pr12, physiciansched6-2), better objective 52:29, sgm 43.2 vs 43.7.
   No wrong answers. Default on.
+- hypothyroid-k1 (HiGHS 9.5 s at the root; ours unsolved in 60 s): HiGHS's implied-bound separator
+  alone closes it, not by its cuts (3 in the LP) but by probing the fractional binaries over its
+  global domain, which propagates the incumbent's objective cutoff. Ours probed in cut round 1 under
+  feasibility jump's useless incumbent, and the objective (one column z defined by an equality) was
+  never a cutoff row: `col.size() < 2` skipped it at the root and in the tree (install_obj_row; also
+  every makespan objective). `impl_probe_cutoff`: root probing on a propagator copy with c'x <= U,
+  re-probing (<= 3 times) when the incumbent moved > 10% of the gap; one-column cutoff rows allowed
+  (root and tree). `impl_probe_tighten`: a column's bounds over both probe sides become global
+  (HiGHS's runProbing; fires little). hypothyroid-k1: optimal at the root in 9.7 s.
+- v65 (same run): cutoff probing 40 / 183 vs off 39 / 182 (+mzzv42z); better objective 12:21 mostly
+  small (turia -9.1, neos-933966 -3.1 the large ones, for it). vs v64 41: -n2seq36q, ns1116954,
+  +hypothyroid-k1 (borderline both ways before). No wrong answers. Kept.
+- Symmetry (2026-12-04): HiGHS finds symmetry on 24 of the 240 (scan of `Symmetry detection` lines);
+  HiGHS solves and we do not: neos-2978193-inde, neos-3004026-krka, neos-911970, neos5, nu25-pr12,
+  seymour1; Gurobi only: fast0507, fastxgemm-n2r6s0t2, fhnw-binpack4-4, fiball, glass4, mcsched,
+  neos-4738912-atrato, sct2.

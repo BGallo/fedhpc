@@ -257,6 +257,11 @@ class MipOptions:
     repair_time_share: float = 0.05
     # root path cuts aggregate the LP's cut rows as well as the model's
     path_cut_rows: bool = True
+    # root probing of fractional binaries: bounds a column has whichever side
+    # the probe takes become global
+    impl_probe_tighten: bool = True
+    # root probing propagates the incumbent's objective cutoff
+    impl_probe_cutoff: bool = True
 
 
 @dataclass

@@ -63,7 +63,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -199,6 +199,8 @@ struct SolverOptions {
     // propagator entry visits per nonzero over the root
     bool implied_bound_cuts = true;
     double impl_probe_work = 2000.0;
+    bool impl_probe_cutoff = true;    // root probing propagates the incumbent's cutoff (HiGHS)
+    bool impl_probe_tighten = true;   // a column's bounds over both sides of a probe become global (HiGHS)
     // arc-flow bin packing / cutting stock (arcflow.hpp): a pure circulation
     // with one costed back arc and covering rows gets the pattern
     // column-generation bound and pattern rounding / diving before the root
@@ -1029,21 +1031,60 @@ private:
         const double cap = opt_.impl_probe_work * (double)std::max<long long>(P.nnz(), 1000);
         bool fresh = false;
         std::vector<std::pair<int, double>> fix;
+        std::vector<Implications::Impl> tight;   // bounds a column has whichever side a probe takes
+        // probing under the incumbent's cutoff c'x <= U (HiGHS probes over its
+        // global domain, which propagates the objective): a copy of the
+        // propagator with the objective row
+        std::unique_ptr<Propagator> objprop;
+        Propagator* pp = prop_.get();
+        // a cutoff much better than the one the last probes ran under: probe again
+        // (hypothyroid-k1: every probe ran in round 1 under feasibility jump's 36;
+        // HiGHS's ran under -2692, its rounding's, and closed the root at -2851)
+        if (opt_.impl_probe_cutoff && std::isfinite(inc_obj_) && impl_reprobes_ < 3 &&
+            (!std::isfinite(impl_cutoff_) ||
+             impl_cutoff_ - inc_obj_ > 0.1 * std::max(1.0, std::fabs(inc_obj_ - lp_->objective())))) {
+            if (impl_.probes() > 0) impl_.reprobe_all(), ++impl_reprobes_, ++stats_.ints["impl_reprobes"];
+            impl_cutoff_ = inc_obj_;
+        }
+        if (opt_.impl_probe_cutoff && std::isfinite(inc_obj_)) {
+            std::vector<int> start{0}, col;
+            std::vector<double> val;
+            for (int j = 0; j < P.n; ++j)
+                if (P.c[j] != 0.0) col.push_back(j), val.push_back(P.c[j]);
+            if (!col.empty()) {   // (one column: its bound, through the rows defining it)
+                start.push_back((int)col.size());
+                const double lo = -INFINITY, hi = cutoff() - P.offset;
+                objprop = std::make_unique<Propagator>(*prop_);
+                objprop->add_rows(1, start.data(), col.data(), val.data(), &lo, &hi);
+                pp = objprop.get();
+            }
+        }
         for (int j : frac) {
             if (impl_.probed(j)) continue;
             if (impl_.work() > cap || past_deadline()) break;
-            if (!fresh) prop_->reset(root_lb_.data(), root_ub_.data()), fresh = true;
-            const int r = impl_.probe(*prop_, j, root_lb_.data(), root_ub_.data(), binary,
-                                     cliques_.n() == P.n ? &cliques_ : nullptr);
+            if (!fresh) pp->reset(root_lb_.data(), root_ub_.data()), fresh = true;
+            const int r = impl_.probe(*pp, j, root_lb_.data(), root_ub_.data(), binary,
+                                     cliques_.n() == P.n ? &cliques_ : nullptr, 1000,
+                                     opt_.impl_probe_tighten ? &tight : nullptr);
             if (r == -1) {
                 if (std::isfinite(inc_obj_)) rc_closed_ = true;
                 return {};
             }
             if (r == 0 || r == 1) fix.push_back({j, (double)r});
         }
-        stats_.ints["impl_probes"] = impl_.probes(), stats_.ints["implications"] = impl_.implications();
-        if (!fix.empty()) {
+        stats_.ints["impl_probes"] = impl_.probes(), stats_.ints["implications"] = impl_.implications(); stats_.ints["impl_substitutions"] = impl_.substitutions();
+        if (!fix.empty() || !tight.empty()) {
             std::vector<double> lb = root_lb_, ub = root_ub_;
+            for (const auto& t : tight) {
+                double l = t.lb, u = t.ub;
+                if (P.integer[t.col]) l = std::ceil(l - 1e-9), u = std::floor(u + 1e-9);
+                lb[t.col] = std::max(lb[t.col], l), ub[t.col] = std::min(ub[t.col], u);
+                if (lb[t.col] > ub[t.col] + 1e-9) {
+                    if (std::isfinite(inc_obj_)) rc_closed_ = true;
+                    return {};
+                }
+            }
+            stats_.ints["impl_probe_tightened"] += (long long)tight.size();
             for (auto [j, v] : fix) lb[j] = ub[j] = v;
             prop_->reset(lb.data(), ub.data());
             if (!prop_->propagate_all(20)) {
@@ -1057,6 +1098,8 @@ private:
         return impl_.separate(x.data(), frac, root_lb_.data(), root_ub_.data(), par);
     }
 
+    double impl_cutoff_ = INFINITY;   // the incumbent the root's probes ran under
+    int impl_reprobes_ = 0;
     // the share of rows that are flow conservation: equalities of +-1
     // entries with both signs (network / arc-flow structure)
     static double flow_fraction(const MipModel& P) {
