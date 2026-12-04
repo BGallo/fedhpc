@@ -1146,3 +1146,6 @@ reproducible to debug, and a parallel search could never be made deterministic.
 - Remaining Kramer gaps to Gurobi: AF_N50_M2_R0_1 (52 s), AF_N50_M2_R4_1 (20 s; we find its
   optimum, bound short), AF_N100_M5_R0_1 (93 s), AF_N100_M2_R9_1 (5 s vs ~13 s root LP: the
   barrier chosen after a 1.8 s dual probe where the dual alone takes ~8 s).
+- MIPLIB v71 (after this round): 41 solved (v70 41; HiGHS 66, Gurobi 109): dano3_3 gained,
+  mzzv42z (flaky) lost; shifted geomean on the 40 both solve 11.56 -> 10.98 s; no wrong answers.
+  This round's gains are on Kramer (+1 solved, geomean ~4.7 -> ~3.9 s), not MIPLIB counts.
