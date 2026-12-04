@@ -25,6 +25,8 @@
 // in rank order, so both cost what the nonzeros they touch cost.
 #pragma once
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -81,13 +83,29 @@ public:
         fops_ = 0;
         const bool ok1 = factorize_(M, h) && singular_.empty();
         const size_t f1 = factor_fill();
-        const double t1 = (double)(fops_ + (long long)f1 + m_);
+        // (a Markowitz operation is ~half a left-looking one's time: fitted
+        // on the trials' measured times, neos-1354092, trento1, qap10)
+        const double t1 = 0.5 * (double)fops_ + (double)f1 + m_;
         markowitz_ = false;
         fops_ = 0;
         const bool ok0 = factorize_(M, head);
         const size_t f0 = factor_fill();
         const double t_0 = (double)(fops_ + (long long)f0 + m_);
         if (!ok0 || !singular_.empty() || !ok1) return ok0;
+        if (std::getenv("FEDLP_LU_TRACE")) {
+            using clk = std::chrono::steady_clock;
+            std::vector<int> h2 = head, h3 = head;
+            markowitz_ = true;
+            auto a = clk::now();
+            for (int r = 0; r < 3; ++r) h2 = head, factorize_(M, h2);
+            const double tm = std::chrono::duration<double>(clk::now() - a).count();
+            markowitz_ = false;
+            a = clk::now();
+            for (int r = 0; r < 3; ++r) h3 = head, factorize_(M, h3);
+            const double tl = std::chrono::duration<double>(clk::now() - a).count();
+            std::fprintf(stderr, "LUTRIAL m %d fill %.3f ops %.3f time %.3f\n", m_, (double)f1 / f0, t1 / t_0, tm / tl);
+            factorize_(M, head);
+        }
         if ((double)f1 < kMkFill * (double)f0 && t1 < kMkTime * t_0) {
             markowitz_ = true;
             return factorize_(M, head);
@@ -97,7 +115,7 @@ public:
     static constexpr int kTrialEvery = 16, kMkEarlyMax = 3, kMkEarlyUpdates = 12;
     static constexpr double kMkFill = 0.75, kMkTime = 2.0;
     bool lu_auto_ = false, mk_ban_ = false;
-    long long fops_ = 0;   // elimination operations (lu_auto's cost measure)
+    mutable long long fops_ = 0;   // elimination operations (lu_auto's cost measure)
     int nfac_ = 0, mk_early_ = 0;
     bool factorize_(const Model& M, std::vector<int>& head) {
         const int m = m_;
@@ -143,7 +161,7 @@ public:
                 if (!seen[ix[k]]) seen[ix[k]] = 1, nz.push_back(ix[k]);
             }
             apply_L_sparse(v.data(), nz, seen);
-            fops_ += 4 * (long long)nz.size();
+            fops_ += 2 * (long long)nz.size();
             double mx = 0.0;
             for (int i : nz)
                 if (!taken[i]) mx = std::max(mx, std::fabs(v[i]));
@@ -474,6 +492,7 @@ public:
                     if (k < (int)cb.head.size()) {
                         int seen = 0;
                         for (int c = cb.head[k]; c >= 0 && seen < 4; c = cb.next[c], ++seen) {
+                            fops_ += 2 * (long long)cr[c].size();
                             const double mx = colmax(c);
                             for (size_t t = 0; t < cr[c].size(); ++t) {
                                 const double a = std::fabs(cv[c][t]);
@@ -488,6 +507,7 @@ public:
                         int seen = 0;
                         for (int r = rb.head[k]; r >= 0 && seen < 4; r = rb.next[r], ++seen)
                             for (int c : rc[r]) {
+                                fops_ += 2 + (long long)cr[c].size();   // value(r, c) scans the column
                                 const double a = std::fabs(value(r, c));
                                 if (a < mk_tol_ * colmax(c) || a <= 1e-11 || !u_ok(a, c)) continue;
                                 const double mk = (double)(k - 1) * (double)(cr[c].size() - 1);
@@ -1026,7 +1046,9 @@ private:
             if (k == last) continue;
             last = k;
             const double vp = v[lpiv_[k]];
+            fops_ += 8;   // the heap
             if (vp == 0.0) continue;
+            fops_ += lstart_[k + 1] - lstart_[k];
             for (int e = lstart_[k], f = lstart_[k + 1]; e < f; ++e) {
                 const int i = lidx_[e];
                 v[i] -= lval_[e] * vp;
