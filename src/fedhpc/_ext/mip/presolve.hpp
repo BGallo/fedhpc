@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -150,6 +150,7 @@ struct PresolveOptions {
     // set covering: 36.7 k of 63 k columns; HiGHS keeps 26.1 k, Gurobi 22.7 k)
     bool dominated_cols = true;
     bool dual_fix_probing = true;        // dual fixing inside each probe branch (probe())
+    bool dual_fix_meter = true;          // its row scans on the work meter (false: uncounted, as before 2026-12-04)
     double dual_fix_seconds = 0.25;      // its time (TI_N100_M10_R4: 9 s for nothing uncapped; Kramer kr_v48 paid ~1 s a model at 1 s)
     // Gamrath et al.'s dominated columns (HiGHS HPresolveDominatedCols): any
     // types, rows of any sense; neos-2987310-joes: HiGHS fixes 9450, which
@@ -1152,7 +1153,7 @@ private:
                         const int r = prop.col_row(e);
                         if (!rmark[r]) rmark[r] = 1, rtouched.push_back(r);
                     }
-                work += (long long)rtouched.size();
+                long long scan = (long long)rtouched.size();
                 ktouched.clear();
                 for (int r : rtouched) {
                     rmark[r] = 0;
@@ -1170,8 +1171,13 @@ private:
                         if (lored) (a > 0 ? rdl : rul)[k]++;
                         if (hired) (a > 0 ? rul : rdl)[k]++;
                     }
-                    work += prop.row_end(r) - prop.row_begin(r);
+                    scan += prop.row_end(r) - prop.row_begin(r);
                 }
+                // on the meter too: dual_work (its budget) reads the meter, and
+                // these scans were all of it (AF_N100_M2_R9_1: 10.8 s of
+                // probing metered as 0.18 s)
+                work += scan;
+                if (o_.dual_fix_meter) add_work(4 * scan);
                 fixc.clear(), fixv.clear();
                 for (int k : ktouched) {
                     const double c = cost[k];
