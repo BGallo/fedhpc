@@ -61,7 +61,7 @@ namespace fedmip {
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) \
+    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
     X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, symmetry)
 
 struct SearchOptions {
@@ -116,6 +116,8 @@ struct SearchOptions {
     // (HighsSeparation::separate), at most tree_cut_rounds
     bool tree_cut_queue = false;
     int tree_cut_rounds = 10;
+    bool cut_age_pin = true;   // aged rows tight in an open node's stored basis stay in the LP
+    int cut_age_pin_nodes = 1 << 30;   // ... of the open nodes with the best bounds (pinning all won cls70)
     // cut rows slack at this many node LPs in a row leave the LP (0: never)
     int cut_age_limit = 0;
     bool tree_cut_adaptive = true;
@@ -1212,7 +1214,39 @@ private:
                 // change rebuilds the LP and refactorises
                 if ((separate_here || nodes % 64 == 0) &&
                     lp().aged_count(opt_.cut_age_limit) >= std::max(32, lp().cut_count() / 20)) {
-                    std::vector<LpRow> gone = lp().remove_aged(opt_.cut_age_limit);
+                    // rows tight in an open node's stored basis stay: removed,
+                    // the basis no longer maps and the node starts from the
+                    // current one (neos-1445765: queue nodes 239 -> 486 pivots)
+                    std::vector<char> pinned;
+                    if (opt_.cut_age_pin) {
+                        const std::vector<long long>& ids = lp().cut_ids();
+                        pinned.assign(ids.size(), 0);
+                        const int m0 = lp().base_rows();
+                        auto pin = [&](const Node& nd) {
+                            if (!nd.basis || !nd.basis->cut_ids) return;
+                            const std::vector<long long>& old = *nd.basis->cut_ids;
+                            if ((size_t)m0 + old.size() > nd.basis->status.size()) return;
+                            for (size_t a = 0, b = 0; a < old.size() && b < ids.size();) {   // both ascending
+                                if (old[a] == ids[b]) {
+                                    if (nd.basis->status[m0 + a] != 0) pinned[b] = 1;
+                                    ++a, ++b;
+                                } else if (old[a] < ids[b]) ++a;
+                                else ++b;
+                            }
+                        };
+                        // only the nodes next in line (best bound): with many open
+                        // nodes almost every row is tight in some basis, nothing
+                        // aged out and the cap stopped new cuts (mik)
+                        std::vector<const Node*> best;
+                        for (const Node& nd : heap)
+                            if (nd.basis) best.push_back(&nd);
+                        const size_t k = std::min<size_t>(best.size(), (size_t)std::max(0, opt_.cut_age_pin_nodes));
+                        std::partial_sort(best.begin(), best.begin() + k, best.end(),
+                                          [](const Node* a, const Node* b) { return a->bound < b->bound; });
+                        for (size_t t = 0; t < k; ++t) pin(*best[t]);
+                        if (nxt) pin(*nxt);
+                    }
+                    std::vector<LpRow> gone = lp().remove_aged(opt_.cut_age_limit, opt_.cut_age_pin ? &pinned : nullptr);
                     stats_.cuts_aged += (long long)gone.size();
                     for (LpRow& r : gone) stash_.push_back(std::move(r));
                     if (stash_.size() > 20000) stash_.erase(stash_.begin(), stash_.begin() + (stash_.size() - 20000));

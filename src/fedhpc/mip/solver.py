@@ -135,6 +135,7 @@ class MipOptions:
     # schedule_root_share of the time limit (at most 5 s); then every
     # schedule_frequency nodes from the node LP, with a short search
     schedule_heuristic: bool = True
+    schedule_before_cuts: bool = True     # list scheduling from the root LP before the cut loop (its incumbent fixes by reduced cost)
     schedule_root_share: float = 0.03
     schedule_frequency: int = 10
     # node dives' LP pivots stay within this share of the node LPs' (plus a
@@ -259,7 +260,10 @@ class MipOptions:
     # the new rows' logicals basic
     tree_cut_frequency: int = 0
     tree_cut_queue: bool = False          # HiGHS's node separation: every node from the queue, rounds while the bound rises
+    tree_cut_queue_rows: int = 300        # ... at most this many cut rows in the node LPs (aged out at 10 slack solves)
     tree_cut_rounds: int = 10
+    cut_age_pin: bool = True              # aged tree cuts tight in an open node's stored basis stay in the LP
+    cut_age_pin_nodes: int = 1 << 30           # ... of this many open nodes with the best bounds
     tree_cut_max_depth: int = 10
     tree_cut_max_rows: int = 1000
     tree_cuts_per_round: int = 50

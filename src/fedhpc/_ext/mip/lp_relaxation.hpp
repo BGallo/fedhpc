@@ -324,6 +324,7 @@ public:
         for (int j = 0; j < n_; ++j) d[j] = S_.reduced_cost(j), status[j] = S_.var_status(m + j);
     }
 
+    const std::vector<long long>& cut_ids() const { return *cut_ids_; }
     LpState state() const {
         LpState s;
         s.cut_ids = cut_ids_;
@@ -439,10 +440,13 @@ public:
     }
     // Cut rows aged past limit whose logical is basic now leave the LP (its
     // basis stays valid, its point unchanged); returned for a pool
-    std::vector<LpRow> remove_aged(int limit) {
+    // (pinned: per cut row, kept anyway - a stored basis holds it tight)
+    std::vector<LpRow> remove_aged(int limit, const std::vector<char>* pinned = nullptr) {
         std::vector<int> rows;
         for (int r = m0_; r < S_.rows(); ++r)
-            if (r - m0_ < (int)ages_.size() && ages_[r - m0_] >= limit && S_.var_status(r) == 0) rows.push_back(r);
+            if (r - m0_ < (int)ages_.size() && ages_[r - m0_] >= limit && S_.var_status(r) == 0 &&
+                !(pinned && r - m0_ < (int)pinned->size() && (*pinned)[r - m0_]))
+                rows.push_back(r);
         std::vector<LpRow> out;
         for (int r : rows) out.push_back(cuts_[r - m0_]);
         if (!rows.empty()) remove_rows(rows);
