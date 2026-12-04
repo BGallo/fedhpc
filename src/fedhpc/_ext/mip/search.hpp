@@ -43,6 +43,7 @@
 #include "lp_relaxation.hpp"
 #include "model.hpp"
 #include "propagate.hpp"
+#include "symmetry.hpp"
 
 namespace fedmip {
 
@@ -58,7 +59,7 @@ namespace fedmip {
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
     X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) \
-    X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows)
+    X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, symmetry)
 
 struct SearchOptions {
     double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
@@ -117,6 +118,9 @@ struct SearchOptions {
     int dual_proofs = 2;
     double proof_max_share = 0.1;
     long long proof_max_rows = 20000;
+    // symmetry handling (with set_symmetries): orbitopal and orbital fixing
+    // at every node (HiGHS's)
+    bool symmetry = true;
 };
 
 // Start-time branching's jobs (MipSolver._time_branch_setup): per job its
@@ -149,6 +153,7 @@ struct SearchStats {
     long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
+    long long sym_orbitope_fixed = 0, sym_orbital_fixed = 0, sym_infeasible = 0;   // symmetry handling's
     long long integral_rejected = 0;   // integral node LP points whose rounding broke a row (integral_point)
     long long time_branches = 0;
     long long tree_cut_period = 0;   // the adaptive separation period at the end
@@ -236,6 +241,8 @@ public:
     // root heuristics leave the LP elsewhere; neos-933966 re-solved the
     // root in 35 k pivots)
     void set_root_basis(std::shared_ptr<const LpState> b) { root_basis_ = std::move(b); }
+    // the model's symmetries over the root domain (symmetry.hpp)
+    void set_symmetries(std::shared_ptr<const Symmetries> s) { sym_ = std::move(s); }
     void set_root_duals(RootDuals rd, long long fixed_before_rc) {
         rc_ = std::move(rd), have_rc_ = true, fixed_before_rc_ = fixed_before_rc;
     }
@@ -333,6 +340,7 @@ private:
     struct PathSeg {
         std::shared_ptr<const PathSeg> parent;
         std::vector<BoundChange> changes;
+        bool branch = false;   // a branching's single change (symmetry handling reads these)
     };
     using SegPtr = std::shared_ptr<const PathSeg>;
     struct Node {
@@ -486,6 +494,7 @@ private:
             stack_.resize(k);
         }
         prop_holds_node_ = false;
+        sym_seg_ = nullptr;
         for (; k < chain.size(); ++k) {
             const size_t lev = prop_.level();
             if (!apply(chain[k]->changes, 10)) {
@@ -495,6 +504,85 @@ private:
             stack_.push_back({chain[k], lev});
         }
         prop_holds_node_ = true;
+        if (sym_ && opt_.symmetry && tb_.jobs() == 0 && !symmetry_fixing(node, chain)) return false;
+        return true;
+    }
+
+    // Orbitopal fixing on the orbitopes the node's branchings touched, then
+    // orbital fixing over the stabilizer of its branchings (HighsSearch's
+    // order), repeated while propagation adds fixings. The fixings form a
+    // segment the node's children inherit (sym_seg_; derived: conflict
+    // analysis leaves them out). false: the node is empty.
+    bool symmetry_fixing(const Node& node, const std::vector<SegPtr>& chain) {
+        Timer t_sym(*this, "symmetry_fixing");
+        const Symmetries& S = *sym_;
+        std::vector<int> brcols, stabilized;
+        std::vector<char> brup;
+        for (const SegPtr& sg : chain)
+            if (sg->branch)
+                for (const BoundChange& b : sg->changes) brcols.push_back(b.j), brup.push_back(b.up);
+        if (brcols.empty()) return true;
+        for (size_t t = 0; t < brcols.size(); ++t) {
+            const int c = brcols[t];
+            if (S.columnPosition.empty() || S.columnPosition[c] < 0) continue;
+            const bool binary = P_.integer[c] && root_lb_[c] == 0.0 && root_ub_[c] == 1.0;
+            if (brup[t] || !binary) stabilized.push_back(S.columnPosition[c]);
+        }
+        // the orbitopes' rows in the order the branchings met them
+        std::vector<std::vector<int>> orows(S.orbitopes.size());
+        std::vector<std::vector<char>> oused(S.orbitopes.size());
+        for (int c : brcols) {
+            auto it = S.columnToOrbitope.find(c);
+            if (it == S.columnToOrbitope.end()) continue;
+            const Orbitope& O = S.orbitopes[it->second];
+            auto& used = oused[it->second];
+            if (used.empty()) used.assign(O.numRows, 0);
+            const int r = O.columnToRow.at(c);
+            if (!used[r]) used[r] = 1, orows[it->second].push_back(r);
+        }
+        StabilizerOrbits so;
+        if (S.numPerms > 0) so = stabilizer_orbits(S, stabilized, P_, root_lb_.data(), root_ub_.data());
+        const size_t lev = prop_.level();
+        std::vector<BoundChange> all;
+        std::vector<std::pair<int, double>> fix;
+        bool ok = true;
+        for (int round = 0; round < 20 && ok; ++round) {
+            fix.clear();
+            const double* lb = prop_.lb().data();
+            const double* ub = prop_.ub().data();
+            long long n_orbitope = 0;
+            for (size_t o = 0; o < S.orbitopes.size() && ok; ++o)
+                if (!orows[o].empty()) ok = orbitope_fixing(S.orbitopes[o], orows[o], lb, ub, fix);
+            n_orbitope = (long long)fix.size();
+            if (ok && !so.orbitCols.empty()) ok = orbital_fixing(so, lb, ub, fix);
+            if (!ok) break;
+            // (the same column twice: the first value; a clash empties the node)
+            std::vector<BoundChange> ch;
+            std::vector<char> seen;
+            for (auto [c, v] : fix) {
+                if (lb[c] == ub[c]) continue;
+                ch.push_back(v >= 0.5 ? BoundChange{c, true, 1.0, true} : BoundChange{c, false, 0.0, true});
+            }
+            if (ch.empty()) break;
+            stats_.sym_orbitope_fixed += std::min<long long>(n_orbitope, (long long)ch.size());
+            stats_.sym_orbital_fixed += std::max<long long>(0, (long long)ch.size() - n_orbitope);
+            if (!apply(ch, 10)) {
+                ok = false;
+                break;
+            }
+            all.insert(all.end(), ch.begin(), ch.end());
+        }
+        if (!ok) {
+            prop_.undo(lev);
+            ++stats_.sym_infeasible;
+            return false;
+        }
+        if (all.empty()) return true;
+        auto seg = std::make_shared<PathSeg>();
+        seg->parent = node.path;
+        seg->changes = std::move(all);
+        stack_.push_back({seg, lev});
+        sym_seg_ = seg;
         return true;
     }
     static void path_changes(const Node& node, std::vector<BoundChange>& out) {
@@ -588,6 +676,8 @@ private:
     // bound l with reduced cost d > 0 is at most l + (U - z) / d in every
     // improving solution of the subtree (symmetrically at an upper bound).
     // The tightenings as a path segment below parent, or null when none.
+    std::shared_ptr<const Symmetries> sym_;
+    SegPtr sym_seg_;   // the activated node's symmetry fixings (null: none)
     SegPtr node_rc_fix(const SegPtr& parent, double z, const std::vector<double>& lb, const std::vector<double>& ub) {
         const double gap = cutoff() - z;
         if (!(gap >= 0)) return nullptr;
@@ -1044,6 +1134,7 @@ private:
                     auto seg = std::make_shared<PathSeg>();
                     seg->parent = node.path;
                     seg->changes.push_back(side ? BoundChange{jw, true, fv + 1} : BoundChange{jw, false, fv});
+                    seg->branch = true;
                     push(Node{node.bound, node.depth + 1, seq++, seg, nullptr, -1, false, 0.0, node.parent_obj});
                 }
                 continue;
@@ -1163,9 +1254,9 @@ private:
             }
             // the subtree's reduced-cost fixings, read before the heuristics
             // move the LP: a segment both children share
-            SegPtr parent_seg = node.path;
+            SegPtr parent_seg = sym_seg_ ? sym_seg_ : node.path;
             if (opt_.node_rc_fixing && std::isfinite(inc_obj_)) {
-                auto fixes = node_rc_fix(node.path, lp_obj, lb, ub);
+                auto fixes = node_rc_fix(parent_seg, lp_obj, lb, ub);
                 if (fixes) parent_seg = std::move(fixes);
             }
             if (opt_.heuristics) node_heuristics(nodes, x, lb, ub, y);
@@ -1237,9 +1328,11 @@ private:
             auto dseg = std::make_shared<PathSeg>();
             dseg->parent = parent_seg;
             dseg->changes.push_back({j, false, std::floor(v)});
+            dseg->branch = true;
             auto useg = std::make_shared<PathSeg>();
             useg->parent = parent_seg;
             useg->changes.push_back({j, true, std::ceil(v)});
+            useg->branch = true;
             Node down{obj, node.depth + 1, seq++, dseg, basis, j, false, fj, lp_obj};
             Node upn{obj, node.depth + 1, seq++, useg, basis, j, true, 1 - fj, lp_obj};
             Node& first = fj >= 0.5 ? upn : down;

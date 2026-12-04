@@ -262,6 +262,10 @@ class MipOptions:
     impl_probe_tighten: bool = True
     # root probing propagates the incumbent's objective cutoff
     impl_probe_cutoff: bool = True
+    # symmetry handling in the tree: HiGHS's detection (within
+    # symmetry_time_share of the time limit), orbitopal and orbital fixing
+    symmetry: bool = True
+    symmetry_time_share: float = 0.05
 
 
 @dataclass

@@ -63,7 +63,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -199,6 +199,11 @@ struct SolverOptions {
     // propagator entry visits per nonzero over the root
     bool implied_bound_cuts = true;
     double impl_probe_work = 2000.0;
+    // symmetry handling in the tree (symmetry.hpp: HiGHS's detection,
+    // orbitopal and orbital fixing), detection within symmetry_time_share
+    // of the time limit
+    bool symmetry = true;
+    double symmetry_time_share = 0.05;
     bool impl_probe_cutoff = true;    // root probing propagates the incumbent's cutoff (HiGHS)
     bool impl_probe_tighten = true;   // a column's bounds over both sides of a probe become global (HiGHS)
     // arc-flow bin packing / cutting stock (arcflow.hpp): a pure circulation
@@ -878,7 +883,8 @@ private:
         stats_.restart = rs;
         stats_.ints["nodes"] += r.nodes;
         for (const char* k : {"pruned_nodes", "infeasible_nodes", "lp_cutoffs", "proofs", "proofs_rejected", "conflict_rows",
-                              "strong_branches", "lp_failures", "rc_fixed"})
+                              "strong_branches", "lp_failures", "rc_fixed", "sym_generators", "sym_perms", "sym_orbitopes",
+                              "sym_orbitope_fixed", "sym_orbital_fixed", "sym_infeasible", "sym_rejected"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
@@ -1943,6 +1949,32 @@ private:
         }
         if (have_rc_) tree.set_root_duals(rc_, fixed_before_rc_);
         if (root_basis_ && opt_.tree_root_basis) tree.set_root_basis(root_basis_);
+        if (opt_.symmetry && !opt_.sub_mip) {
+            Timed t(*this, "symmetry");
+            // (a restart's cut rows left out: valid inequalities, built from an
+            // LP point, they break symmetries the problem has)
+            const MipModel& PB = Pb.n ? Pb : P_;
+            const MipModel PT = cut_tail_ > 0 && cut_tail_ < PB.m ? without_tail(PB, cut_tail_) : PB;
+            std::string why;
+            // over the model's own bounds, as HiGHS (after presolve, before
+            // the root LP): the root's reduced-cost fixings come from the LP
+            // point and break symmetries (neos-911970, neos-2978193-inde had
+            // none left); fixings since only drop non-improving solutions
+            auto S = std::make_shared<Symmetries>(detect_symmetries(
+                PT, PT.lb.data(), PT.ub.data(),
+                std::min(deadline_, Clock::now() + dur(opt_.symmetry_time_share * opt_.time_limit)), &why));
+            stats_.ints["sym_generators"] = S->numGenerators;
+            stats_.ints["sym_perms"] = S->numPerms;
+            stats_.ints["sym_orbitopes"] = (long long)S->orbitopes.size();
+            if (!why.empty()) ++stats_.ints["sym_rejected"], log("symmetry: " + why, true);
+            if (!S->empty()) {
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "symmetry: %d generators, %d kept, %zu full orbitopes", S->numGenerators,
+                              S->numPerms, S->orbitopes.size());
+                log(buf, true);
+                tree.set_symmetries(std::move(S));
+            }
+        }
         Callbacks cb;
         cb.incumbent = [this](const std::vector<double>& x, double obj, const std::string& source) {
             inc_ = x, inc_obj_ = obj, have_inc_ = true;
@@ -2003,6 +2035,9 @@ private:
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;
         if (es.node_rc_fixed) stats_.ints["node_rc_fixed"] += es.node_rc_fixed;
+        if (es.sym_orbitope_fixed) stats_.ints["sym_orbitope_fixed"] += es.sym_orbitope_fixed;
+        if (es.sym_orbital_fixed) stats_.ints["sym_orbital_fixed"] += es.sym_orbital_fixed;
+        if (es.sym_infeasible) stats_.ints["sym_infeasible"] += es.sym_infeasible;
         if (es.integral_rejected) stats_.ints["integral_rejected"] += es.integral_rejected;
         if (es.tree_restart_at >= 0) stats_.ints["tree_restart_at"] = es.tree_restart_at;
         for (const auto& [k, v] : es.time) stats_.time[k] += v.first, stats_.pivots[k] += v.second;

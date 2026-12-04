@@ -396,3 +396,78 @@ def test_kantorovich_cutting_stock_matches_gurobi(seed, equality):
     assert r.status == "optimal"
     assert P.is_feasible(r.x)
     assert abs(r.objective - gurobi_opt(P)) < 1e-6
+
+
+# ------------------------------------------------------------ symmetry
+def _coloring(seed, nv=9, nc=5, p=0.45):
+    """Graph colouring with interchangeable colours: x_vc + x_uc <= y_c per
+    edge and colour, sum_c x_vc = 1, minimise sum_c y_c (a full orbitope)."""
+    import scipy.sparse as sp
+    rng = np.random.default_rng(seed)
+    edges = [(u, v) for u in range(nv) for v in range(u + 1, nv) if rng.random() < p]
+    n = nv * nc + nc
+    x = lambda v, c: v * nc + c   # noqa: E731
+    y = lambda c: nv * nc + c     # noqa: E731
+    rows, cols, vals, lo, hi = [], [], [], [], []
+    r = 0
+    for v in range(nv):
+        for c in range(nc):
+            rows.append(r), cols.append(x(v, c)), vals.append(1.0)
+        lo.append(1.0), hi.append(1.0)
+        r += 1
+    for (u, v) in edges:
+        for c in range(nc):
+            rows += [r, r, r]
+            cols += [x(u, c), x(v, c), y(c)]
+            vals += [1.0, 1.0, -1.0]
+            lo.append(-np.inf), hi.append(0.0)
+            r += 1
+    A = sp.csr_matrix((vals, (rows, cols)), shape=(r, n))
+    c = np.r_[np.zeros(nv * nc), np.ones(nc)]
+    return MipProblem(A, np.array(lo), np.array(hi), np.zeros(n), np.ones(n), c, np.ones(n, dtype=bool))
+
+
+def _binpacking(seed, items=10, bins=6, cap=20):
+    """Bin packing, item-to-bin binaries x_ib and bin binaries y_b: sum_b
+    x_ib = 1, sum_i w_i x_ib <= cap y_b, minimise sum_b y_b (identical bins)."""
+    import scipy.sparse as sp
+    rng = np.random.default_rng(seed)
+    w = rng.integers(3, cap // 2 + 3, size=items)
+    n = items * bins + bins
+    rows, cols, vals, lo, hi = [], [], [], [], []
+    for i in range(items):
+        for b in range(bins):
+            rows.append(i), cols.append(i * bins + b), vals.append(1.0)
+        lo.append(1.0), hi.append(1.0)
+    for b in range(bins):
+        r = items + b
+        for i in range(items):
+            rows.append(r), cols.append(i * bins + b), vals.append(float(w[i]))
+        rows.append(r), cols.append(items * bins + b), vals.append(-float(cap))
+        lo.append(-np.inf), hi.append(0.0)
+    A = sp.csr_matrix((vals, (rows, cols)), shape=(items + bins, n))
+    c = np.r_[np.zeros(items * bins), np.ones(bins)]
+    return MipProblem(A, np.array(lo), np.array(hi), np.zeros(n), np.ones(n), c, np.ones(n, dtype=bool))
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("make", ["coloring", "binpacking", "kantorovich"])
+def test_symmetry_handling_keeps_the_optimum(seed, make):
+    from fedhpc.mip import solve
+    if make == "coloring":
+        P = _coloring(seed, nv=13, nc=6, p=0.5)
+    elif make == "binpacking":
+        P = _binpacking(seed)
+    else:
+        P = _kantorovich_cutting_stock(seed, seed % 2 == 0)
+    opts = dict(time_limit=60, arcflow=False, restart=False)
+    on = solve(P, **opts)
+    off = solve(P, symmetry=False, **opts)
+    z = gurobi_opt(P)
+    for r in (on, off):
+        assert r.status == "optimal"
+        assert P.is_feasible(r.x)
+        assert abs(r.objective - z) < 1e-6
+    # the instance's symmetry was found (on the presolved model) when a tree ran
+    if on.stats.get("nodes", 0) > 1:
+        assert on.stats.get("sym_generators", 0) > 0
