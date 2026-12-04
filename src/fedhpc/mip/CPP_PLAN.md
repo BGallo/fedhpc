@@ -1019,3 +1019,21 @@ snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
 - Next: symmetry in general (orbitopes / orbital fixing; HiGHS has both) for the identical-machine
   and identical-bin models the detector does not cover; tree size on mik-250-20-75-4 (HiGHS 4.8 k
   nodes vs our 97 k), binkar10_1 (1.4 k vs 36 k), neos-3627168-kasai (1.4 k vs 47 k).
+
+### Presolve dual bounds; MIPLIB v63 (2026-12-04)
+
+- Root gaps vs HiGHS on tree-heavy instances (root, HiGHS / ours): mik-250-20-75-4 -53427 / -54154,
+  binkar10_1 6701.4 / 6700.5, neos-3627168-kasai 968488 / 956372. HiGHS separator ablation (HSEP_OFF):
+  tableau + path give HiGHS ~12 k on kasai, ~1.8 k on mik. But on HiGHS's presolved kasai our root is
+  968242: the gap there is presolve. HiGHS's presolve, with every presolve_rule_off bit set, still
+  lifts kasai's LP 945808 -> 954341: not a rule but its bound strengthening. Injecting HiGHS's column
+  bounds into our model gives 954341 too. Cause: integers z in big-M rows x + w <= 25000 z (cost after
+  the objective row's substitution, no up-locks) unbounded above; HiGHS caps them at 1.
+- 7b0b6c8 `dual_bounds`: a column no row stops from increasing, cost >= 0, gets ub = max over its rows
+  of the value the row can ask for (mirrored for lb). kasai: LP 954341 = HiGHS, root 966396, bound at
+  60 s 972939 -> 981296 (not solved; HiGHS 13.6 s).
+- v63: 39 = 39 solved (+mzzv42z, nu25-pr12; -n2seq36q, ns1116954: borderline both ways before),
+  185 vs 186 feasible, better obj 29:28; bounds closer on 19 unsolved vs further on 15 (neos-873061's
+  is timing: root LP 48 s, dual bounds do not fire there). No wrong answers. Kept (sound, HiGHS's).
+- Still open on mik-250-20-75-4: our tableau/path separators gain less than HiGHS's there (to compare
+  on HiGHS's presolved mik as was done for kasai).
