@@ -1131,3 +1131,18 @@ reproducible to debug, and a parallel search could never be made deterministic.
   LP, or cuts local to the subtree they were separated in), not the separation rate.
 - Root cut propagation (`root_cut_propagation`, HiGHS's cut-pool propagation) on kasai, mik,
   binkar10_1, mc11, neos-911970: no gain.
+- Tree separation with pinning (aged rows tight in an open node's stored basis stay) and a 300-row
+  cap: treeq_pin medium +1, flaky +1, Kramer even, easy -1 (nw04). Off. A gate on the share of the
+  gap the root cuts closed failed (after a restart the kept cuts are in the root LP).
+- schedule_before_cuts (default, 25e06a4): list scheduling from the root LP before the cut loop
+  and an immediate restart when its reduced-cost fixing is enough. Kramer +1 (TI_N50_M2_R0_1),
+  geomean 4.72 -> 4.47 s.
+- Presolve metering (f3b1cc6): dual-fixing probing's row scans were off the work meter (a round
+  metered 0.18 s took 10.8 s on AF_N100_M2_R9_1). Kramer geomean 4.73 -> 3.88 s.
+- restart_warm (off): the restart's root LP from the parent's LP point (statuses from the point,
+  network slacks included): TI_N100_M10_R0's restart LP 89.5 k -> 8.2 k pivots, but the A/B was
+  negative (Kramer 3.84 -> 4.22 s, neos17 8 s -> limit): the cold LP's different vertex led
+  the later heuristics and tree better.
+- Remaining Kramer gaps to Gurobi: AF_N50_M2_R0_1 (52 s), AF_N50_M2_R4_1 (20 s; we find its
+  optimum, bound short), AF_N100_M5_R0_1 (93 s), AF_N100_M2_R9_1 (5 s vs ~13 s root LP: the
+  barrier chosen after a 1.8 s dual probe where the dual alone takes ~8 s).

@@ -216,6 +216,7 @@ class MipOptions:
     # MIP over lpfirst's eligible placements. No better solution there proves
     # the incumbent optimal.
     restart: bool = True
+    restart_warm: bool = False            # a restart's root LP from its parent's LP point (A/B negative: off)
     restart_keep_cuts: bool = True        # the root's cut rows join the restart's problem
     restart_cut_filter: int = 0             # a restart keeps 0 all root cuts, 1 the binding ones, 2 binding and no longer than a model row
     branch_implied: bool = False          # the tree branches on implied integers too

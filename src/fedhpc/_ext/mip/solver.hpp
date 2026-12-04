@@ -64,7 +64,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -242,6 +242,7 @@ struct SolverOptions {
     // a restart's problem takes the root's cut rows (HiGHS keeps its cut
     // pool across restarts; without them AF_N50_M2_R4's second restart
     // rooted at 155524 where the first root's cuts had reached 155673)
+    bool restart_warm = false;  // a restart's root LP from its parent's LP point (restartwarm A/B: Kramer 3.84 -> 4.22 s, neos17 lost; off)
     bool restart_keep_cuts = true;
     int restart_cut_filter = 0;   // kr_v57: 1 27 vs 26 solved (noise); MIPLIB v40/v41 1 loses air05, ex9, n2seq36q; 2 weaker
     bool branch_implied = false;   // the tree branches on implied integers too
@@ -543,6 +544,8 @@ public:
     }
 
     const MipModel& presolved() const { return P_; }
+    // a point of the original model the root LP starts from (restart_warm)
+    void set_root_hint(std::vector<double> x) { hint0_ = std::move(x); }
 
 private:
     const MipModel& P0_;
@@ -603,6 +606,7 @@ private:
     bool sched_lp_ = false;   // the LPs run with sched_dual_perturb_mode
     long long root_lp_pivots_ = 0;   // the cold root LP's pivots (cut re-solves' cap)
     long long root_lp_work_ = -1;    // the root LP's work (-1: not solved)
+    std::vector<double> hint0_, root_hint_;   // the restart's parent LP point: original space, presolved
     long long rins_work_ = 0;        // RINS sub-MIPs' work so far
     CutPool pool_;                 // the root's and the tree's: a cut is added once
     std::vector<char> impint_;     // implied integers (separation)
@@ -955,6 +959,11 @@ private:
         so.rens_retry = opt_.rens_retry && !sched_;
         so.sched_hint = opt_.sched_hint || (bool)sched_;
         MipSolver sub(Q, so, cb_);
+        if (opt_.restart_warm) {   // the LP point (cut-loop columns are Q's too; its rows are the root's and the kept cuts)
+            std::vector<double> xh;
+            lp_->x(xh);
+            if ((int)xh.size() == Q.n) sub.set_root_hint(std::move(xh));
+        }
         SolveResult r = sub.solve();
         auto rs = std::make_shared<SolveStats>();
         rs->ints["nodes"] = r.nodes;
@@ -1345,6 +1354,21 @@ private:
     int root_lp() {
         const MipModel& P = P_;
         LpRelaxation& lp = *lp_;
+        // a restart's root from its parent's LP point: the same LP but for the
+        // fixed columns (TI_N100_M10_R0: 4.8 k pivots at the first root, 90-100 k
+        // cold at the restart's)
+        if (root_hint_.empty() && !hint0_.empty() && (int)hint0_.size() == P0_.n && (int)post_.kept_cols.size() == P.n) {
+            root_hint_.resize(P.n);
+            for (int k = 0; k < P.n; ++k) root_hint_[k] = hint0_[post_.kept_cols[k]];
+        }
+        if (!root_hint_.empty() && opt_.restart_warm && lp.start_from_point(P, root_hint_)) {
+            const int st = lp.solve(0, deadline_);
+            ++stats_.ints["root_lp_from_hint"];
+            if (st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline()) {
+                stats_.strs["root_lp_algorithm"] = "hint";
+                return st;
+            }
+        }
         std::string mode = opt_.root_lp;
         if (mode == "auto") mode = P.n >= opt_.root_primal_ratio * std::max(1, P.m) ? "primal" : "dual";
         stats_.strs["root_lp_algorithm"] = mode;

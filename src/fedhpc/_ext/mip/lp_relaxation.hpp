@@ -324,6 +324,58 @@ public:
         for (int j = 0; j < n_; ++j) d[j] = S_.reduced_cost(j), status[j] = S_.var_status(m + j);
     }
 
+    // A basis from a point (a restart's parent LP optimum): the columns
+    // farthest inside their bounds and the slack rows' logicals basic, the
+    // rest at their nearer bound, exactly rows() basics (as the barrier's
+    // crossover chooses). P: the model this LP was built from, no cut rows
+    // yet; not for split free columns or a network form. False: not taken.
+    bool start_from_point(const MipModel& P, const std::vector<double>& xp) {
+        const int m = S_.rows();
+        const int ks = net_ ? net_->slacks() : 0;
+        const int tot = (int)S_.statuses().size();
+        if (m != m0_ || m0_ != P.m || (int)xp.size() != n_ || tot != m + n_ + ks || (net_ && slack0_ != n_)) return false;
+        for (int j = 0; j < n_; ++j)
+            if (neg_[j] >= 0) return false;
+        std::vector<char> want(tot, 1);
+        std::vector<std::pair<double, int>> score;   // (-distance to the nearer bound, variable)
+        for (int j = 0; j < n_; ++j) {
+            const double l = lb_[j], u = ub_[j], x = std::min(std::max(xp[j], l), u);
+            const double dl = std::isfinite(l) ? x - l : INFINITY, du = std::isfinite(u) ? u - x : INFINITY;
+            want[m + j] = du < dl ? 2 : 1;
+            if (l == u) continue;
+            score.push_back({-std::min(dl, du) / (1.0 + std::fabs(x)), m + j});
+        }
+        std::vector<double> act(m, 0.0);
+        for (int r = 0; r < m; ++r)
+            for (int e = P.rstart[r]; e < P.rstart[r + 1]; ++e) act[r] += P.val[e] * std::min(std::max(xp[P.col[e]], lb_[P.col[e]]), ub_[P.col[e]]);
+        // a block row (network form): its logical fixed at 0, its original
+        // row's slack a column (sigma s = r - a x, s in [0, ub])
+        for (int k = 0; k < ks; ++k) {
+            const int t = net_->slack_row[k];
+            const double sig = net_->slack_sigma[k], ub = net_->slack_ub[k];
+            const double r = sig > 0 ? P.row_hi[t] : P.row_lo[t];
+            const double v = std::min(std::max((r - act[t]) / sig, 0.0), ub);
+            const double dl = v, du = std::isfinite(ub) ? ub - v : INFINITY;
+            const int id = m + n_ + k;
+            want[id] = du < dl ? 2 : 1;
+            if (ub == 0.0) continue;
+            score.push_back({-std::min(dl, du) / (1.0 + std::fabs(v)), id});
+        }
+        for (int r = 0; r < m; ++r) {
+            if (net_ && net_->block_row[r]) continue;   // fixed at 0
+            const double lo = row_lo_[r], hi = row_hi_[r];
+            const double dl = std::isfinite(lo) ? act[r] - lo : INFINITY, dh = std::isfinite(hi) ? hi - act[r] : INFINITY;
+            if (lo == hi) continue;   // an equality row's logical is fixed: nonbasic unless needed
+            score.push_back({-std::max(0.0, std::min(dl, dh)) / (1.0 + std::fabs(act[r])), r});
+        }
+        std::sort(score.begin(), score.end());
+        int basic = 0;
+        for (size_t t = 0; t < score.size() && basic < m; ++t) want[score[t].second] = 0, ++basic;
+        for (int r = 0; r < m && basic < m; ++r)
+            if (want[r] != 0) want[r] = 0, ++basic;
+        return install(want, {});
+    }
+
     const std::vector<long long>& cut_ids() const { return *cut_ids_; }
     LpState state() const {
         LpState s;
