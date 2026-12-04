@@ -1107,3 +1107,27 @@ reproducible to debug, and a parallel search could never be made deterministic.
   - Merged.
 - Hard stop: sub-MIPs, root heuristics, arc-flow and symmetry no longer start past the limit, and
   symmetry's exact checks are budgeted. Overruns in v70: at most 74 s (square47), was 153 s.
+
+## Round 2026-12-04b: medium instances after work units (HiGHS comparisons)
+
+- Presolve wind-down (past max_seconds the cheap passes go on, the expensive ones stop, until a
+  round reduces < 0.01 %; HiGHS's fastPresolveLoop): ex10 solved (14 s; HiGHS 15.7).
+- Root IPM within its share's work (refused if ~20 iterations do not fit): dano3_3 solved (53 s).
+- fedlp: the primal clean-up after an optimal dual on the true bounds (HiGHS's HEkkDual): puriri's
+  warm cut re-solve 131 k -> 16.5 k pivots. Neutral on cls70 + Kramer.
+- Rejected: a root cut-loop budget floor of the root LP's work (lost hypothyroid-k1, mzzv42z).
+- Tree separation as HiGHS does it (`tree_cut_queue`: every node taken from the queue, rounds while
+  the bound rises > 1 %; off). mik-250-20-75-4's tree was 22x HiGHS's; with `tree_cut_max_depth=1000,
+  cut_age_limit=10` mik solves in 33-40 s and binkar10_1 in 20-26 s. Hurts neos-3627168-kasai: node
+  LPs with cuts take ~9x the pivots (not the stash churn: a stricter return threshold, an age
+  back-off and removal only at separation nodes did not help).
+- Stored bases mapped across removed tight cut rows are no longer repaired (HiGHS also drops a
+  mismatched basis): queue-node pivots 403 -> 98 (mik), 604 -> 278 (kasai).
+- A/B `treeq` (cls70 + Kramer, 60 s), queue separation vs default: medium +2 (binkar10_1, mik), flaky
+  +1 net, Kramer +1, but easy -2 (supportcase7 29 s -> limit, neos-1445765). No wrong answers. Left
+  off. In both easy losses the node LPs themselves slow down (supportcase7: 98 separations, node LP
+  5.7 -> 24.5 s), so a frequency rule cannot fix it (a gain rule on the gap to the cutoff lost mik
+  and did not save supportcase7). Next: bound the cut rows' cost in the node LPs (rows kept per node
+  LP, or cuts local to the subtree they were separated in), not the separation rate.
+- Root cut propagation (`root_cut_propagation`, HiGHS's cut-pool propagation) on kasai, mik,
+  binkar10_1, mc11, neos-911970: no gain.
