@@ -66,7 +66,7 @@ namespace fedmip {
     X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
-    X(int, tree_cuts_per_round) X(double, repair_time_share)
+    X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
 
 struct SolverOptions {
     double time_limit = 3600.0;
@@ -79,6 +79,7 @@ struct SolverOptions {
     bool gomory = false, covers = true, cmir = true, zerohalf = true;
     // HiGHS's path aggregation with lifted covers and c-MIR (cutgen.hpp)
     bool path_cuts = true;
+    bool path_cut_rows = true;   // path cuts aggregate the LP's cut rows too (HiGHS's)
     bool fj = true;
     long long fj_work = 20000000;
     // 0: fj.hpp (violated-row sampling); 1: fj_jump.hpp, the reference Feasibility
@@ -1416,7 +1417,11 @@ private:
             }
             if (o.path_cuts) {
                 Timed t(*this, "path_cuts");
-                std::vector<Cut> pc = path_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr,
+                // over the LP's rows, the cuts already in included (HiGHS's path
+                // separator aggregates the LP relaxation's rows: cuts on cuts)
+                const bool with_cuts = o.path_cut_rows && lp_->rows() > lp_->base_rows();
+                const MipModel PC = with_cuts ? with_cut_rows(P, *lp_) : MipModel();
+                std::vector<Cut> pc = path_cuts(with_cuts ? PC : P, x.data(), root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr,
                                                 PathCutOptions{},
                                                 std::min(Clock::now() + dur(0.03 * o.time_limit), sep_deadline));
                 for (Cut& c : pc) {   // fedmip's form: scaled to a largest |coefficient| of 1

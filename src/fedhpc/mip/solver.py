@@ -255,6 +255,8 @@ class MipOptions:
     # integers fixed there and that LP solved (HiGHS's repair), within this
     # share of the time limit (0: off)
     repair_time_share: float = 0.05
+    # root path cuts aggregate the LP's cut rows as well as the model's
+    path_cut_rows: bool = True
 
 
 @dataclass

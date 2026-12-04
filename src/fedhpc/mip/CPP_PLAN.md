@@ -1037,3 +1037,9 @@ snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
   is timing: root LP 48 s, dual bounds do not fire there). No wrong answers. Kept (sound, HiGHS's).
 - Still open on mik-250-20-75-4: our tableau/path separators gain less than HiGHS's there (to compare
   on HiGHS's presolved mik as was done for kasai).
+- mik-250-20-75-4 after restart (our model, 166 cols; HiGHS restarts to 165 too): HiGHS root -53585,
+  ours -53950; HiGHS's path separator alone is worth ~680 of it. HiGHS aggregates the LP's rows,
+  cuts included. `path_cut_rows` (default on): root path cuts over model + LP cut rows: -53859.
+- v64 (same run): path_cut_rows 41 solved / 186 feasible vs off 38 / 183 (+air05, mzzv42z, n2seq36q,
+  neos-1582420, neos17; -nu25-pr12, physiciansched6-2), better objective 52:29, sgm 43.2 vs 43.7.
+  No wrong answers. Default on.
