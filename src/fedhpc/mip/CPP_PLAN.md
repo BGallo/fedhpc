@@ -985,3 +985,7 @@ scripts/highs_rule_ablation.py switches HiGHS's rules off one at a time to name 
   and the root loop runs out of time near 47487; 200/round reaches 48624 there. MIPLIB v60
   `cuts_per_round=200`: 38 = 38 solved, better obj 33:31. A wash; 50 stays. The lead is HiGHS-like
   adaptive selection (score cut-off, no fixed count), not a larger fixed count.
+- MIPLIB v61: `root_cut_score_mode=1` (HiGHS's pool score, adaptive threshold) with the per-round cap
+  lifted (`cuts_per_round=1000`): 37 vs 38 solved (+neos-3381206-awhea, ns1116954; -neos-1445765,
+  physiciansched6-2, piperout-08), better obj 54:51. Also a wash: selection count/score is not the lever.
+  No wrong answers.
