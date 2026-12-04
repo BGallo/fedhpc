@@ -302,6 +302,7 @@ struct Stats {
     long long residual_checks = 0, residual_refactors = 0;
     // infeasibility verdicts whose Farkas vector failed certified_infeasible()
     long long uncertified_infeasible = 0;
+    long long slack_restarts = 0;   // crash bases replaced by the slack basis for the dual
     int dual_status = -1;   // the last dual phase's Status
     double post_dual_infeas = -1;
     double t_select = 0, t_ftran = 0, t_ratio = 0, t_pivot = 0, t_refactor = 0, t_sift = 0;
@@ -614,7 +615,9 @@ private:
     // Logical basis, except that an equality row takes a structural
     // singleton column with a positive coefficient when there is one (the
     // master's artificials and null columns) — usually a feasible start.
-    void crash() {
+    // logicals_only: the slack basis (no hinted or singleton structurals),
+    // the dual's start when the crash basis is not flippable to dual feasible
+    void crash(bool logicals_only = false) {
         dse_exact_ = false, dse_approx_ = false;
         const int m = M_.rows(), n = M_.cols();
         for (int j = 0; j < n; ++j) {
@@ -629,6 +632,7 @@ private:
         // hinted columns (e.g. a known feasible solution's) take an equality
         // row they touch, before the singleton crash
         for (int j : hint_) {
+            if (logicals_only) break;
             if (j < m || j >= n || st_[j] == DEAD) continue;
             const int* ix = M_.col_idx(j);
             const double* v = M_.col_val(j);
@@ -640,7 +644,7 @@ private:
                 }
             }
         }
-        for (int j = m; j < n; ++j) {
+        for (int j = m; j < n && !logicals_only; ++j) {
             if (st_[j] == DEAD || M_.col_nnz(j) != 1) continue;
             const int r = M_.col_idx(j)[0];
             const double a = M_.col_val(j)[0];
@@ -2534,9 +2538,11 @@ private:
     }
 
     Status solve_impl() {
+        bool crashed_here = false;
         if (!basis_valid_) {
             crash();
             if (!basis_valid_) return Status::Numerical;
+            crashed_here = true;
         }
         // a warm basis that lost only primal feasibility: dual simplex
         // flips: at any size when the LP is primal infeasible anyway (the
@@ -2544,7 +2550,7 @@ private:
         // (lpfirst's flip-start dual). A primal-feasible start with a few
         // dual infeasibilities is a primal phase 2's: flipping it handed
         // TI_N50_M2_R0's node LPs to long dual phases.
-        const bool infeasible_start = infeasibility() > opt.primal_tol;
+        bool infeasible_start = infeasibility() > opt.primal_tol;
         const bool try_flip = opt.dual_flip && M_.rows() >= opt.flip_min_rows() &&
                               (infeasible_start || M_.rows() >= 3000 || opt.force_flip_start);
         if (opt.dual && (try_flip || infeasible_start)) {
@@ -2555,6 +2561,19 @@ private:
             compute_y(), compute_d();
             bool df = dual_feasible();
             if (!df && try_flip) df = flip_to_dual_feasible();
+            // the crash's singleton structurals moved reduced costs of
+            // columns with one infinite bound to the wrong side: from the
+            // slack basis every such column is flippable or not, by its
+            // cost alone. snp-02-004-104's root went to the primal (60 s,
+            // unfinished); from the slack basis the dual takes 14 s.
+            if (!df && try_flip && crashed_here) {
+                crash(true);
+                if (!basis_valid_) return Status::Numerical;
+                infeasible_start = infeasibility() > opt.primal_tol;
+                compute_y(), compute_d();
+                df = dual_feasible() || flip_to_dual_feasible();
+                ++stats_.slack_restarts;
+            }
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
                 // out of budget: stop on the dual's basis. Falling through,
