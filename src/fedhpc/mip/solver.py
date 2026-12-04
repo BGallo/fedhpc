@@ -63,6 +63,10 @@ class MipOptions:
     presolve: bool = True
     presolve_options: dict = field(default_factory=dict)   # presolve()'s switches (doubletons=False, ...)
     cut_rounds: int = 200
+    cut_warm_perturb: bool = True         # the root cut loop's warm re-solves in the tree's dual perturbation mode (mode 2 is for the cold root LP)
+    sb_highs: bool = False                # HiGHS's reliability branching: 8 observations, sliding budget, every unreliable candidate
+    sb_highs_reliability: int = 8
+    sb_degeneracy: float = 0.0            # no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off, treeq2 neutral-negative)
     sub_work_stop: bool = True            # a sub-MIP's (RENS, RINS) tree stops at its work budget, not only the wall clock
     node_lp_cold: bool = True             # a warm node LP past 3x the cold root LP's pivots goes on cold (as cut re-solves)
     cuts_per_round: int = 50
@@ -262,7 +266,8 @@ class MipOptions:
     # pool, tree_cut_max_rows in all; node bases saved before an append get
     # the new rows' logicals basic
     tree_cut_frequency: int = 0
-    tree_cut_queue: bool = False          # HiGHS's node separation: every node from the queue, rounds while the bound rises
+    tree_cut_queue: bool = True           # HiGHS's node separation: every node from the queue, rounds while the bound rises (not on schedules)
+    tree_cut_queue_sched: bool = False    # ... on detected schedule structure too (treeq2: Kramer -1)
     tree_cut_queue_rows: int = 300        # ... at most this many cut rows in the node LPs (aged out at 10 slack solves)
     tree_cut_rounds: int = 10
     cut_age_pin: bool = True              # aged tree cuts tight in an open node's stored basis stay in the LP

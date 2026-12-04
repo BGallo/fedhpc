@@ -64,9 +64,9 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
-    X(int, callback_frequency) X(bool, tree_cut_queue) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
+    X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
 
 struct SolverOptions {
@@ -186,6 +186,10 @@ struct SolverOptions {
     int root_dual_stall_mode = -1;  // 2 (HiGHS exact perturbation, cold restart on stall): v35 +1 solved, objectives 12 better vs 20 worse; off
     bool cut_resolve_cold = false;   // a cut round's stalled warm re-solve restarts cold (fedlp's crash basis); off: the round budget ran out first on comp07-2idx
     bool node_lp_cold = true;   // a warm node LP past 3x the cold root LP's pivots goes on cold (search.hpp)
+    bool cut_warm_perturb = true;  // the root cut loop's re-solves under the tree's dual perturbation mode
+    bool sb_highs = false;        // HiGHS's reliability branching scheme (search.hpp)
+    int sb_highs_reliability = 8;
+    double sb_degeneracy = 0.0;   // no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off - treeq2 neutral-negative)
     bool sub_work_stop = true;  // a sub-MIP's tree stops at its work limit (its budget), not only the wall clock
     // the dual's cost perturbation in every LP of a schedule (-1: lp_options').
     // HiGHS's size (fedlp mode 1) on Kramer: node LPs of AF_N100_M5_R0 stalled
@@ -272,7 +276,8 @@ struct SolverOptions {
     // tree_cut_frequency nodes (0: off) at depth <= tree_cut_max_depth,
     // tree_cuts_per_round at a time, tree_cut_max_rows in all
     int tree_cut_frequency = 0, tree_cut_max_depth = 10;
-    bool tree_cut_queue = false;   // separation at every node from the queue (HiGHS; search.hpp)
+    bool tree_cut_queue = true;    // separation at every node from the queue (HiGHS; search.hpp)
+    bool tree_cut_queue_sched = false;   // ... on schedule structure too (off: treeq2 lost Kramer)
     long long tree_cut_queue_rows = 300;      // ... with at most this many cut rows in the LP (aged at 10)
     int tree_cut_rounds = 10;
     bool cut_age_pin = true;       // aged tree cuts tight in a stored basis stay (search.hpp)
@@ -983,7 +988,11 @@ private:
         stats_.ints["nodes"] += r.nodes;
         for (const char* k : {"pruned_nodes", "infeasible_nodes", "lp_cutoffs", "proofs", "proofs_rejected", "conflict_rows",
                               "strong_branches", "lp_failures", "rc_fixed", "sym_generators", "sym_perms", "sym_orbitopes",
-                              "sym_orbitope_fixed", "sym_orbital_fixed", "sym_infeasible", "sym_rejected"})
+                              "sym_orbitope_fixed", "sym_orbital_fixed", "sym_infeasible", "sym_rejected",
+                              // the restarted search's counters (strong_iterations, dive_iterations were lost)
+                              "strong_iterations", "dive_iterations", "degeneracy_checks", "degenerate_nodes",
+                              "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
+                              "cuts_aged", "cuts_readded", "node_rc_fixed", "lp_failures"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
@@ -1521,6 +1530,12 @@ private:
     }
 
     double root_cuts(double root_obj) {
+        // the cut loop's warm re-solves under the tree's perturbation: the
+        // root's mode 2 (HiGHS's initialiseCost) is for the cold root LP; on
+        // a warm dual degenerate basis it flips many boxed columns at once and
+        // the dual drifts (neos-3402294-bobin: the first round's 31 cuts never
+        // re-solved, 0.07 s / 115 pivots in mode 0 - and they close the gap)
+        if (opt_.cut_warm_perturb && !sched_lp_) lp_->options().dual_perturb_mode = opt_.lp_options.dual_perturb_mode;
         const MipModel& P = P_;
         LpRelaxation& lp = *lp_;
         const SolverOptions& o = opt_;
@@ -2023,6 +2038,7 @@ private:
         so.time_limit = o.time_limit, so.elapsed0 = elapsed(), so.node_limit = o.node_limit;
         so.work_limit = work_limit_, so.work_rate = o.work_rate, so.work_wall_factor = o.work_wall_factor;
         so.stop_at_work_limit = o.sub_mip && o.sub_work_stop;
+        so.sb_degeneracy = o.sb_degeneracy, so.sb_highs = o.sb_highs, so.sb_highs_reliability = o.sb_highs_reliability;
         so.node_cold_cap = o.node_lp_cold ? std::max(5000LL, 3 * root_lp_pivots_) : 0;
         so.gap_rel = o.gap_rel, so.gap_abs = o.gap_abs, so.int_tol = o.int_tol, so.feas_tol = o.feas_tol;
         so.int_obj = int_obj_, so.heuristics = o.heuristics, so.dive_frequency = o.dive_frequency;
@@ -2046,7 +2062,11 @@ private:
         // (gating it on the share of the gap the root's cuts closed failed:
         // after a restart the kept cuts are in the root LP, and against an
         // early incumbent the share is tiny where it helps - 2026-12-04)
-        const bool queue = o.tree_cut_queue && !o.sub_mip;
+        // ... nor on schedules (A/B treeq2: MIPLIB +3 solved and 11 of 12
+        // changed objectives better, Kramer -1 and 9 of 11 worse: their node
+        // LPs cost hundreds of pivots and the root's cuts close little there)
+        const bool sched_struct = (bool)sched_ || o.sched_hint;
+        const bool queue = o.tree_cut_queue && !o.sub_mip && (o.tree_cut_queue_sched || !sched_struct);
         so.tree_cut_queue = queue, so.tree_cut_rounds = o.tree_cut_rounds, so.cut_age_pin = o.cut_age_pin, so.cut_age_pin_nodes = o.cut_age_pin_nodes;
         so.tree_cut_max_rows = queue ? std::min(o.tree_cut_max_rows, o.tree_cut_queue_rows) : o.tree_cut_max_rows;
         so.cut_age_limit = queue && o.cut_age_limit <= 0 ? 10 : o.cut_age_limit;
@@ -2197,6 +2217,8 @@ private:
         add("dive_iterations", es.dive_iterations), add("lp_failures", es.lp_failures);
         add("perturb_switches", es.perturb_switches);
         add("node_lps_cold", es.node_lps_cold);
+        add("degeneracy_checks", es.degeneracy_checks);
+        add("degenerate_nodes", es.degenerate_nodes);
         add("conflict_rows", es.conflict_rows), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
         add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period);
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);

@@ -305,6 +305,39 @@ public:
         for (int j = 0; j < n_; ++j) out[j] = S_.value(j) - (neg_[j] >= 0 ? S_.value(neg_[j]) : 0.0);
     }
 
+    // HiGHS's computeLPDegneracy: how dual degenerate the optimal LP is.
+    // Nonbasic columns (and inequality rows' logicals) with a nonzero
+    // reduced cost are the ones a branching change can move the objective
+    // through; when few of the free directions have one (share >= 0.8) or
+    // the LP has many more columns than rows, strong branching measures
+    // ties: 10^(10 (share - 0.7)) times 10 * columns/rows (each 1 below its
+    // threshold). >= 10: HiGHS skips strong branching at the node.
+    double degeneracy(double tol = 1e-7) const {
+        const int m = S_.rows(), nc = S_.cols();
+        const std::vector<double> y = S_.duals();
+        long long fixed_rows = 0, ineq = 0, basic_eq = 0, fixed_cols = 0, already = 0;
+        for (int r = 0; r < m && r < (int)row_lo_.size(); ++r) {
+            const bool basic = S_.var_status(r) == 0;
+            if (row_lo_[r] != row_hi_[r]) {
+                ++ineq;
+                if (!basic && r < (int)y.size() && std::fabs(y[r]) > tol) ++fixed_rows;
+            } else if (basic) {
+                ++basic_eq;
+            }
+        }
+        for (int id = 0; id < nc; ++id) {
+            if (S_.var_status(m + id) == 0) continue;
+            if (std::fabs(S_.reduced_cost(id)) > tol) ++fixed_cols;
+            else if (S_.lbound(id) == S_.ubound(id)) ++already;
+        }
+        const double base = (double)(nc - already + ineq + basic_eq - m);
+        const double share = base > 0 ? 1.0 - (double)(fixed_cols + fixed_rows) / base : 0.0;
+        const double ratio = m > 0 ? (double)(nc + ineq + basic_eq - fixed_cols - fixed_rows - already) / m : 1.0;
+        const double f1 = share < 0.8 ? 1.0 : std::pow(10.0, 10.0 * (share - 0.7));
+        const double f2 = ratio < 2.0 ? 1.0 : 10.0 * ratio;
+        return f1 * f2;
+    }
+
     // per problem column: reduced cost and fedlp status (0 basic, 1 at
     // lower, 2 at upper); a split free column reads as basic (no bound)
     void reduced_costs(std::vector<double>& d, std::vector<char>& status) const {

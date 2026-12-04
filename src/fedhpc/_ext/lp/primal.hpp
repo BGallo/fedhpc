@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <vector>
 
@@ -246,6 +247,10 @@ struct Options {
     // base from the largest cost (dual_phase); 2: HiGHS's HEkk::initialiseCost
     // exactly (basic columns too, by bound type, a fixed value per column)
     int dual_perturb_mode = 0;
+    // reject a dual pivot whose row and column values disagree by 1e-7 of the
+    // smaller on an updated factor (HiGHS's updateVerify). Off: on bobin's
+    // drifting warm re-solve it fired twice and changed nothing
+    bool dual_reject_unstable = false;
     // mode 2: wrong-signed boxed nonbasics flip bounds (HiGHS) instead of a cost shift to d_j = 0
     bool dual_perturb_flip = true;
     // mode 2's size over HiGHS's base. x10 on the 25 MIPLIB root LPs either
@@ -295,6 +300,7 @@ struct Stats {
     long long majors = 0;   // multiple pricing's full re-pricings
     long long parallel_passes = 0;
     long long dual_flips = 0, bfrt_flips = 0;
+    long long unstable_rejects = 0;   // dual pivots rejected for row/column disagreement (dual_reject_unstable)
     // why the last dual phase stopped short: 1 no entering column (dual
     // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one,
     // 4 noise pivots only
@@ -2031,8 +2037,24 @@ private:
         if (past_objective_limit()) return Status::ObjectiveLimit;
         stall_it0_ = stats_.dual_iterations, stall_obj_ = -kInf;
         const long long stall_window = std::max<long long>(2000, m / 4);
+        static const bool dtrace = std::getenv("FEDLP_DUAL_TRACE") != nullptr;
         while (true) {
             if (out_of_budget()) return Status::IterationLimit;
+            static const long long tr_from = std::getenv("FEDLP_DUAL_TRACE_FROM") ? std::atoll(std::getenv("FEDLP_DUAL_TRACE_FROM")) : -1;
+            static const long long tr_to = std::getenv("FEDLP_DUAL_TRACE_TO") ? std::atoll(std::getenv("FEDLP_DUAL_TRACE_TO")) : -1;
+            if (dtrace && (stats_.dual_iterations % 250 == 0 || (stats_.dual_iterations >= tr_from && stats_.dual_iterations <= tr_to))) {
+                double sinf = 0.0;
+                for (int i : inf_list_) sinf += std::fabs(infeas_[i]);
+                long long ndi = 0;
+                double mdi = 0.0;
+                for (int j = 0; j < n; ++j) {
+                    if (st_[j] == BASIC || st_[j] == DEAD || dfix_[j]) continue;
+                    const double v = st_[j] == AT_LB ? -d_[j] : (st_[j] == AT_UB ? d_[j] : std::fabs(d_[j]));
+                    if (v > 1e-9) ++ndi, mdi = std::max(mdi, v);
+                }
+                std::fprintf(stderr, "dual it %lld repairs %lld dinf %lld max %.2e obj %.12g infeasible rows %zu sum %.3e flips %lld unstable %lld rejected %lld\n", (long long)stats_.dual_iterations, (long long)stats_.basis_repairs, ndi, mdi,
+                             objective(), inf_list_.size(), sinf, (long long)stats_.bfrt_flips, (long long)stats_.stability_refactors, (long long)stats_.unstable_rejects);
+            }
             if (stall_watch_ && stats_.dual_iterations - stall_it0_ >= stall_window) {
                 const double ob = objective();
                 if (ob < stall_obj_ + 1e-6 * (1.0 + std::fabs(ob))) return Status::Stalled;
@@ -2409,6 +2431,25 @@ private:
                     ++stats_.taboo_pivots;
                 }
                 continue;
+            }
+            // HiGHS's updateVerify: the pivot from the row (BTRAN, PRICE) and
+            // from the column (FTRAN) disagree by more than 1e-7 of the smaller:
+            // on an updated factor the basis change is rejected, the factor
+            // rebuilt and the iteration priced again. Accepted and refactorised
+            // after (the old rule), neos-3402294-bobin's warm re-solve with 31
+            // cuts went from 24 such pivots to a dual objective of -1.3e6 and
+            // never finished (0.07 s and 115 pivots without them) - that drift
+            // turned out not to come from such pivots (2 rejected; see dual_perturb_mode)
+            if (opt.dual_reject_unstable && since_refactor_ > 0) {
+                const double a1 = std::fabs(arow[q]), a2 = std::fabs(arq);
+                if (std::fabs(a1 - a2) > 1e-7 * std::min(a1, a2)) {
+                    for (int j : nzj) inz[j] = 0;
+                    ++stats_.unstable_rejects;
+                    if (++stall_refactors > 20) { stats_.dual_exit = 4; return Status::Numerical; }
+                    if (!refactor(!ws)) { stats_.dual_exit = 2; return Status::Numerical; }
+                    all_infeas();
+                    continue;
+                }
             }
             stall_refactors = 0;
             if (!taboo_.empty()) taboo_.clear(), taboo_var_ = -1;

@@ -43,6 +43,8 @@ public:
         return std::max(f * value(0, j), eps) * std::max((1 - f) * value(1, j), eps);
     }
     bool unreliable(int j) const { return std::min(cnt_[0][j], cnt_[1][j]) < reliability_; }
+    void set_reliability(int r) { reliability_ = r; }
+    int reliability() const { return reliability_; }
 
 private:
     std::vector<double> sum_[2];
@@ -64,7 +66,8 @@ struct BranchDecision {
 inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std::vector<double>& x,
                                     const std::vector<int>& cands, const std::vector<double>& lb,
                                     const std::vector<double>& ub, double obj, double cutoff, int max_strong,
-                                    long long iteration_limit, const Budget& deadline, int lookahead = 4) {
+                                    long long iteration_limit, const Budget& deadline, int lookahead = 4,
+                                    long long pivot_budget = -1) {
     const int nc = (int)cands.size();
     std::vector<double> f(nc), score(nc);
     for (int k = 0; k < nc; ++k) {
@@ -97,7 +100,10 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     if (std::isfinite(cutoff)) lp.set_objective_limit(cutoff);
     int best_k = order[0], no_better = 0;
     double best_s = -1.0;
+    const long long it_start = lp.iterations();
     for (int k : to_test) {
+        // HiGHS: strong branching goes on while its pivot budget lasts
+        if (pivot_budget >= 0 && lp.iterations() - it_start > pivot_budget && best_s >= 0.0) break;
         const int j = cands[k];
         const double v = x[j];
         double gains[2];

@@ -52,7 +52,7 @@ namespace fedmip {
 // SearchOptions' fields, for option dictionaries: X(type, name)
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
-    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap)                              \
+    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(int, sb_highs_reliability)                              \
     X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
@@ -72,6 +72,9 @@ struct SearchOptions {
     double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
     bool stop_at_work_limit = false;   // the tree stops at work_limit (sub-MIPs: their budget)
     long long node_cold_cap = 0;       // a warm node LP past this many pivots goes on cold (0: never)
+    double sb_degeneracy = 0.0;        // no strong branching at a node LP this degenerate (HiGHS's 10; 0: off)
+    bool sb_highs = false;             // HiGHS's reliability branching (budget, sliding reliability, every candidate)
+    int sb_highs_reliability = 8;      // its observations a direction (mip_pscost_minreliable)
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
@@ -167,6 +170,7 @@ struct SearchStats {
     long long lp_cutoffs = 0;   // node LPs the dual stopped at the cutoff
     long long perturb_switches = 0;   // trees whose node LPs moved to perturb_switch_mode
     long long node_lps_cold = 0;      // warm node LPs past node_cold_cap re-solved cold
+    long long degeneracy_checks = 0, degenerate_nodes = 0;   // branchings measured / without strong branching
     long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
@@ -1398,9 +1402,38 @@ private:
             const double t0 = lp().seconds();
             const long long sb_used = stats_.strong_iterations;
             const long long node_its = total_iterations() - sb_used;
-            const bool sb_ok = sb_used <= opt_.strong_budget_start + opt_.strong_budget_ratio * node_its;
+            bool sb_ok = sb_used <= opt_.strong_budget_start + opt_.strong_budget_ratio * node_its;
+            // HiGHS: no strong branching at a dual degenerate node LP (its
+            // children's values tie; Kramer arc-flow nodes spent 40 % of
+            // their pivots there where HiGHS spends none)
+            if (sb_ok && opt_.sb_degeneracy > 0) {
+                const double fac = lp().degeneracy();
+                ++stats_.degeneracy_checks;
+                if (fac >= opt_.sb_degeneracy) sb_ok = false, ++stats_.degenerate_nodes;
+            }
             BranchDecision dec;
-            {
+            if (opt_.sb_highs) {
+                // HiGHS's reliability scheme (HighsSearch::branch): reliable
+                // at 8 observations a direction, every unreliable candidate
+                // strong-branched to optimality while the budget lasts
+                // (100000 + half the other pivots, a quarter of it through the
+                // first restarts); past half the budget the reliability slides
+                // to 1, past all of it to 0 (pseudocosts alone)
+                const long long other = std::max(0LL, total_iterations() - sb_used - stats_.dive_iterations);
+                const long long sbmax = (100000 + other / 2) >> 2;
+                int minrel = opt_.sb_highs_reliability;
+                if (sb_used > sbmax) minrel = 0;
+                else if (sb_used > sbmax / 2) {
+                    const double red = (double)(sb_used - sbmax / 2) / (double)std::max(1LL, sbmax - sbmax / 2);
+                    minrel = std::min(minrel, (int)(minrel - red * (minrel - 1)));
+                }
+                if (!sb_ok) minrel = 0;   // a degenerate node LP
+                pc_.set_reliability(minrel);
+                Timer t(*this, "branching");
+                dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), minrel > 0 ? 1 << 30 : 0,
+                                    opt_.node_cold_cap > 0 ? opt_.node_cold_cap : 0, deadline_, 1 << 30,
+                                    std::max(0LL, sbmax - sb_used));
+            } else {
                 Timer t(*this, "branching");
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
                                     opt_.strong_iteration_limit, deadline_);
