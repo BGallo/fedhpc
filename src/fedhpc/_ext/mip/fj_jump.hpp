@@ -447,7 +447,8 @@ inline bool run_feasibility_jump(int m, int n, const int* rstart, const int* col
     size_t counted = 0;
     s.solve(x0.data(), [&](const Status& st) {
         if (st.solution) found = true, x.assign(st.solution, st.solution + n);
-        fedmip::add_work((long long)(st.totalEffort - counted)), counted = st.totalEffort;
+        // effort counts entries; a move's bookkeeping costs ~3x one (bohle: 9.7 s at 9.6e7 units/s)
+        fedmip::add_work(3 * (long long)(st.totalEffort - counted)), counted = st.totalEffort;
         return st.effortSinceLastImprovement > maxSince || st.totalEffort > maxTotal || deadline.over();
     });
     return found;

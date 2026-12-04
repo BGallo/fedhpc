@@ -211,7 +211,8 @@ public:
         cleanups_ += S_.stats().cleanups;
         // the interior point's work: its factorisations' flops (symbolic, deterministic)
         {
-            const long long w = S_.stats().work + (long long)((double)S_.last_ipm().iterations * S_.last_ipm().flops);
+            // (blocked dense kernels: ~4 flops per unit; dano3_5 counted 2.3e9 units/s at 1)
+            const long long w = S_.stats().work + (long long)(0.25 * (double)S_.last_ipm().iterations * S_.last_ipm().flops);
             work_ += w, add_work(w);
         }
         barrier_status_ = S_.crossover_skipped_ ? 5 : S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;

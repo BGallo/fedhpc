@@ -76,7 +76,7 @@ struct SolverOptions {
     // also stops at work_wall_factor x its share of the time (a safety net
     // for components whose work is underestimated). The time limit alone
     // ends the solve.
-    double work_limit = 0.0, work_rate = 3.1e8, work_wall_factor = 4.0;
+    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
     // threads for the solve (work.hpp Worker tasks; 1: all inline). The
     // result depends on the count, never on the scheduling.
     int threads = 1;
@@ -341,7 +341,10 @@ public:
             po.enum_seconds = std::min(po.enum_seconds, 0.15 * o.time_limit);
             po.max_seconds = std::min(po.max_seconds, std::max(1.0, 0.1 * o.time_limit));
             po.work_rate = o.work_rate, po.hard_seconds = 0.5 * o.time_limit;
-            PresolveResult pr = fedmip::presolve(P0_, po);
+            PresolveResult pr = [&] {
+                Timed t(*this, "presolve");
+                return fedmip::presolve(P0_, po);
+            }();
             stats_.have_presolve = true, stats_.presolve = pr.stats;
             post_ = std::move(pr.post);
             if (pr.stats.status != "reduced")
@@ -393,14 +396,15 @@ public:
         if ((o.heuristics && o.schedule_heuristic) || o.time_branching) detect_schedules();
         sched_lp_ = ((bool)sched_ || o.sched_hint) && o.sched_dual_perturb_mode >= 0;
         if (sched_lp_) lp_->options().dual_perturb_mode = o.sched_dual_perturb_mode;
-        // Feasibility jump on a worker (threads >= 2) while the root LP
-        // solves; its point is offered after the root LP either way
-        std::unique_ptr<Worker<FjOut>> fj_worker;
+        // Feasibility jump before the root LP, finished there (HiGHS's): its
+        // point can close the gap on the trivial bound before an expensive
+        // root LP (ns1116954: 3.4 s vs a 60 s root LP) and is the cutoff of
+        // the cut loop's probing (hypothyroid-k1). Overlapping it with the
+        // root LP (a Worker joined after it, MIPLIB v68) lost both.
         if (o.heuristics && o.fj && !o.sub_mip && !sched_) {
             // (scheduling structure: list scheduling after the LP does better)
             Timed t(*this, "feasibility_jump");
-            if (o.fj_engine == 1 && !fj_jump_ran_) fj_worker = start_fj_jump(0);
-            else feasibility_jump(nullptr, 0, 0.0);
+            feasibility_jump(nullptr, 0, 0.0);
         }
         // the bound from the column bounds alone (0 on a feasibility problem):
         // reported when the root LP does not finish, and enough with an incumbent on it
@@ -429,11 +433,7 @@ public:
             st = root_lp();
             root_lp_work_ = work() - w0;
         }
-        if (fj_worker) {
-            Timed t(*this, "feasibility_jump");
-            finish_fj_jump(fj_worker->join());
-            fj_worker.reset();
-        }
+
         if (o.cliques) {
             Timed t(*this, "cliques");
             build_cliques();
@@ -625,11 +625,12 @@ private:
         MipSolver& s;
         const char* key;
         Clock::time_point t0;
-        long long it0;
+        long long it0, w0;
         Timed(MipSolver& s_, const char* k)
-            : s(s_), key(k), t0(Clock::now()), it0(s_.lp_ ? s_.lp_->iterations() : 0) {}
+            : s(s_), key(k), t0(Clock::now()), it0(s_.lp_ ? s_.lp_->iterations() : 0), w0(work_now()) {}
         ~Timed() {
             s.stats_.time[key] += std::chrono::duration<double>(Clock::now() - t0).count();
+            s.stats_.ints[std::string("work.") + key] += work_now() - w0;   // per phase (nested phases count twice)
             if (s.lp_) s.stats_.pivots[key] += s.lp_->iterations() - it0;
         }
     };

@@ -1311,7 +1311,10 @@ inline std::vector<Cut> path_cuts(const MipModel& P, const double* x, const doub
                 return false;
             };
             while ((int)path.size() != o.max_path) {
+                if (deadline.over()) break;
                 current(false);
+                // the aggregation's update, the candidate scan, the MIR tried on it
+                add_work(16 * (long long)bi.size() + 256);
                 bool substituted = false;
                 int best_out = -1, best_in = -1;
                 double out_val = 0.0, out_dist = 0.0, in_val = 0.0, in_dist = 0.0;

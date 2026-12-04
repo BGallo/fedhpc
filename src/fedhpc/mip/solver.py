@@ -50,7 +50,7 @@ class MipOptions:
     # work_limit (0: time_limit * work_rate); each phase also stops at
     # work_wall_factor x its share of the time
     work_limit: float = 0.0
-    work_rate: float = 3.1e8
+    work_rate: float = 4e8
     work_wall_factor: float = 4.0
     # threads: tasks on workers (C++ Worker), joined at fixed points; the
     # result depends on the count, never on the scheduling

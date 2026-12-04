@@ -167,7 +167,7 @@ struct PresolveOptions {
     // The *_seconds budgets above are seconds at this rate of work units
     // (work.hpp: entry visits, deterministic); max_seconds also holds on the
     // clock at 4x (work the counts miss)
-    double work_rate = 3.1e8;
+    double work_rate = 4e8;
     double hard_seconds = 1e30;   // the solve's limit: no new round or probe past it, on the clock
 };
 
@@ -226,6 +226,12 @@ public:
             st_.rounds = rnd + 1;
             bool changed = false;
             build_cur();
+            {   // a round's passes over the rows (singletons, doubletons, parallel rows, ...): an estimate
+                long long nz = 0;
+                for (int i = 0; i < m_; ++i)
+                    if (row_alive_[i]) nz += (long long)cur_[i].size();
+                add_work(30 * nz);
+            }
             // --- 1. fixed columns
             {
                 std::vector<int> fx;
@@ -1209,6 +1215,7 @@ private:
             if (ok1) ok1 = branch_dual(lev);
             if (ok1) snapshot(prop, lev, c1, l1, u1);
             prop.undo(lev);
+            add_work(4 * (long long)(pc0.size() + pc1.size() + c0.size() + c1.size()));   // the snapshots
             if (!ok0 && !ok1) return -1;
             if (!ok0 || !ok1) {
                 const double v = !ok0 ? 1.0 : 0.0;
@@ -1712,7 +1719,7 @@ private:
     Clock::time_point t_start_ = Clock::now();   // run()'s start (max_seconds)
     long long w_start_ = 0;                      // the work then
     // work units as seconds at the nominal rate: the budgets' deterministic clock
-    double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 3.1e8); }
+    double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 4e8); }
     // past max_seconds of work, or of 4x the time (work the counts miss)
     bool over_max_seconds() const {
         const double el = std::chrono::duration<double>(Clock::now() - t_start_).count();
@@ -1748,6 +1755,9 @@ private:
                 const int la = sublit(a), lb = sublit(b);
                 if (la >= 0 && lb >= 0) T.add({la, lb}), ++st_.probe_cliques;
             }
+            // a clique table insertion merges with the literals' cliques (~4 us
+            // each on cod105's 394 k: 1.5 s of presolve that counted nothing)
+            add_work(1000LL * (long long)probe_edges_.size());
         }
         auto is_bin = [&](int k) { return sub.integer[k] && sub.lb[k] == 0.0 && sub.ub[k] == 1.0; };
         // packing rows: literals (2k: x_k active, 2k+1: 1 - x_k), the side used
