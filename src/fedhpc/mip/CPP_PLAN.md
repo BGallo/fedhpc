@@ -1005,3 +1005,17 @@ snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
   1e-7 row/column check). Without the guard: 107 refactors but 21 taboo pivots and 9 basis repairs,
   stuck at 96 (optimum 100); guard at 1e8 similar, at 1e6 worse. Not adopted: needs Markowitz-threshold
   escalation (HiGHS raises it on trouble) rather than a different guard.
+
+### Kantorovich cutting stock; MIPLIB v62 (2026-12-04)
+
+- neos-3381206-awhea (475 identical bins, 4 item types, capacity 100) is cutting stock in assignment
+  form: HiGHS closes it by symmetry handling (282 nodes); our root bound 452 was better than HiGHS's
+  450.2 but the tree sat at 452 for 40 k nodes (with the optimum as cutoff too; tree cuts, strong
+  branching, conflicts, objective propagation made no difference). 39d9017: kantorovich.hpp detects
+  the shape and solves its knapsack arc-flow model with ArcFlowSolver: 453 proven at the root in 0.0 s.
+  The only MIPLIB 2017 instance with it (bppc4-08 has conflict rows; fhnw-binpack4-* have no objective).
+- v62 (slack-basis dual start + Kantorovich): 39 solved vs v60 38 (+n2seq36q, awhea, ns1116954;
+  -mzzv42z, neos17), 186 vs 183 feasible, sgm 43.5 vs 44.8, better obj 30:22. No wrong answers.
+- Next: symmetry in general (orbitopes / orbital fixing; HiGHS has both) for the identical-machine
+  and identical-bin models the detector does not cover; tree size on mik-250-20-75-4 (HiGHS 4.8 k
+  nodes vs our 97 k), binkar10_1 (1.4 k vs 36 k), neos-3627168-kasai (1.4 k vs 47 k).
