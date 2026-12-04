@@ -357,3 +357,42 @@ def test_dominated_columns_keep_the_optimum(seed):
     if a.status == "optimal":
         assert b.objective == pytest.approx(a.objective, abs=1e-6)
         assert P.is_feasible(b.x)
+
+
+def _kantorovich_cutting_stock(seed, equality):
+    """K identical bins (binary y_k, cost 1), item counts x_kt with capacity
+    rows sum_t w_t x_kt - C y_k <= 0 and demand rows sum_k x_kt (=, >=) d_t."""
+    import scipy.sparse as sp
+    rng = np.random.default_rng(seed)
+    T, C = int(rng.integers(2, 5)), int(rng.integers(20, 60))
+    w = rng.integers(3, C // 2 + 1, size=T)
+    d = rng.integers(1, 6, size=T)
+    K = int(d.sum())
+    n = K * (T + 1)
+    rows, cols, vals = [], [], []
+    for k in range(K):
+        y = k * (T + 1)
+        rows.append(k), cols.append(y), vals.append(-float(C))
+        for t in range(T):
+            rows += [k, K + t]
+            cols += [y + 1 + t, y + 1 + t]
+            vals += [float(w[t]), 1.0]
+    A = sp.csr_matrix((vals, (rows, cols)), shape=(K + T, n))
+    row_lo = np.r_[np.full(K, -np.inf), d.astype(float)]
+    row_hi = np.r_[np.zeros(K), d.astype(float) if equality else np.full(T, np.inf)]
+    lb = np.zeros(n)
+    ub = np.array([1.0 if j % (T + 1) == 0 else float(C // w[j % (T + 1) - 1]) for j in range(n)])
+    c = np.array([1.0 if j % (T + 1) == 0 else 0.0 for j in range(n)])
+    return MipProblem(A, row_lo, row_hi, lb, ub, c, np.ones(n, dtype=bool))
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("equality", [True, False])
+def test_kantorovich_cutting_stock_matches_gurobi(seed, equality):
+    from fedhpc.mip import solve
+    P = _kantorovich_cutting_stock(seed, equality)
+    r = solve(P, time_limit=30)
+    assert "kantorovich_bins" in r.stats   # detected (kantorovich.hpp)
+    assert r.status == "optimal"
+    assert P.is_feasible(r.x)
+    assert abs(r.objective - gurobi_opt(P)) < 1e-6

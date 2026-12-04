@@ -31,6 +31,7 @@
 #include "mps.hpp"
 #include "heuristics.hpp"
 #include "arcflow.hpp"
+#include "kantorovich.hpp"
 #include "implications.hpp"
 #include "machine_sched.hpp"
 #include "lp_relaxation.hpp"
@@ -1091,12 +1092,22 @@ private:
         // the structure; points go down by restrict_
         const MipModel& P = P0_;
         ArcFlow F = detect_arcflow(P, P.lb.data(), P.ub.data());
-        if (!F.ok) return -INFINITY;
+        // cutting stock in Kantorovich's form: its patterns are the paths of
+        // a knapsack arc-flow model (kantorovich.hpp), solved instead
+        Kantorovich KF;
+        if (!F.ok) {
+            KF = detect_kantorovich(P);
+            if (!KF.ok) return -INFINITY;
+            F = detect_arcflow(KF.Q, KF.Q.lb.data(), KF.Q.ub.data());
+            if (!F.ok) return -INFINITY;
+            stats_.ints["kantorovich_bins"] = (long long)KF.ycol.size();
+        }
+        const MipModel& AP = KF.ok ? KF.Q : P;
         const auto t0 = Clock::now();
         const double budget = std::max(0.0, std::min(opt_.arcflow_time_share * opt_.time_limit,
                                                      std::chrono::duration<double>(deadline_ - t0).count()));
         auto used = [&] { return std::chrono::duration<double>(Clock::now() - t0).count(); };
-        ArcFlowSolver A(P, F, P.ub.data());
+        ArcFlowSolver A(AP, F, AP.ub.data());
         const double lb = A.bound(0.5 * budget);
         stats_.ints["arcflow_cg_iterations"] = A.iterations();
         if (!std::isfinite(lb)) return -INFINITY;
@@ -1107,7 +1118,8 @@ private:
         long long rejected = 0;
         auto offer = [&](const ArcFlowSolver::Solution& s) {
             if (!s.ok) return;
-            if (try_solution(post_.restrict_(A.point(s)), "arcflow")) best = std::min(best, s.bins);
+            std::vector<double> x0 = KF.ok ? kantorovich_point(P, KF, s.paths) : A.point(s);
+            if (!x0.empty() && try_solution(post_.restrict_(x0), "arcflow")) best = std::min(best, s.bins);
             else ++rejected;
         };
         offer(A.first_heuristic());
@@ -1119,7 +1131,7 @@ private:
         stats_.ints["arcflow_rejected"] = rejected;
         // the back arc's lower bound, when presolve kept it as it was
         int jb = -1;
-        for (size_t k = 0; k < post_.kept_cols.size(); ++k)
+        for (size_t k = 0; k < post_.kept_cols.size() && !KF.ok; ++k)
             if (post_.kept_cols[k] == F.back) jb = (int)k;
         for (const auto& sb : post_.stack)
             if (sb.j == F.back || (!sb.cols.empty() && sb.cols[0] == F.back)) jb = -1;
