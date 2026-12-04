@@ -1809,7 +1809,8 @@ private:
                                           Budget(deadline_, work() + share_end / 2).min(end));
                     prop_->reset(root_lb_.data(), root_ub_.data());
                 } else if (o.rens_rounded) {
-                    ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target);
+                    ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target,
+                                             Budget(deadline_, work() + share_end / 2));
                     prop_->reset(root_lb_.data(), root_ub_.data());
                 } else
                     ok = rens_bounds(P, x, root_lb_, root_ub_, nl, nu);

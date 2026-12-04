@@ -340,7 +340,8 @@ inline bool rens_bounds(const MipModel& P, const std::vector<double>& x, const s
 // incumbent came at 21 s where HiGHS's root sub-MIP had one at 0.5 s.
 inline bool rens_bounds_rounded(const MipModel& P, Propagator& prop, const std::vector<double>& x,
                                 const std::vector<double>& lb, const std::vector<double>& ub,
-                                std::vector<double>& nl, std::vector<double>& nu, double target = 0.5) {
+                                std::vector<double>& nl, std::vector<double>& nu, double target = 0.5,
+                                const Budget& budget = Budget()) {
     prop.reset(lb.data(), ub.data());
     std::vector<int> order;
     for (int j : P.int_idx)
@@ -356,6 +357,9 @@ inline bool rens_bounds_rounded(const MipModel& P, Propagator& prop, const std::
     };
     long long since = 0;
     for (int j : order) {
+        // each fixing propagates (square47: 35 k binaries over rows of 3.7 k
+        // entries ran 100 s past the limit without a budget)
+        if (budget.over()) return false;
         if (prop.lb()[j] == prop.ub()[j]) continue;
         const double v = std::min(std::max(std::nearbyint(x[j]), prop.lb()[j]), prop.ub()[j]);
         const size_t lvl = prop.level();
