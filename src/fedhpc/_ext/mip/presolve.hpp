@@ -96,7 +96,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -109,7 +109,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds)            \
     X(double, max_ratio)
 
 struct PresolveOptions {
@@ -137,6 +137,9 @@ struct PresolveOptions {
     // later probe branches (HiGHS probes on its clique table)
     bool probe_implications = true;
     bool probe_after_merge = false;   // physiciansched6-2: nothing more
+    // bounds from costs and locks (a lock-free direction the cost opposes
+    // needs no more than its rows ask for); see dual bounds in presolve()
+    bool dual_bounds = true;
     bool parallel_cols = true;          // identical columns of equal cost merged
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
@@ -350,6 +353,73 @@ public:
                 if (!to_lb.empty() || !to_ub.empty()) {
                     st_.dual_fixed += (long long)(to_lb.size() + to_ub.size());
                     changed = true;
+                }
+                // dual bounds: a column no row stops from increasing, whose
+                // cost does not ask for it, needs at most the largest value
+                // one of its rows can ask for (every row holds there whatever
+                // the others take; above it only the cost moves). Mirrored
+                // for decreasing. neos-3627168-kasai: integers in big-M rows
+                // x + w <= 25000 z with z unbounded got z <= 1 (HiGHS's
+                // presolve does the same), then coefficient tightening took
+                // 25000 -> 9000: root LP 945808 -> 954341
+                if (o_.dual_bounds && to_lb.empty() && to_ub.empty() && status == "reduced") {
+                    long long nb = 0;
+                    // per column: its (row, coefficient) entries
+                    std::vector<int> cstart(sub.n + 1, 0), crow;
+                    std::vector<double> cval;
+                    for (int e = 0; e < sub.rstart[sub.m]; ++e) ++cstart[sub.col[e] + 1];
+                    for (int k = 0; k < sub.n; ++k) cstart[k + 1] += cstart[k];
+                    crow.resize(cstart[sub.n]), cval.resize(cstart[sub.n]);
+                    {
+                        std::vector<int> fill(cstart.begin(), cstart.end() - 1);
+                        for (int r = 0; r < sub.m; ++r)
+                            for (int e = sub.rstart[r]; e < sub.rstart[r + 1]; ++e)
+                                crow[fill[sub.col[e]]] = r, cval[fill[sub.col[e]]++] = sub.val[e];
+                    }
+                    for (int k = 0; k < sub.n; ++k) {
+                        const int j = sub.cols[k];
+                        const double cl = c_[j], l = lb_[j], u = ub_[j];
+                        const bool upward = up[k] == 0 && cl >= 0 && down[k] > 0;    // a new upper bound
+                        const bool downward = down[k] == 0 && cl <= 0 && up[k] > 0;  // a new lower bound
+                        if (!upward && !downward) continue;
+                        double need = upward ? l : u;   // the bound: max (upward) / min (downward) over rows
+                        bool ok = std::isfinite(need);
+                        for (int ce = cstart[k]; ce < cstart[k + 1] && ok; ++ce) {
+                            const int r = crow[ce];
+                            const double a = cval[ce];
+                            if (a == 0.0 || sub.rstart[r + 1] - sub.rstart[r] > 1000) {   // (long rows: not worth it)
+                                ok = sub.rstart[r + 1] - sub.rstart[r] <= 1000;
+                                continue;
+                            }
+                            // the others' worst activity for this row's finite side
+                            const bool use_hi = upward ? (a < 0) : (a > 0);   // the side that locks k
+                            const double side = use_hi ? sub.hi[r] : sub.lo[r];
+                            if (!std::isfinite(side)) continue;
+                            double worst = 0.0;
+                            for (int e = sub.rstart[r]; e < sub.rstart[r + 1] && ok; ++e) {
+                                const int q = sub.col[e];
+                                if (q == k) continue;
+                                const double v = sub.val[e];
+                                const double bnd = use_hi ? (v > 0 ? nu[q] : nl[q]) : (v > 0 ? nl[q] : nu[q]);
+                                if (!std::isfinite(bnd)) ok = false;
+                                else worst += v * bnd;
+                            }
+                            if (!ok) break;
+                            // a z (+) worst {<=, >=} side
+                            const double z = (side - worst) / a;
+                            need = upward ? std::max(need, z) : std::min(need, z);
+                        }
+                        if (!ok || !std::isfinite(need)) continue;
+                        if (sub.integer[k]) need = upward ? std::ceil(need - 1e-9) : std::floor(need + 1e-9);
+                        else need = upward ? need + 1e-9 * (1 + std::fabs(need)) : need - 1e-9 * (1 + std::fabs(need));
+                        // (an infinite bound: any finite one is tighter; 1e-9 (1 + inf) would be inf - inf)
+                        if (upward && (!std::isfinite(u) || need < u - 1e-9 * (1 + std::fabs(u)) - (sub.integer[k] ? 0.5 : 0.0))) {
+                            ub_[j] = std::max(need, l), ++nb;
+                        } else if (downward && (!std::isfinite(l) || need > l + 1e-9 * (1 + std::fabs(l)) + (sub.integer[k] ? 0.5 : 0.0))) {
+                            lb_[j] = std::min(need, u), ++nb;
+                        }
+                    }
+                    if (nb) st_.dual_bounds += nb, changed = true;
                 }
             }
             // --- 6. coefficient tightening (one-sided rows, binaries)

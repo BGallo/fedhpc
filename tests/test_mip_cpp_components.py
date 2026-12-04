@@ -456,6 +456,7 @@ def _cpp_presolve(P, **opts):
     opts.setdefault("dual_fix_probing", False)   # C++ only
     opts.setdefault("dominated_general", False)  # C++ only
     opts.setdefault("singleton_slack", False)    # C++ only
+    opts.setdefault("dual_bounds", False)        # C++ only
     opts.setdefault("probe_budget", 2_000_000)   # presolve.py's
     opts.setdefault("probe_max_calls", 1)        # presolve.py probes once,
     opts.setdefault("probe_rounds", 20)          # 20 propagation rounds per branch
