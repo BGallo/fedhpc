@@ -88,6 +88,9 @@ public:
         check_structural(j);
         obj_[j] = c;
     }
+    // any column, logicals included: the dual's temporary cost shifts
+    // (a logical's cost is 0 outside them)
+    void set_obj_shift(int j, double c) { obj_[j] = c; }
     double lb(int j) const { return lb_[j]; }
     double ub(int j) const { return ub_[j]; }
     bool alive(int j) const { return alive_[j]; }

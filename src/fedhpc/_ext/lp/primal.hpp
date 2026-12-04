@@ -251,6 +251,7 @@ struct Options {
     // smaller on an updated factor (HiGHS's updateVerify). Off: on bobin's
     // drifting warm re-solve it fired twice and changed nothing
     bool dual_reject_unstable = false;
+    bool dual_shift_entering = true;   // wrong-sided entering d_q: theta_d = 0 and a cost shift (HiGHS)
     // mode 2: wrong-signed boxed nonbasics flip bounds (HiGHS) instead of a cost shift to d_j = 0
     bool dual_perturb_flip = true;
     // mode 2's size over HiGHS's base. x10 on the 25 MIPLIB root LPs either
@@ -300,7 +301,8 @@ struct Stats {
     long long majors = 0;   // multiple pricing's full re-pricings
     long long parallel_passes = 0;
     long long dual_flips = 0, bfrt_flips = 0;
-    long long unstable_rejects = 0;   // dual pivots rejected for row/column disagreement (dual_reject_unstable)
+    long long unstable_rejects = 0;
+    long long entering_shifts = 0;    // entering columns shifted to d_q = 0 (dual_shift_entering)   // dual pivots rejected for row/column disagreement (dual_reject_unstable)
     // why the last dual phase stopped short: 1 no entering column (dual
     // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one,
     // 4 noise pivots only
@@ -427,6 +429,7 @@ private:
     std::vector<int> pos_;
     std::vector<double> x_, d_, w_, pl_, pu_;
     std::vector<double> cshift_;   // the dual's cost perturbation per column (0 outside dual_phase)
+    std::vector<std::pair<int, double>> loop_saved_;   // costs before the dual loop's shifts (dual_shift_entering)
     // per basis position / row
     std::vector<int> head_;
     std::vector<double> xb_, y_;
@@ -1760,7 +1763,14 @@ private:
 
     Status dual_phase_mode(int mode) {
         if (!opt.dual_perturb) {
+            loop_saved_.clear();
             Status st = dual_phase_core();
+            if (!loop_saved_.empty()) {   // the loop's cost shifts (dual_shift_entering) undone
+                for (auto it = loop_saved_.rbegin(); it != loop_saved_.rend(); ++it) M_.set_obj_shift(it->first, it->second);
+                loop_saved_.clear();
+                std::fill(cshift_.begin(), cshift_.end(), 0.0);
+                compute_y();
+            }
             compute_d();   // fixed columns' reduced costs were not maintained
             return st;
         }
@@ -1867,10 +1877,15 @@ private:
             d_[j] += sh;   // nonbasic: y is unchanged
         }
         }
+        loop_saved_.clear();
         Status st = dual_phase_core();
         stats_.dual_status = (int)st;
-        // (restored in reverse: a column shifted twice keeps its first saved, true cost)
+        // (restored in reverse: a column shifted twice keeps its first saved, true cost;
+        // the loop's shifts came after the perturbation's)
+        for (auto it = loop_saved_.rbegin(); it != loop_saved_.rend(); ++it) M_.set_obj_shift(it->first, it->second);
+        loop_saved_.clear();
         for (auto it = saved.rbegin(); it != saved.rend(); ++it) M_.set_obj(it->first, it->second), cshift_[it->first] = 0.0;
+        if ((int)cshift_.size() == n) std::fill(cshift_.begin(), cshift_.end(), 0.0);
         compute_y(), compute_d();
         cand_valid_ = false, next_valid_ = false;
         return st;
@@ -2525,6 +2540,20 @@ private:
             }
             const int l = head_[r];
             const double target = below ? lbw(l) : ubw(l);
+            // HiGHS's chooseFinal/updateDual: an entering column whose
+            // reduced cost is on the wrong side gets theta_d = 0 and a cost
+            // shift to d_q = 0 instead of a dual step backwards (bobin's warm
+            // re-solve: d_q = -2.6e-9 over a 8.8e-3 pivot stepped 3e-7 the
+            // wrong way, 26 reduced costs went infeasible, Harris was left
+            // one candidate a pivot and tiny pivots blew x_B up)
+            if (opt.dual_shift_entering && (st_[q] == AT_LB ? d_[q] < 0.0 : (st_[q] == AT_UB && d_[q] > 0.0))) {
+                if ((int)cshift_.size() != n) cshift_.assign(n, 0.0);
+                loop_saved_.push_back({q, M_.obj(q)});
+                M_.set_obj_shift(q, M_.obj(q) - d_[q]);
+                cshift_[q] -= d_[q];
+                d_[q] = 0.0;
+                ++stats_.entering_shifts;
+            }
             const double tp = (xb_[r] - target) / arq;
             const double td = d_[q] / arq;
             for (int i : anz_) xb_[i] -= tp * alpha_[i];
