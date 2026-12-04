@@ -41,6 +41,7 @@
 
 #include "cuts.hpp"
 #include "model.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -1144,7 +1145,7 @@ struct PathCutOptions {
 // HighsPathSeparator::separateLpSolution over the model rows (no
 // path-mixing cuts). Cuts are returned in fedmip's form coef'x >= rhs.
 inline std::vector<Cut> path_cuts(const MipModel& P, const double* x, const double* lb, const double* ub,
-                                  const VarBounds* vb, const PathCutOptions& o, Clock::time_point deadline) {
+                                  const VarBounds* vb, const PathCutOptions& o, const Budget& deadline) {
     std::vector<Cut> out;
     TransformedLp T(P, x, lb, ub, vb);
     const int n = P.n, m = P.m;
@@ -1249,7 +1250,8 @@ inline std::vector<Cut> path_cuts(const MipModel& P, const double* x, const doub
     const double maxw = 1.0 / cg::kFeasTol, minw = cg::kFeasTol;
     auto in_path = [&](int r) { return std::find(path.begin(), path.end(), r) != path.end(); };
     for (int i = 0; i < m && (int)out.size() < o.max_cuts; ++i) {
-        if ((i & 31) == 0 && Clock::now() > deadline) break;
+        if ((i & 31) == 0 && deadline.over()) break;
+        add_work(4 * (long long)(P.rstart[i + 1] - P.rstart[i]) + 16);
         double scales[2];
         switch (rowtype[i]) {
             case kUnusable:

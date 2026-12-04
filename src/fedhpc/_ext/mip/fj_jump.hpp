@@ -17,6 +17,8 @@
 #include <random>
 #include <vector>
 
+#include "work.hpp"
+
 namespace fedmip {
 namespace fjump {
 
@@ -415,7 +417,7 @@ class Solver {
 inline bool run_feasibility_jump(int m, int n, const int* rstart, const int* col, const double* val,
                                  const double* row_lo, const double* row_hi, const double* lb, const double* ub,
                                  const char* integer, const double* c, const double* start, double feastol,
-                                 std::chrono::steady_clock::time_point deadline, std::vector<double>& x,
+                                 const fedmip::Budget& deadline, std::vector<double>& x,
                                  int seed = 0) {
     Solver s(seed, 1e-9, feastol);
     std::vector<double> x0(n);
@@ -442,10 +444,11 @@ inline bool run_feasibility_jump(int m, int n, const int* rstart, const int* col
     }
     const size_t maxTotal = (size_t)std::max(1LL, nnz) << 10, maxSince = (size_t)std::max(1LL, nnz) << 8;
     bool found = false;
+    size_t counted = 0;
     s.solve(x0.data(), [&](const Status& st) {
         if (st.solution) found = true, x.assign(st.solution, st.solution + n);
-        return st.effortSinceLastImprovement > maxSince || st.totalEffort > maxTotal ||
-               std::chrono::steady_clock::now() > deadline;
+        fedmip::add_work((long long)(st.totalEffort - counted)), counted = st.totalEffort;
+        return st.effortSinceLastImprovement > maxSince || st.totalEffort > maxTotal || deadline.over();
     });
     return found;
 }

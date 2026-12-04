@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "lp_relaxation.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -63,7 +64,7 @@ struct BranchDecision {
 inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std::vector<double>& x,
                                     const std::vector<int>& cands, const std::vector<double>& lb,
                                     const std::vector<double>& ub, double obj, double cutoff, int max_strong,
-                                    long long iteration_limit, Clock::time_point deadline, int lookahead = 4) {
+                                    long long iteration_limit, const Budget& deadline, int lookahead = 4) {
     const int nc = (int)cands.size();
     std::vector<double> f(nc), score(nc);
     for (int k = 0; k < nc; ++k) {

@@ -33,6 +33,7 @@
 
 #include "model.hpp"
 #include "reformulate.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -536,7 +537,7 @@ inline std::vector<std::vector<int>> schedule_orders(const ScheduleStructure& S,
 // then insertion local search (one job 1 or 3 places earlier or later) on
 // the best order until no move improves, max_evals schedules or the deadline
 inline bool best_schedule(const MipModel& P, const ScheduleStructure& S, const std::vector<std::vector<int>>& orders,
-                          Clock::time_point deadline, bool improve, int max_evals, std::vector<double>& best_x,
+                          const Budget& deadline, bool improve, int max_evals, std::vector<double>& best_x,
                           double& best_v) {
     std::vector<double> x;
     std::vector<int> best_o;
@@ -552,10 +553,12 @@ inline bool best_schedule(const MipModel& P, const ScheduleStructure& S, const s
     const int n = (int)best_o.size();
     bool improved = true;
     int evals = 0;
-    while (improved && Clock::now() < deadline && evals < max_evals) {
+    // an evaluation: a schedule over the order and a feasibility check
+    const long long eval_work = 4 * (long long)P.nnz() / 3 + P.n;
+    while (improved && !deadline.over() && evals < max_evals) {
         improved = false;
         for (int i = 0; i < n; ++i) {
-            if (Clock::now() > deadline || evals >= max_evals) break;
+            if (deadline.over() || evals >= max_evals) break;
             for (int d : {-1, 1, -3, 3}) {
                 const int k = i + d;
                 if (k < 0 || k >= n) continue;
@@ -563,7 +566,7 @@ inline bool best_schedule(const MipModel& P, const ScheduleStructure& S, const s
                 const int job = o[i];
                 o.erase(o.begin() + i);
                 o.insert(o.begin() + k, job);
-                ++evals;
+                ++evals, add_work(eval_work);
                 if (!run_schedule(P, S, o, x)) continue;
                 const double v = value(x);
                 if (v < best_v - 1e-9 && P.feasible(x.data(), 1e-6, 1e-6)) {

@@ -50,6 +50,7 @@ namespace fedmip {
 // SearchOptions' fields, for option dictionaries: X(type, name)
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
+    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor)                              \
     X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
@@ -64,6 +65,9 @@ namespace fedmip {
 struct SearchOptions {
     double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
     double elapsed0 = 0.0;           // seconds the solve had used when the search started
+    // the solve's work limit (work.hpp; the thread's meter counts the whole
+    // solve's work), its nominal rate and the phases' wall safety factor
+    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
@@ -215,6 +219,7 @@ public:
         P_.locks(down_locks_, up_locks_);
         n_int_ = (long long)P_.int_idx.size();
         start_ = Clock::now();
+        work0_ = work_now();
         deadline_ = start_ + std::chrono::duration_cast<Clock::duration>(
                                  std::chrono::duration<double>(std::max(0.0, opt.time_limit - opt.elapsed0)));
         root_lb_ = P_.lb, root_ub_ = P_.ub;
@@ -408,12 +413,12 @@ private:
     // tree_cut_frequency when over half did
     long long cut_period_ = 1;
     int cut_tries_ = 0, cut_gains_ = 0;
-    double cut_seconds_ = 0.0;
+    long long cut_work_ = 0;
     void adapt_cut_period(bool gained) {
         if (!opt_.tree_cut_adaptive) return;
         ++cut_tries_, cut_gains_ += gained;
         if (cut_tries_ < 16) return;
-        const double spent = cut_seconds_ / std::max(1e-3, secs(Clock::now() - start_));
+        const double spent = (double)cut_work_ / (double)std::max(1LL, work_now() - work0_);
         if (4 * cut_gains_ < cut_tries_ || spent > 0.3) cut_period_ = std::min<long long>(cut_period_ * 2, 1 << 16);
         else if (2 * cut_gains_ > cut_tries_) cut_period_ = std::max<long long>(opt_.tree_cut_frequency, cut_period_ / 2);
         stats_.tree_cut_period = cut_period_;
@@ -434,6 +439,15 @@ private:
 
     // ------------------------------------------------------------ helpers
     bool past_deadline() const { return Clock::now() >= deadline_; }
+    // work (work.hpp): the solve's, on the thread's meter
+    long long work0_ = 0;   // at the search's start
+    double work_frac() const { return opt_.work_limit > 0 ? (double)work_now() / opt_.work_limit : 0.0; }
+    Budget phase(double share) const {
+        const auto safety = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
+                                               std::min(1e9, opt_.work_wall_factor * share * opt_.time_limit)));
+        const long long w = opt_.work_limit > 0 ? (long long)(share * opt_.work_limit) : (long long)(share * opt_.time_limit * opt_.work_rate);
+        return Budget(std::min(deadline_, safety), work_now() + w);
+    }
     double round_bound(double v) const {
         if (opt_.int_obj && std::isfinite(v)) return std::ceil(v - P_.offset - 1e-6) + P_.offset;
         return v;
@@ -707,7 +721,7 @@ private:
 
     bool restart_due() const {
         if (!(opt_.restart && opt_.rc_fixing) || !std::isfinite(inc_obj_)) return false;
-        if (n_int_ == 0 || elapsed() > 0.8 * opt_.time_limit) return false;
+        if (n_int_ == 0 || work_frac() > 0.8 || elapsed() > 0.9 * opt_.time_limit) return false;
         long long fixed = 0;
         for (int j : P_.int_idx) fixed += root_lb_[j] == root_ub_[j];
         return fixed - fixed_before_rc_ >= opt_.restart_min_fixed * n_int_;
@@ -1185,7 +1199,7 @@ private:
             // (neos5: 148 k each way in 60 s).
             if (separate_here && (long long)lp().cut_count() < opt_.tree_cut_max_rows) {
                 std::vector<LpRow> rows;
-                const auto ts0 = Clock::now();
+                const long long ws0 = work_now();
                 {
                     Timer t(*this, "tree_cuts");
                     // stashed rows violated at x come back first
@@ -1214,17 +1228,17 @@ private:
                         for (LpRow& r : fresh) rows.push_back(std::move(r));
                     }
                 }
-                cut_seconds_ += secs(Clock::now() - ts0);
+                cut_work_ += work_now() - ws0;
                 if (rows.empty()) adapt_cut_period(false);
                 if (!rows.empty()) {
                     lp().add_rows(rows);
                     int st2;
-                    const auto tc0 = Clock::now();
+                    const long long wc0 = work_now();
                     {
                         Timer t(*this, "tree_cut_lp");
                         st2 = lp().solve(0, deadline_);
                     }
-                    cut_seconds_ += secs(Clock::now() - tc0);
+                    cut_work_ += work_now() - wc0;
                     const double before = lp_obj;
                     const bool gained = st2 == LP_INFEASIBLE ||
                                         (st2 == LP_OPTIMAL && (lp().objective() >= cutoff() ||
@@ -1390,8 +1404,7 @@ private:
                 prop_holds_node_ = true;
                 sync_lp(prop_, lp());
             }
-            const auto dl = std::min(deadline_, Clock::now() + std::chrono::duration_cast<Clock::duration>(
-                                                                    std::chrono::duration<double>(0.05 * opt_.time_limit)));
+            const Budget dl = phase(0.05);
             if (guided_dive(P_, prop_, lp(), inc_, dive_opt_, dl, y)) try_solution(y, "dive");
             stats_.dive_iterations = dive_used + lp().iterations() - it0;
         }

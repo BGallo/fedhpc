@@ -128,7 +128,7 @@ inline int row_cliques(const MipModel& P, const double* lb, const double* ub, Cl
 // (most rows first) within budget propagator entry visits; the propagator
 // gets [lb, ub] (its trail cleared) and keeps it
 inline int probe_cliques(const MipModel& P, Propagator& prop, const double* lb, const double* ub, CliqueTable& t,
-                         long long budget, int max_probes, Clock::time_point deadline) {
+                         long long budget, int max_probes, const Budget& deadline) {
     prop.reset(lb, ub);
     std::vector<char> binary(P.n);
     for (int j = 0; j < P.n; ++j) binary[j] = P.integer[j] && lb[j] == 0 && ub[j] == 1;
@@ -143,7 +143,7 @@ inline int probe_cliques(const MipModel& P, Propagator& prop, const double* lb, 
     int found = 0;
     long long work = 0;
     for (int j : order) {
-        if (work > budget || Clock::now() > deadline) break;
+        if (work > budget || deadline.over()) break;
         for (int v = 0; v < 2; ++v) {
             const size_t lev = prop.level();
             const double val = v;

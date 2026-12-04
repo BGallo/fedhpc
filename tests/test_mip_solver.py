@@ -471,3 +471,18 @@ def test_symmetry_handling_keeps_the_optimum(seed, make):
     # the instance's symmetry was found (on the presolved model) when a tree ran
     if on.stats.get("nodes", 0) > 1:
         assert on.stats.get("sym_generators", 0) > 0
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_solves_are_deterministic_in_work_units(seed):
+    # Phase budgets are work units (work.hpp), not seconds: two solves of
+    # one model take the same path (same work, pivots, nodes, point)
+    from fedhpc.mip import solve
+    P = _coloring(seed, nv=16, nc=7, p=0.5)
+    opts = dict(time_limit=60, node_limit=150, lp_options={"threads": 1})
+    a = solve(P, **opts)
+    b = solve(P, **opts)
+    for k in ("work", "lp_iterations", "nodes", "cut_rounds", "cuts_added"):
+        assert a.stats.get(k) == b.stats.get(k), k
+    assert a.status == b.status and a.objective == b.objective and a.bound == b.bound
+    assert a.stats["work"] > 0

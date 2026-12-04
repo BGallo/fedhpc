@@ -26,6 +26,7 @@
 
 #include "cutgen.hpp"
 #include "lp_relaxation.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -46,7 +47,7 @@ inline MipModel with_cut_rows(const MipModel& P, const LpRelaxation& lp) {
 
 inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const std::vector<double>& x,
                                      const double* lb, const double* ub, const VarBounds* vb,
-                                     const std::vector<char>& isint, Clock::time_point deadline,
+                                     const std::vector<char>& isint, const Budget& deadline,
                                      int* tried = nullptr) {
     std::vector<Cut> out;
     if (lp.network() || !lp.refresh_factor()) return out;
@@ -88,7 +89,8 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
     std::vector<int> bi, ci;
     std::vector<double> bv, cv;
     for (const Cand& c : cand) {
-        if (Clock::now() > deadline) break;
+        if (deadline.over()) break;
+        add_work(2LL * lp.rows() + (long long)row.index.size());   // the BTRAN and the (previous) row's PRICE: an estimate
         if (!lp.tableau_row(c.pos, row) || row.basic_col < 0) {
             ++st_row;
             continue;

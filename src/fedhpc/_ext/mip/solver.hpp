@@ -47,7 +47,8 @@ namespace fedmip {
 
 // MipOptions' numeric and boolean fields: X(type, name)
 #define FEDMIP_SOLVER_OPTION_FIELDS(X)                                                                         \
-    X(double, time_limit) X(long long, node_limit) X(double, gap_rel) X(double, gap_abs) X(double, int_tol)     \
+    X(double, time_limit) X(double, work_limit) X(double, work_rate) X(double, work_wall_factor)                \
+    X(long long, node_limit) X(double, gap_rel) X(double, gap_abs) X(double, int_tol)     \
     X(double, feas_tol) X(bool, presolve) X(int, cut_rounds) X(int, cuts_per_round) X(bool, gomory)             \
     X(bool, covers) X(bool, cmir) X(bool, path_cuts) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(int, fj_engine) X(bool, time_branching)   \
     X(double, time_branch_min_spread) X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size)   \
@@ -70,6 +71,12 @@ namespace fedmip {
 
 struct SolverOptions {
     double time_limit = 3600.0;
+    // Phases' budgets are shares of the work limit (work.hpp: deterministic
+    // units), time_limit x work_rate unless work_limit is set; each phase
+    // also stops at work_wall_factor x its share of the time (a safety net
+    // for components whose work is underestimated). The time limit alone
+    // ends the solve.
+    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6, int_tol = 1e-6, feas_tol = 1e-6;
     bool presolve = true;
@@ -317,17 +324,20 @@ public:
     MipSolver(const MipModel& original, SolverOptions opt, SolverCallbacks cb = {})
         : P0_(original), opt_(std::move(opt)), cb_(std::move(cb)), t0_(Clock::now()) {
         deadline_ = t0_ + dur(opt_.time_limit);
+        work_limit_ = opt_.work_limit > 0.0 ? opt_.work_limit : opt_.time_limit * opt_.work_rate;
         stats_.ints["nodes"] = 0, stats_.ints["lp_iterations"] = 0, stats_.ints["cuts_added"] = 0;
         stats_.ints["cut_rounds"] = 0, stats_.ints["strong_branches"] = 0, stats_.ints["infeasible_nodes"] = 0;
         stats_.ints["pruned_nodes"] = 0;
     }
 
     SolveResult solve() {
+        WorkScope work_scope(&meter_);
         const SolverOptions& o = opt_;
         if (o.presolve) {
             PresolveOptions po = o.presolve_options;
             po.enum_seconds = std::min(po.enum_seconds, 0.15 * o.time_limit);
             po.max_seconds = std::min(po.max_seconds, std::max(1.0, 0.1 * o.time_limit));
+            po.work_rate = o.work_rate;
             PresolveResult pr = fedmip::presolve(P0_, po);
             stats_.have_presolve = true, stats_.presolve = pr.stats;
             post_ = std::move(pr.post);
@@ -408,7 +418,9 @@ public:
         int st;
         {
             Timed t(*this, "root_lp");
+            const long long w0 = work();
             st = root_lp();
+            root_lp_work_ = work() - w0;
         }
         if (o.cliques) {
             Timed t(*this, "cliques");
@@ -502,6 +514,7 @@ private:
     // the original-space point standing for inc_ == inc_key_ (a repaired postsolve)
     std::vector<double> inc_key_, inc_orig_;
     double repair_seconds_ = 0.0;
+    long long repair_work_ = 0;
     double inc_obj_ = INFINITY;
     ScheduleStructure sched_;
     bool sched_original_ = false;   // the structure was found on the original problem
@@ -540,6 +553,8 @@ private:
     bool fj_jump_ran_ = false;
     bool sched_lp_ = false;   // the LPs run with sched_dual_perturb_mode
     long long root_lp_pivots_ = 0;   // the cold root LP's pivots (cut re-solves' cap)
+    long long root_lp_work_ = -1;
+    long long rins_work_ = 0;        // RINS sub-MIPs' work so far    // the root LP's work (-1: not solved)
     CutPool pool_;                 // the root's and the tree's: a cut is added once
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
@@ -550,6 +565,26 @@ private:
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(s, 1e9)));
     }
     double elapsed() const { return std::chrono::duration<double>(Clock::now() - t0_).count(); }
+
+    // ------------------------------------------------- work (work.hpp)
+    WorkMeter meter_;
+    double work_limit_ = 0.0;
+    long long work() const { return meter_.units; }
+    double work_frac() const { return (double)work() / std::max(1.0, work_limit_); }
+    long long work_share(double share) const { return (long long)std::min(4e18, std::max(0.0, share) * work_limit_); }
+    // a phase from now: share of the work limit; the wall safety net (that
+    // share of the time, x work_wall_factor) and the hard stop
+    // a sub-MIP's limits: work units, and the wall safety net within the time left
+    void sub_limits(SolverOptions& so, long long work_units) const {
+        so.work_rate = opt_.work_rate, so.work_wall_factor = opt_.work_wall_factor;
+        so.work_limit = (double)std::max(1LL, work_units);
+        const double left = std::chrono::duration<double>(deadline_ - Clock::now()).count();
+        so.time_limit = std::max(0.05, std::min(left, opt_.work_wall_factor * so.work_limit / opt_.work_rate));
+    }
+    Budget phase(double share) const {
+        const auto safety = Clock::now() + dur(opt_.work_wall_factor * std::max(0.0, share) * opt_.time_limit);
+        return Budget(std::min(deadline_, safety), work() + work_share(share));
+    }
     bool past_deadline() const { return Clock::now() >= deadline_; }
     void poll() {
         if (cb_.poll) cb_.poll();
@@ -626,7 +661,8 @@ private:
     bool repair_in_original(const std::vector<double>& y, std::vector<double>& x0) {
         if (!(opt_.repair_time_share > 0.0)) return false;
         const auto t0 = Clock::now();
-        auto left = [&] { return opt_.repair_time_share * opt_.time_limit - repair_seconds_ - std::chrono::duration<double>(Clock::now() - t0).count(); };
+        const long long w0 = work();
+        auto left = [&] { return work_share(opt_.repair_time_share) - repair_work_ - (work() - w0); };
         auto fixed_lp = [&](const MipModel& M, const std::vector<double>& p, std::vector<double>& z) {
             MipModel F = M;
             for (int j = 0; j < F.n; ++j)
@@ -634,7 +670,7 @@ private:
             fedlp::Options lo = opt_.lp_options;
             lo.threads = 1, lo.scale = 0;
             LpRelaxation lp(F, lo, false);
-            if (lp.solve(0, std::min(deadline_, Clock::now() + dur(std::max(0.0, left())))) != LP_OPTIMAL) return false;
+            if (lp.solve(0, Budget(deadline_, work() + std::max(0LL, left()))) != LP_OPTIMAL) return false;
             lp.x(z);
             for (int j = 0; j < F.n; ++j)
                 if (F.integer[j]) z[j] = F.lb[j];
@@ -642,13 +678,14 @@ private:
         };
         bool ok = false;
         std::vector<double> z;
-        if (left() > 0.0 && fixed_lp(P_, y, z)) {
+        if (left() > 0 && fixed_lp(P_, y, z)) {
             std::vector<double> e = post_.expand(z);
             if (P0_.feasible(e.data(), opt_.feas_tol, opt_.int_tol)) x0 = std::move(e), ok = true;
         }
-        if (!ok && left() > 0.0 && fixed_lp(P0_, x0, z) && P0_.feasible(z.data(), opt_.feas_tol, opt_.int_tol))
+        if (!ok && left() > 0 && fixed_lp(P0_, x0, z) && P0_.feasible(z.data(), opt_.feas_tol, opt_.int_tol))
             x0 = std::move(z), ok = true;
         repair_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+        repair_work_ += work() - w0;
         ++stats_.ints["repair_lps"];
         return ok;
     }
@@ -816,7 +853,7 @@ private:
     bool restart_due() const {
         if (!(opt_.restart && opt_.rc_fixing) || !std::isfinite(inc_obj_)) return false;
         const long long n_int = (long long)P_.int_idx.size();
-        if (n_int == 0 || elapsed() > 0.8 * opt_.time_limit) return false;
+        if (n_int == 0 || work_frac() > 0.8 || elapsed() > 0.9 * opt_.time_limit) return false;
         long long fixed = 0;
         for (int j : P_.int_idx) fixed += root_lb_[j] == root_ub_[j];
         return fixed - fixed_before_rc_ >= restart_frac() * n_int;
@@ -860,6 +897,7 @@ private:
         SolverOptions so = opt_;
         const double left = std::chrono::duration<double>(deadline_ - Clock::now()).count();
         so.time_limit = std::max(1.0, left);
+        so.work_limit = std::max(0.05 * work_limit_, work_limit_ - (double)work());
         so.restart = opt_.restart_depth + 1 < opt_.restart_max;
         so.restart_depth = opt_.restart_depth + 1;
         so.cutoff = inc_obj_;
@@ -969,7 +1007,7 @@ private:
     }
 
     // MipSolver._schedule: list scheduling in the space the structure was found in
-    bool schedule(const std::vector<double>* x, Clock::time_point deadline, bool improve, int max_evals, int n_orders,
+    bool schedule(const std::vector<double>* x, const Budget& deadline, bool improve, int max_evals, int n_orders,
                   std::vector<double>& out) {
         std::vector<double> xs;
         double v;
@@ -996,12 +1034,12 @@ private:
             if (fj_jump_ran_) return;
             fj_jump_ran_ = true;
             std::vector<double> y;
-            const auto dl = std::min(deadline_, Clock::now() + dur(0.1 * opt_.time_limit));
+            const auto dl = phase(0.1);
             const auto t0 = Clock::now();
             // restarts with new seeds while nothing feasible is found (one run
             // succeeds for 1-2 of 8 seeds on ns1116954, HiGHS's included)
             bool got = false;
-            for (int t = 0; t < std::max(1, opt_.fj_restarts) && !got && Clock::now() < dl; ++t) {
+            for (int t = 0; t < std::max(1, opt_.fj_restarts) && !got && !dl.over(); ++t) {
                 got = fjump::run_feasibility_jump(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
                                                   P.row_hi.data(), root_lb_.data(), root_ub_.data(), P.integer.data(),
                                                   P.c.data(), have_inc_ ? inc_.data() : nullptr, opt_.feas_tol, dl, y,
@@ -1153,12 +1191,9 @@ private:
             stats_.ints["kantorovich_bins"] = (long long)KF.ycol.size();
         }
         const MipModel& AP = KF.ok ? KF.Q : P;
-        const auto t0 = Clock::now();
-        const double budget = std::max(0.0, std::min(opt_.arcflow_time_share * opt_.time_limit,
-                                                     std::chrono::duration<double>(deadline_ - t0).count()));
-        auto used = [&] { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+        const Budget budget = phase(opt_.arcflow_time_share);
         ArcFlowSolver A(AP, F, AP.ub.data());
-        const double lb = A.bound(0.5 * budget);
+        const double lb = A.bound(phase(0.5 * opt_.arcflow_time_share));
         stats_.ints["arcflow_cg_iterations"] = A.iterations();
         if (!std::isfinite(lb)) return -INFINITY;
         const double zlb = std::ceil(lb / F.cb - 1e-6);
@@ -1175,8 +1210,8 @@ private:
         offer(A.first_heuristic());
         offer(A.round(A.patterns(), A.lambda(), A.duals()));
         int dives = 0;
-        for (unsigned sd = 0; best > zlb && used() < budget; ++sd, ++dives)
-            offer(A.dive(budget - used(), std::isfinite(best) ? best : 1e300, sd));
+        for (unsigned sd = 0; best > zlb && !budget.over(); ++sd, ++dives)
+            offer(A.dive(budget, std::isfinite(best) ? best : 1e300, sd));
         stats_.ints["arcflow_dives"] = dives, stats_.ints["arcflow_dive_steps"] = A.dive_steps();
         stats_.ints["arcflow_rejected"] = rejected;
         // the back arc's lower bound, when presolve kept it as it was
@@ -1216,7 +1251,7 @@ private:
         int npb = 0;
         if (opt_.clique_probe_budget)
             npb = probe_cliques(P, *prop_, root_lb_.data(), root_ub_.data(), cliques_, opt_.clique_probe_budget, 2000,
-                                Clock::now() + dur(0.05 * opt_.time_limit));
+                                phase(0.05));
         if (opt_.machine_sched) init_machine_sched(&cliques_);
         stats_.cliques["rows"] = nr, stats_.cliques["probing"] = npb, stats_.cliques["total"] = cliques_.size();
         if (opt_.clique_propagation) {
@@ -1261,7 +1296,7 @@ private:
             {
                 cold();
                 const long long cap = (long long)(opt_.root_barrier_probe_pivots * lp.rows());
-                const auto dlp = std::min(deadline_, Clock::now() + dur(opt_.root_barrier_probe_share * opt_.time_limit));
+                const auto dlp = phase(opt_.root_barrier_probe_share);
                 const int st0 = lp.solve(cap, dlp);
                 if (st0 == LP_OPTIMAL || st0 == LP_INFEASIBLE || st0 == LP_UNBOUNDED || past_deadline()) {
                     stats_.strs["root_lp_algorithm"] = "dual-probe";
@@ -1273,8 +1308,10 @@ private:
             // barrier 9.5 s, crossover 27 s) the face was left unsolved and
             // the simplex from its basis took 30-80 s more where the whole
             // crossover takes 15 s alone
-            const auto dlb = std::min(deadline_, Clock::now() + dur(0.8 * opt_.root_barrier_time_share * opt_.time_limit));
-            int st = lp.barrier(deadline_, dlb);
+            const auto dlb = phase(0.8 * opt_.root_barrier_time_share);
+            // (the interior point's own budget stays on the clock: its
+            // iterations' flops count as work only once it ends)
+            int st = lp.barrier(deadline_, dlb.deadline);
             stats_.ints["root_barrier_status"] = lp.barrier_status();
             stats_.ints["root_barrier_iterations"] = lp.barrier_iterations();
             stats_.reals["root_barrier_seconds"] = lp.barrier_seconds();
@@ -1307,7 +1344,7 @@ private:
             const long long cap = (long long)(opt_.root_dual_first_cap * lp.rows());
             // and within 3 % of the limit: TI_N100_M2_R0's dual pivots cost
             // enough that the budget alone left no time for an incumbent
-            const auto dl = std::min(deadline_, Clock::now() + dur(opt_.root_dual_first_time_share * opt_.time_limit));
+            const auto dl = phase(opt_.root_dual_first_time_share);
             const int st = lp.solve(cap, dl);
             if (st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline()) {
                 stats_.strs["root_lp_algorithm"] = "dual-first";
@@ -1323,7 +1360,7 @@ private:
         if (P.n >= opt_.root_wide_ratio * std::max(1, P.m)) cap = std::max(cap, opt_.root_phase1_cap_wide);
         o.dual = false, o.partial_min_cols = 2000, o.phase1_limit = (long long)(cap * lp.rows());
         // phase 1 also gets a time budget
-        const auto dl1 = std::min(deadline_, Clock::now() + dur(opt_.root_phase1_time_share * opt_.time_limit));
+        const auto dl1 = phase(opt_.root_phase1_time_share);
         int st = lp.solve(0, dl1);
         const fedlp::Stats& s1 = lp.solver().stats();
         bool in_phase1 = s1.phase1_iterations >= s1.iterations;
@@ -1394,7 +1431,8 @@ private:
         pool.set_max_parallelism(o.cut_max_parallelism);
         int stall = 0;
         double best = root_obj;
-        const double lp_secs = stats_.time.count("root_lp") ? stats_.time["root_lp"] : INFINITY;
+        // the root LP's cost in seconds at the nominal work rate (deterministic)
+        const double lp_secs = root_lp_work_ >= 0 ? (double)root_lp_work_ / o.work_rate : INFINITY;
         const bool cheap = lp_secs < o.cut_cheap_lp_seconds && P.nnz() < o.cut_cheap_max_nnz && !sched_;
         const int patience = cheap ? o.cut_stall_rounds_cheap : o.cut_stall_rounds;
         const int max_rounds = cheap ? o.cut_rounds : std::min(o.cut_rounds, o.cut_rounds_expensive);
@@ -1402,6 +1440,7 @@ private:
         lp.x(x);
         CutProgress ctl(lp.objective(), x, P, o);
         const auto t_cuts = Clock::now();
+        const long long w_cuts = work();
         impint_ = implied_integers(P);
         impl_ = Implications(P.n);
         const std::vector<char>& impint = impint_;
@@ -1411,18 +1450,21 @@ private:
         if (o.cmir) vb_ = variable_bounds(P);
         VarBounds& vb = vb_;
         GomorySeparator gmi(P, par, impint);
-        const double budget = o.cut_time_share * o.time_limit;
-        double last_round = 0.0;
+        // the loop's budget: cut_time_share of the work (the wall safety net:
+        // work_wall_factor x that share of the time)
+        const long long budget = work_share(o.cut_time_share);
+        const Budget sep_deadline(std::min(deadline_, t_cuts + dur(o.work_wall_factor * o.cut_time_share * o.time_limit)),
+                                  w_cuts + budget);
+        long long last_round = 0;
         std::vector<double> y;
         std::vector<int> age;   // LP cut rows' ages (cut_age_limit)
         std::vector<Cut> aged;
         long long age_epochs = 0;
         for (int rnd = 0; rnd < max_rounds; ++rnd) {
-            const double used = std::chrono::duration<double>(Clock::now() - t_cuts).count();
-            if (elapsed() > 0.5 * o.time_limit || used + last_round > budget) break;
+            const long long used = work() - w_cuts;
+            if (work_frac() > 0.5 || used + last_round > budget || sep_deadline.over() || elapsed() > 0.9 * o.time_limit) break;
             poll();
-            const auto t_round = Clock::now();
-            const auto sep_deadline = t_cuts + dur(budget);
+            const long long w_round = work();
             lp.x(x);
             if (!has_fractional(x)) {
                 try_solution(x, "root_lp");
@@ -1445,7 +1487,7 @@ private:
                 Timed t(*this, "tableau_cuts");
                 int tried = 0;
                 take(tableau_cuts(P, lp, x, root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr, impint,
-                                  std::min(Clock::now() + dur(0.03 * o.time_limit), sep_deadline), &tried));
+                                  phase(0.03).min(sep_deadline), &tried));
                 stats_.ints["tableau_rows"] += tried;
             }
             if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
@@ -1457,12 +1499,12 @@ private:
                 Timed t(*this, "zerohalf");
                 take(zerohalf_cuts(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(),
                                    P.row_hi.data(), impint.data(), x.data(), root_lb_.data(), root_ub_.data(), par,
-                                   ZeroHalfOptions{}, std::min(Clock::now() + dur(0.05 * o.time_limit), sep_deadline)));
+                                   ZeroHalfOptions{}, phase(0.05).min(sep_deadline)));
             }
             if (o.cmir) {
                 Timed t(*this, "cmir");
                 take(cmir_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par, &vb, CmirOptions{},
-                               std::min(Clock::now() + dur(0.02 * o.time_limit), sep_deadline)));
+                               phase(0.02).min(sep_deadline)));
             }
             if (o.path_cuts) {
                 Timed t(*this, "path_cuts");
@@ -1472,7 +1514,7 @@ private:
                 const MipModel PC = with_cuts ? with_cut_rows(P, *lp_) : MipModel();
                 std::vector<Cut> pc = path_cuts(with_cuts ? PC : P, x.data(), root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr,
                                                 PathCutOptions{},
-                                                std::min(Clock::now() + dur(0.03 * o.time_limit), sep_deadline));
+                                                phase(0.03).min(sep_deadline));
                 for (Cut& c : pc) {   // fedmip's form: scaled to a largest |coefficient| of 1
                     double amax = 0.0;
                     for (double a : c.coef) amax = std::max(amax, std::fabs(a));
@@ -1520,7 +1562,8 @@ private:
             // whole limit (fiball, graphdraw-domain and ten others spent
             // 60 s of 60 in one cut-loop re-solve, the dual stalling and the
             // primal from the slack basis after it)
-            const auto lp_deadline = std::min(deadline_, Clock::now() + dur(std::max(budget, 1.0)));
+            const Budget lp_deadline = Budget(deadline_, work() + std::max(budget, (long long)o.work_rate))
+                                           .min(phase(std::max(o.cut_time_share, 1.0 / std::max(1.0, o.time_limit))));
             const long long it0 = lp.iterations();
             const auto ts = Clock::now();
             // the warm re-solve within 3x the cold root LP's pivots (at least 5000);
@@ -1529,7 +1572,7 @@ private:
             // 4.6 k cold (1.3 s), so every round was reverted and the bound stayed 0
             const long long cap = o.cut_resolve_cold ? std::max(5000LL, 3 * root_lp_pivots_) : 0;
             int st = lp.solve(cap, lp_deadline);
-            if (cap > 0 && st == LP_ITERATION_LIMIT && Clock::now() < lp_deadline) {
+            if (cap > 0 && st == LP_ITERATION_LIMIT && !lp_deadline.over()) {
                 ++stats_.ints["cut_resolves_cold"];
                 lp.invalidate_basis();
                 st = lp.solve(0, lp_deadline);
@@ -1565,7 +1608,7 @@ private:
             }
             stats_.ints["cuts_added"] += (long long)sel.size();
             stats_.ints["cut_rounds"] = rnd + 1;
-            last_round = std::chrono::duration<double>(Clock::now() - t_round).count();
+            last_round = work() - w_round;
             record_lurking();
             // LP cut aging (HighsLpRelaxation::performAging): a cut whose slack
             // stayed basic for more than root_cut_age_limit rounds leaves the LP every
@@ -1645,18 +1688,18 @@ private:
         const SolverOptions& o = opt_;
         std::vector<double> x, y;
         lp.x(x);
-        const auto end = std::min(deadline_, Clock::now() + dur(0.3 * o.time_limit));
+        const auto end = phase(0.3);
         if (simple_rounding(P, x, down_locks_, up_locks_, y)) try_solution(y, "rounding");
         if (o.fj && !o.sub_mip && !sched_) {
             Timed t(*this, "feasibility_jump");
             feasibility_jump(&x, 1, have_inc_ ? 1.0 : 0.0);
         }
         if (sched_ && o.schedule_heuristic) {
-            const double budget = std::min(5.0, o.schedule_root_share * o.time_limit);
+            const double share = std::min(5.0 / std::max(1.0, o.time_limit), o.schedule_root_share);
             bool ok;
             {
                 Timed t(*this, "list_schedule");
-                ok = schedule(&x, std::min(end, Clock::now() + dur(budget)), true, 3000, 0, y);
+                ok = schedule(&x, phase(share).min(end), true, 3000, 0, y);
             }
             if (ok) try_solution(y, "list_schedule");
         }
@@ -1665,7 +1708,7 @@ private:
             Timed t(*this, "fix_and_propagate");
             FixPropStats fs;
             if (fix_and_propagate(P, *prop_, lp, x, root_lb_, root_ub_,
-                                  std::min(end, Clock::now() + dur(o.fp_time_share * o.time_limit)), y, &fs))
+                                  phase(o.fp_time_share).min(end), y, &fs))
                 try_solution(y, "fix_and_propagate");
             stats_.ints["fp_backjumps"] += fs.backjumps;
         }
@@ -1684,12 +1727,12 @@ private:
             // within 5 % of the limit, as the nearest-rounding dive below
             // (with the root heuristics' 30 % it took 25 s of AF_N50_M2_R4's
             // 120 for one guided dive)
-            if (root_dive(dop, std::min(end, Clock::now() + dur(0.05 * o.time_limit)), y)) try_solution(y, "dive");
+            if (root_dive(dop, phase(0.05).min(end), y)) try_solution(y, "dive");
         }
         if (!have_inc_) {
             Timed t(*this, "root_dive");
             dop.round_binaries_up = false;
-            if (root_dive(dop, std::min(end, Clock::now() + dur(0.05 * o.time_limit)), y)) try_solution(y, "dive_nearest");
+            if (root_dive(dop, phase(0.05).min(end), y)) try_solution(y, "dive_nearest");
         }
         if (!have_inc_) {
             Timed t(*this, "feasibility_pump");
@@ -1708,8 +1751,9 @@ private:
             // quickly; else every integral LP value fixed at once (that
             // fixing left drayage-25-23's sub-MIP infeasible at once)
             std::vector<double> nl, nu;
-            const double share_end = o.rens_time_share * std::chrono::duration<double>(deadline_ - Clock::now()).count();
-            const auto t_rens = Clock::now();
+            // a share of the work left (at least a quarter of the limit's)
+            const long long share_end = (long long)(o.rens_time_share * std::max(work_limit_ - (double)work(), 0.25 * work_limit_));
+            const long long w_rens = work();
             double target = o.rens_rounded_target;
             // on a schedule with an incumbent (list scheduling's, or a restart's
             // cutoff) the lower targets found nothing (AF_N50_M5_R0: 9 s a root);
@@ -1726,7 +1770,7 @@ private:
                 if (attempt >= n_round) {
                     target = o.rens_rounded_target;
                     ok = rens_bounds_dive(P, *prop_, lp, x, root_lb_, root_ub_, nl, nu, target,
-                                          std::min(end, Clock::now() + dur(0.5 * share_end)));
+                                          Budget(deadline_, work() + share_end / 2).min(end));
                     prop_->reset(root_lb_.data(), root_ub_.data());
                 } else if (o.rens_rounded) {
                     ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target);
@@ -1734,11 +1778,11 @@ private:
                 } else
                     ok = rens_bounds(P, x, root_lb_, root_ub_, nl, nu);
                 if (!ok) continue;
-                const double used = std::chrono::duration<double>(Clock::now() - t_rens).count();
-                const double budget = share_end - used;
-                if (budget < 0.2) break;
+                const long long used = work() - w_rens;
+                const long long budget = share_end - used;
+                if (budget < (long long)(0.2 * o.work_rate)) break;
                 SolverOptions so;
-                so.time_limit = std::max(0.2, budget);
+                sub_limits(so, budget);
                 so.node_limit = o.rens_node_limit, so.sub_mip = true, so.verbose = false, so.rens = false;
                 so.cut_rounds = 3, so.lp_options = o.lp_options;
                 if (have_inc_) so.cutoff = inc_obj_;
@@ -1748,14 +1792,14 @@ private:
                     got = sub_mip(nl, nu, so, y);
                 }
                 if (std::getenv("FEDMIP_HEUR_TRACE"))
-                    std::fprintf(stderr, "rens%s target %.2f found %d (%.2fs)\n", attempt >= n_round ? " dive" : "", target, (int)got,
-                                 std::chrono::duration<double>(Clock::now() - t_rens).count() - used);
+                    std::fprintf(stderr, "rens%s target %.2f found %d (%lld work)\n", attempt >= n_round ? " dive" : "", target, (int)got,
+                                 work() - w_rens - used);
                 if (got) {
                     try_solution(y, "rens");
                     break;
                 }
                 // a sub-MIP that ran its budget out: fewer fixings would not be cheaper
-                if (std::chrono::duration<double>(Clock::now() - t_rens).count() - used > 0.5 * budget) break;
+                if (work() - w_rens - used > budget / 2) break;
             }
         }
         if (!rins_first) rins(x, root_lb_, root_ub_);
@@ -1763,7 +1807,7 @@ private:
 
     // heuristics.guided_dive from the root: the propagator reset to the root
     // domain; the LP's bounds follow at the first fixing (as in Python)
-    bool root_dive(const DiveOptions& dop, Clock::time_point deadline, std::vector<double>& y) {
+    bool root_dive(const DiveOptions& dop, const Budget& deadline, std::vector<double>& y) {
         prop_->reset(root_lb_.data(), root_ub_.data());
         return guided_dive(P_, *prop_, *lp_, inc_, dop, deadline, y);
     }
@@ -1795,22 +1839,25 @@ private:
     void rins(const std::vector<double>& x, const std::vector<double>& lb, const std::vector<double>& ub) {
         const SolverOptions& o = opt_;
         if (!o.rins || o.sub_mip || !have_inc_) return;
-        const double used = stats_.time.count("rins") ? stats_.time["rins"] : 0.0;
-        const double left = o.rins_total_share * o.time_limit - used;
-        if (left < 0.5) return;
+        const long long left = work_share(o.rins_total_share) - rins_work_;
+        if (left < (long long)(0.5 * o.work_rate)) return;
         std::vector<double> nl, nu, y;
         const std::vector<double> inc = tree_ ? tree_->incumbent() : inc_;
         if (!rins_bounds(P_, x, inc, lb, ub, nl, nu)) return;
         rins_inc_ = tree_ ? tree_->incumbent_value() : inc_obj_;
-        const double budget = std::min(left, 0.25 * std::chrono::duration<double>(deadline_ - Clock::now()).count());
+        // a quarter of the work left (at least a tenth of the limit's)
+        const long long budget = std::min(left, (long long)(0.25 * std::max(work_limit_ - (double)work(), 0.1 * work_limit_)));
         SolverOptions so;
-        so.time_limit = std::max(0.5, budget), so.node_limit = o.rins_node_limit, so.sub_mip = true;
+        sub_limits(so, std::max(budget, (long long)(0.5 * o.work_rate)));
+        so.node_limit = o.rins_node_limit, so.sub_mip = true;
         so.verbose = false, so.rens = false, so.rins = false, so.cut_rounds = 3, so.lp_options = o.lp_options;
         so.network_lp = o.network_lp, so.network_options = o.network_options;
         bool ok;
         {
             Timed t(*this, "rins");
+            const long long w0 = work();
             ok = sub_mip(nl, nu, so, y);
+            rins_work_ += work() - w0;
         }
         ++stats_.ints["rins_calls"];
         if (ok) try_solution(y, "rins");
@@ -1862,6 +1909,7 @@ private:
         const SolverOptions& o = opt_;
         SearchOptions so;
         so.time_limit = o.time_limit, so.elapsed0 = elapsed(), so.node_limit = o.node_limit;
+        so.work_limit = work_limit_, so.work_rate = o.work_rate, so.work_wall_factor = o.work_wall_factor;
         so.gap_rel = o.gap_rel, so.gap_abs = o.gap_abs, so.int_tol = o.int_tol, so.feas_tol = o.feas_tol;
         so.int_obj = int_obj_, so.heuristics = o.heuristics, so.dive_frequency = o.dive_frequency;
         so.dive_budget_ratio = o.dive_budget_ratio, so.dive_budget_start = o.dive_budget_start;
@@ -1898,7 +1946,7 @@ private:
         auto take = [&](std::vector<Cut>&& v) {
             for (Cut& c : v) cuts.push_back(std::move(c));
         };
-        const auto dl = Clock::now() + dur(0.01 * o.time_limit);
+        const Budget dl = phase(0.01);
         if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
         if (o.cliques && cliques_.size()) take_cliques(take, x, par);
         if (o.zerohalf && !impint_.empty())
@@ -1962,7 +2010,7 @@ private:
             // none left); fixings since only drop non-improving solutions
             auto S = std::make_shared<Symmetries>(detect_symmetries(
                 PT, PT.lb.data(), PT.ub.data(),
-                std::min(deadline_, Clock::now() + dur(opt_.symmetry_time_share * opt_.time_limit)), &why));
+                phase(opt_.symmetry_time_share), &why));
             stats_.ints["sym_generators"] = S->numGenerators;
             stats_.ints["sym_perms"] = S->numPerms;
             stats_.ints["sym_orbitopes"] = (long long)S->orbitopes.size();
@@ -1993,7 +2041,7 @@ private:
                 bool ok;
                 {
                     Timed t(*this, "list_schedule");
-                    ok = schedule(&x, Clock::now() + dur(0.5), true, 100, 2, y);
+                    ok = schedule(&x, phase(0.5 / std::max(1.0, opt_.time_limit)), true, 100, 2, y);
                 }
                 if (ok) try_solution(y, "list_schedule");
             } else if (k == "user" && cb_.user_heuristic) {
@@ -2067,6 +2115,8 @@ private:
         }
         r.bound = P0_.reported(bound_min);
         if (r.have_x) r.gap = std::isfinite(r.bound) ? std::fabs(r.objective - r.bound) / std::max(1e-10, std::fabs(r.objective)) : INFINITY;
+        if (lp_) stats_.ints["lp_work"] = lp_->work();
+        stats_.ints["work"] = work();
         r.nodes = stats_.ints["nodes"];
         r.seconds = elapsed();
         r.stats = stats_;

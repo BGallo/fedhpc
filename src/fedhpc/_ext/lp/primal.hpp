@@ -130,6 +130,9 @@ struct Options {
     int degenerate_trigger = 10; // degenerate pivots in a row before perturbing
     int refactor_interval = 200; // pivots between refactorisations
     long long max_iter = 10'000'000;
+    // past this many work units (Stats::work) a solve returns ITERATION_LIMIT
+    // like one past max_iter (0: no limit)
+    long long max_work = 0;
     // phase-1 pivots per solve before giving up with ITERATION_LIMIT (0: no
     // cap): a caller that tries the primal first (Kramer's wide masters,
     // where it beats the dual 2-5x) falls back to the dual when the
@@ -280,6 +283,9 @@ struct Options {
 
 struct Stats {
     long long iterations = 0, phase1_iterations = 0, flips = 0, degenerate = 0;
+    // deterministic work units (CountingFactor's solves, pricing passes):
+    // a measure of effort that does not depend on the clock or the load
+    long long work = 0;
     long long refactors = 0, stability_refactors = 0, perturbations = 0, cleanups = 0;
     long long row_pivots = 0, col_pivots = 0;   // how pivot rows were computed
     long long sifts = 0, admitted = 0, evicted = 0;
@@ -744,6 +750,7 @@ private:
         }
         else if (opt.factor == 2) fac_ = std::make_unique<SparsePFI>();
         else fac_ = std::make_unique<DenseFactor>();
+        fac_ = std::make_unique<CountingFactor>(std::move(fac_), &stats_.work);
         fac_->reset(m);
     }
 
@@ -866,6 +873,7 @@ public:
     mutable unsigned budget_calls_ = 0;
     bool out_of_budget() const {
         if (stats_.iterations >= opt.max_iter) return true;
+        if (opt.max_work > 0 && stats_.work >= opt.max_work) return true;
         if ((++budget_calls_ & 63) == 0 && opt.time_limit < 1e99)
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_start_).count() > opt.time_limit;
         return false;
@@ -1590,6 +1598,7 @@ private:
             }
             if (s.unbounded) return Status::Unbounded;
             ++stats_.iterations;
+            stats_.work += std::min<long long>(work_nnz(), M_.nnz()) / 4 + (long long)anz_.size();
             if (s.r < 0) {
                 for (int i : anz_) xb_[i] -= dir * s.theta * alpha_[i];
                 x_[q] = dir > 0 ? ubw(q) : lbw(q);
@@ -1695,6 +1704,7 @@ private:
                 return Status::Infeasible;
             }
             ++stats_.iterations, ++stats_.phase1_iterations;
+            stats_.work += std::min<long long>(work_nnz(), M_.nnz()) / 4 + (long long)anz_.size();
             if (s.r < 0) {
                 for (int i : anz_) xb_[i] -= dir * s.theta * alpha_[i];
                 x_[q] = dir > 0 ? ubw(q) : lbw(q);
@@ -2120,6 +2130,8 @@ private:
             long long rowcost = 0;
             if (rp) for (int k : rnz_) rowcost += rp_nb_[k];
             else for (int k : rnz_) rowcost += (long long)M_.row(k).size();
+            // the pass below: row-wise over rho's rows, or column-wise over the candidates
+            stats_.work += std::min(3 * rowcost, ws ? work_nnz() : M_.nnz()) + (long long)rnz_.size();
             if (rp && 3 * rowcost < M_.nnz()) {
                 // the nonbasic part of each row only: no status tests
                 for (int k : rnz_) {

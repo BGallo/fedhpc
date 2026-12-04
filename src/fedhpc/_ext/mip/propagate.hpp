@@ -29,6 +29,7 @@
 // undo(level) restores every bound changed since level(). Dives and
 // backtracking fix-and-propagate push and pop without copying the domain.
 #pragma once
+#include "work.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -306,6 +307,7 @@ private:
         for (int i : next_) inq_[i] = 0;
         for (int i : queue_) inq_[i] = 0;
         next_.clear(), queue_.clear();
+        add_work(work_);
         bad_row_ = -1, tightened_ = 0, rounds_ = 0, work_ = 0;
     }
 

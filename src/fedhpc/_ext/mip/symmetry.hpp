@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "model.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -224,7 +225,7 @@ public:
     }
 
     // false: stopped by the deadline or the work limit (what was found is kept)
-    bool run(Symmetries& symmetries, std::chrono::steady_clock::time_point deadline) {
+    bool run(Symmetries& symmetries, const Budget& deadline) {
         initializeGroundSet();
         currNodeCertificate.clear();
         cellCreationStack.clear();
@@ -233,7 +234,7 @@ public:
         bool complete = true;
         long long iter = 0;
         while (!nodeStack.empty()) {
-            if ((++iter & 255) == 0 && std::chrono::steady_clock::now() > deadline) {
+            if ((++iter & 255) == 0 && (add_work(256LL * (numActiveCols + 16)), deadline.over())) {
                 complete = false;
                 break;
             }
@@ -1024,7 +1025,7 @@ private:
 // Detect and check. Empty when nothing is found, the search ran out of time
 // before finding anything, or a check failed.
 inline Symmetries detect_symmetries(const MipModel& P, const double* lb, const double* ub,
-                                    std::chrono::steady_clock::time_point deadline, std::string* why = nullptr) {
+                                    const Budget& deadline, std::string* why = nullptr) {
     Symmetries S;
     if (P.n == 0) return S;
     SymmetryDetection D;
@@ -1059,7 +1060,8 @@ inline Symmetries detect_symmetries(const MipModel& P, const double* lb, const d
                 if (why) *why = "an orbitope failed its check";
                 return Symmetries{};
             }
-            if (std::chrono::steady_clock::now() > deadline + std::chrono::seconds(5)) {
+            if (deadline.deadline != Budget::Clock::time_point::max() &&
+                std::chrono::steady_clock::now() > deadline.deadline + std::chrono::seconds(5)) {
                 if (why) *why = "orbitope checks out of time";
                 return Symmetries{};
             }

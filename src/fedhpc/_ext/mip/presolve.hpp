@@ -110,7 +110,7 @@ struct PresolveStats {
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
     X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds)            \
-    X(double, max_ratio)
+    X(double, max_ratio) X(double, work_rate)
 
 struct PresolveOptions {
     int max_rounds = 200;   // rounds are cheap; doubletons chain over many (physiciansched6-2: 52)
@@ -164,6 +164,10 @@ struct PresolveOptions {
     long long enum_budget = 2000000000;   // propagator entry visits per call
     double enum_seconds = 10.0;         // enumeration time over all calls (ex9 needs 4.4 s; the solver caps it at 15 % of its limit)
     double max_ratio = 1e3;             // largest |a_i / a_j| a doubleton substitution accepts
+    // The *_seconds budgets above are seconds at this rate of work units
+    // (work.hpp: entry visits, deterministic); max_seconds also holds on the
+    // clock at 4x (work the counts miss)
+    double work_rate = 4e8;
 };
 
 inline bool set_option(PresolveOptions& o, const std::string& name, double v) {
@@ -210,14 +214,14 @@ public:
 
     PresolveResult run() {
         const auto t0 = Clock::now();
-        t_start_ = t0;
+        t_start_ = t0, w_start_ = work_now();
         int probe_calls = 0;
         bool probe_more = true, merged_once = false, dominated_once = false;
         int general_dom_calls = 0;
         int enum_calls = 0;
         std::string status = "reduced";
         for (int rnd = 0; rnd < o_.max_rounds && status == "reduced"; ++rnd) {
-            if (rnd > 0 && std::chrono::duration<double>(Clock::now() - t0).count() > o_.max_seconds) break;
+            if (rnd > 0 && over_max_seconds()) break;
             st_.rounds = rnd + 1;
             bool changed = false;
             build_cur();
@@ -459,10 +463,13 @@ public:
             }
             // --- 9b. implied-free continuous columns in a few rows,
             //         substituted out through an equality (aggregation)
-            if (o_.aggregate && !changed && agg_seconds_ < o_.aggregate_seconds) {
-                const auto ta = Clock::now();
+            if (o_.aggregate && !changed && wsecs(agg_work_) < o_.aggregate_seconds) {
+                long long nz = 0;
+                for (int i = 0; i < m_; ++i)
+                    if (row_alive_[i]) nz += (long long)cur_[i].size();
                 const long long k = aggregate();
-                agg_seconds_ += std::chrono::duration<double>(Clock::now() - ta).count();
+                agg_work_ += 6 * nz + 50 * std::max(0LL, k);   // its scans of the rows, its substitutions (estimate)
+                add_work(6 * nz + 50 * std::max(0LL, k));
                 if (k < 0) {
                     status = "infeasible";
                     break;
@@ -536,7 +543,7 @@ private:
     std::vector<char> int_, col_alive_, row_alive_;
     double offset_;
     std::vector<Postsolve::Sub> stack_;
-    double enum_seconds_ = 0.0;   // enumeration's time so far
+    long long enum_work_ = 0;   // enumeration's work so far
     // probing's binary conflicts, as clique literal pairs over the original
     // columns (2 j: x_j, 2 j + 1: 1 - x_j), for clique_merge
     std::vector<std::pair<int, int>> probe_edges_;
@@ -1073,18 +1080,17 @@ private:
         // it stops paying where 500 probes found no dual fixing (Kramer's TI/AF
         // models: 0.6 -> 9 s of presolve for nothing; neos-787933 fixes at once)
         long long dual_fixes = 0, dual_probes = 0;   // (dual_fixes: branch fixings, for tracing)
-        double dual_seconds = 0.0;
+        long long dual_work = 0;   // the propagator's work in dual fixing (dual_fix_seconds at work_rate)
         auto branch_dual = [&](size_t lev) -> bool {
             // a time budget, not a count: neos-787933's useful probes (its costed
             // binaries, one row each) come last in probing's order
-            if (!o_.dual_fix_probing || dual_seconds > o_.dual_fix_seconds) return true;
+            if (!o_.dual_fix_probing || wsecs(dual_work) > o_.dual_fix_seconds) return true;
             ++dual_probes;
-            const auto td = Clock::now();
-            struct AddTime {
-                double& tot;
-                Clock::time_point t;
-                ~AddTime() { tot += std::chrono::duration<double>(Clock::now() - t).count(); }
-            } add_time{dual_seconds, td};
+            struct AddWork {
+                long long& tot;
+                long long w0;
+                ~AddWork() { tot += work_now() - w0; }
+            } add_work_{dual_work, work_now()};
             for (int round = 0; round < 3; ++round) {
                 rtouched.clear();
                 for (int k : prop.changed_since(lev))
@@ -1171,7 +1177,7 @@ private:
         size_t nprobe = 0;
         for (int j : order) {
             if (work > budget) break;
-            if ((++nprobe & 63) == 0 && std::chrono::duration<double>(Clock::now() - t_start_).count() > o_.max_seconds) break;
+            if ((++nprobe & 63) == 0 && over_max_seconds()) break;
             if (prop.lb()[j] == prop.ub()[j]) continue;
             const long long work0 = work, changes0 = changes + (long long)equiv.size();
             struct Credit {   // on every way out of this probe
@@ -1327,17 +1333,14 @@ private:
         std::vector<int> wcols;
         long long changes = 0, work = 0;
         int checked = 0, fails = 0;
-        const auto te0 = Clock::now();
-        struct Add {   // the call's time joins the presolve's enumeration total
-            double& tot;
-            Clock::time_point t;
-            ~Add() { tot += std::chrono::duration<double>(Clock::now() - t).count(); }
-        } add_time{enum_seconds_, te0};
+        struct Add {   // the call's work joins the presolve's enumeration total
+            long long& tot;
+            const long long& w;
+            ~Add() { tot += w, add_work(w); }
+        } add_time{enum_work_, work};
         for (const auto& cr : cand) {
             if (checked >= o_.enum_max_rows || fails > o_.enum_max_fails || work > o_.enum_budget) break;
-            if ((checked & 15) == 0 &&
-                enum_seconds_ + std::chrono::duration<double>(Clock::now() - te0).count() > o_.enum_seconds)
-                break;
+            if ((checked & 15) == 0 && wsecs(enum_work_ + work) > o_.enum_seconds) break;
             const int r = cr.second;
             vars.clear();
             bool ok = true;
@@ -1513,12 +1516,11 @@ private:
             for (int i = 0; i < m_; ++i) z += cur_[i].size();
             return z;
         }()) + 10000000;
-        const auto t0 = Clock::now();
         for (int t = 0; t < (int)order.size(); ++t) {
             const int j = order[t];
             bool dominated = false;
             if (cand[j] && work < budget) {
-                if ((t & 255) == 0 && std::chrono::duration<double>(Clock::now() - t0).count() > 2.0) break;
+                if ((t & 255) == 0 && wsecs(work) > 2.0) break;
                 // the row of j with the fewest kept dominators
                 int r0 = -1;
                 for (auto [i, a] : col[j])
@@ -1662,13 +1664,12 @@ private:
             return true;
         };
         long long nfix = 0, work = 0;
-        const auto t0 = Clock::now();
         for (int j = 0; j < n; ++j) {
             if (!col_alive_[j] || fixed[j] || col[j].empty()) continue;
             // 2 s over all calls (nw04, 83 k columns: 6 s at 2 s a call)
             // 1 s, up to 3 s while it fixes (at least 1 % of the columns so far)
             if ((j & 255) == 0) {
-                const double el = dom_seconds_ + std::chrono::duration<double>(Clock::now() - t0).count();
+                const double el = wsecs(dom_work_ + work);
                 if (el > 3.0 || (el > 1.0 && dom_fixed_ + nfix < n / 100)) break;
             }
             for (int sj = -1; sj <= 1; sj += 2) {
@@ -1700,14 +1701,22 @@ private:
                 if (work > 50LL * (long long)std::max<size_t>(1, col.size()) * 20) break;
             }
         }
-        dom_seconds_ += std::chrono::duration<double>(Clock::now() - t0).count();
+        dom_work_ += work, add_work(work);
         dom_fixed_ += nfix;
         return nfix;
     }
-    double dom_seconds_ = 0.0;   // dominated_columns_general's time so far
-    long long dom_fixed_ = 0;     // and its fixings
-    double agg_seconds_ = 0.0;   // aggregate()'s time so far
+    long long dom_work_ = 0;    // dominated_columns_general's work so far
+    long long dom_fixed_ = 0;   // and its fixings
+    long long agg_work_ = 0;    // aggregate()'s work so far (estimated)
     Clock::time_point t_start_ = Clock::now();   // run()'s start (max_seconds)
+    long long w_start_ = 0;                      // the work then
+    // work units as seconds at the nominal rate: the budgets' deterministic clock
+    double wsecs(long long w) const { return (double)w / (o_.work_rate > 0 ? o_.work_rate : 4e8); }
+    // past max_seconds of work, or of 4x the time (work the counts miss)
+    bool over_max_seconds() const {
+        return wsecs(work_now() - w_start_) > o_.max_seconds ||
+               std::chrono::duration<double>(Clock::now() - t_start_).count() > 4.0 * o_.max_seconds;
+    }
 
     // ---------------------------------------------------- clique merging
     // HiGHS's runCliqueMerging (HighsCliqueTable.cpp, MIT) over the clique
@@ -1782,7 +1791,6 @@ private:
         long long work = 0, lifted = 0, fixed = 0;
         const long long budget = 50LL * std::max<long long>(1, (long long)sub.col.size()) + 10000000;
         std::vector<double> fix_lb(sub.lb), fix_ub(sub.ub);
-        const auto tc0 = Clock::now();
         // the literals of a clique, counted with repeats: a neighbourhood's cost
         auto nb_cost = [&](int l) {
             size_t c = 0;
@@ -1793,7 +1801,7 @@ private:
         size_t npk = 0;
         for (Pack& pk : packs) {
             if (work > budget) break;
-            if ((++npk & 63) == 0 && std::chrono::duration<double>(Clock::now() - tc0).count() > o_.clique_seconds) break;
+            if ((++npk & 63) == 0 && wsecs(work) > o_.clique_seconds) break;
             int s = -1;
             size_t best = SIZE_MAX;
             for (int l : pk.lits)
@@ -1874,7 +1882,7 @@ private:
         long long removed = 0;
         std::vector<char> dead(packs.size(), 0);
         for (size_t p = 0; p < packs.size(); ++p) {
-            if ((p & 255) == 0 && std::chrono::duration<double>(Clock::now() - tc0).count() > 2 * o_.clique_seconds) break;
+            if ((p & 255) == 0 && wsecs(work + 4 * (long long)p) > 2 * o_.clique_seconds) break;
             const Pack& a = packs[p];
             if (a.eq) continue;
             int s = a.lits[0];

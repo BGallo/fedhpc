@@ -73,20 +73,22 @@ public:
         return n;
     }
     bool factorize_trial(const Model& M, std::vector<int>& head) {
-        using clk = std::chrono::steady_clock;
+        // the costs compared are operation counts (elimination updates and
+        // the fill written), not times: the choice is then the same on any
+        // machine under any load (fedmip's work units need determinism)
         std::vector<int> h = head;
         markowitz_ = true;
-        auto t0 = clk::now();
+        fops_ = 0;
         const bool ok1 = factorize_(M, h) && singular_.empty();
-        const double t1 = std::chrono::duration<double>(clk::now() - t0).count();
         const size_t f1 = factor_fill();
+        const double t1 = (double)(fops_ + (long long)f1 + m_);
         markowitz_ = false;
-        t0 = clk::now();
+        fops_ = 0;
         const bool ok0 = factorize_(M, head);
-        const double t_0 = std::chrono::duration<double>(clk::now() - t0).count();
         const size_t f0 = factor_fill();
+        const double t_0 = (double)(fops_ + (long long)f0 + m_);
         if (!ok0 || !singular_.empty() || !ok1) return ok0;
-        if ((double)f1 < kMkFill * (double)f0 && t1 < kMkTime * t_0 + 1e-4) {
+        if ((double)f1 < kMkFill * (double)f0 && t1 < kMkTime * t_0) {
             markowitz_ = true;
             return factorize_(M, head);
         }
@@ -95,6 +97,7 @@ public:
     static constexpr int kTrialEvery = 16, kMkEarlyMax = 3, kMkEarlyUpdates = 12;
     static constexpr double kMkFill = 0.75, kMkTime = 2.0;
     bool lu_auto_ = false, mk_ban_ = false;
+    long long fops_ = 0;   // elimination operations (lu_auto's cost measure)
     int nfac_ = 0, mk_early_ = 0;
     bool factorize_(const Model& M, std::vector<int>& head) {
         const int m = m_;
@@ -140,6 +143,7 @@ public:
                 if (!seen[ix[k]]) seen[ix[k]] = 1, nz.push_back(ix[k]);
             }
             apply_L_sparse(v.data(), nz, seen);
+            fops_ += 4 * (long long)nz.size();
             double mx = 0.0;
             for (int i : nz)
                 if (!taken[i]) mx = std::max(mx, std::fabs(v[i]));
@@ -544,6 +548,7 @@ public:
                 std::vector<int>& R = cr[c2];
                 std::vector<double>& V = cv[c2];
                 for (size_t t = 0; t < R.size(); ++t) pos[R[t]] = (int)t;
+                fops_ += 2 * (long long)R.size() + (long long)lrows.size();
                 double apc = 0.0;
                 if (pos[pr] < 0) {   // not in this column (cannot happen with merged entries)
                     for (int i : R) pos[i] = -1;

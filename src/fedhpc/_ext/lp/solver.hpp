@@ -184,8 +184,8 @@ public:
     double ub(int id) const { return M_->ub(col(id)) * cs_[id]; }
 
     // one solve with these limits, the stats reset first
-    Status solve_counted(long long max_iter, double time_limit) {
-        opt_.max_iter = max_iter, opt_.time_limit = time_limit;
+    Status solve_counted(long long max_iter, double time_limit, long long max_work = 0) {
+        opt_.max_iter = max_iter, opt_.time_limit = time_limit, opt_.max_work = max_work;
         S_->reset_stats();
         return solve();
     }

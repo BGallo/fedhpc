@@ -36,6 +36,7 @@
 
 #include "../lp/solver.hpp"
 #include "model.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -187,7 +188,7 @@ public:
     // The column-generation bound; patterns_ and lambda_ hold the last
     // master's columns and values, duals_ its duals. Returns the best
     // Farley bound found (c'x units, without the model offset).
-    double bound(double seconds, int max_iter = 5000) {
+    double bound(const Budget& budget, int max_iter = 5000) {
         const int K = (int)F_.dem.size();
         std::vector<double> lo(F_.dem), hi(K, INFINITY);
         S_ = std::make_unique<fedlp::Solver>(fedlp::Solver::ranged(lo, hi));
@@ -199,21 +200,21 @@ public:
         for (auto& p : s0.paths) add_pattern(p);
         best_heur_ = s0;
         double lb = -INFINITY;
-        cg(seconds, max_iter, nullptr, &lb);
+        cg(budget, max_iter, nullptr, &lb);
         return lb;
     }
 
     // column generation on the current master: pricing over the arcs not
     // saturated by use (when given); lb (when given) gets Farley's bound.
     // Returns false when the master is not optimal.
-    bool cg(double seconds, int max_iter, const std::vector<double>* use, double* lb) {
-        const auto t0 = std::chrono::steady_clock::now();
-        auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    bool cg(const Budget& budget, int max_iter, const std::vector<double>* use, double* lb) {
         const int K = (int)F_.dem.size();
         std::vector<double> w(K);
         bool ok = false;
         for (int it = 0; it < max_iter; ++it) {
+            const long long w0 = S_->stats().work;
             const fedlp::Status st = S_->solve();
+            add_work(S_->stats().work - w0 + 2LL * P_.n);   // the master's solve, the pricing DP over the arcs
             ++iters_;
             if (st != fedlp::Status::Optimal) break;
             ok = true;
@@ -234,7 +235,7 @@ public:
                 break;
             }
             Path p = trace();
-            if (p.empty() || elapsed() > seconds) break;
+            if (p.empty() || budget.over()) break;
             add_pattern(p);
         }
         lambda_.assign(patterns_.size(), 0.0);
@@ -247,11 +248,9 @@ public:
     // one rounds up, and column generation continues; stops when the master
     // is integral or cannot beat best_bins. Returns the bins of the solution
     // found (inf: none); its point is left in dive_sol_.
-    Solution dive(double seconds, double best_bins, unsigned seed = 0) {
+    Solution dive(const Budget& budget, double best_bins, unsigned seed = 0) {
         unsigned rs = seed * 2654435761u + 12345u;
         auto rnd = [&] { rs = rs * 1664525u + 1013904223u; return (rs >> 8) * (1.0 / 16777216.0); };
-        const auto t0 = std::chrono::steady_clock::now();
-        auto elapsed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
         Solution out;
         if (!S_) return out;
         std::vector<double> fix(patterns_.size(), 0.0), use(P_.n, 0.0);
@@ -266,8 +265,8 @@ public:
             fix[i] = v;
             S_->set_bounds(i, v, INFINITY);
         };
-        for (int step = 0; step < 100000 && elapsed() < seconds; ++step) {
-            if (!cg(seconds - elapsed(), 1000, &use, nullptr)) break;
+        for (int step = 0; step < 100000 && !budget.over(); ++step) {
+            if (!cg(budget, 1000, &use, nullptr)) break;
             ++dive_steps_;
             if (std::ceil(master_obj_ / F_.cb - 1e-6) >= best_bins) break;
             fix.resize(patterns_.size(), 0.0);

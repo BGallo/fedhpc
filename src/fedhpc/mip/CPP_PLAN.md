@@ -1063,3 +1063,31 @@ snp-02-004-104 2.8 s / 78 k. Ours (fedlp, the root's perturbation mode 2):
   +ns1116954), no losses, no wrong answers. Bounds closer with it on neos-2978193-inde, neos-911970
   (54.62 vs 54.44, opt 54.76), neos5 (14.5 vs 14.25), nu25-pr12, fastxgemm-n2r6s0t2 (35 vs 27),
   glass4; none further. Per class: easy 32 = 32, flaky 10 vs 8. Default on.
+
+## Deterministic work units (2026-12-04, branch work-units)
+
+Every phase budget was a share of the wall-clock limit (about 60 decisions in solver.hpp, search.hpp,
+heuristics, separators, presolve). Results then depended on the machine and its load: the same build
+solved an instance in one run and not the next (the 15 `flaky_ours` instances), nothing was
+reproducible to debug, and a parallel search could never be made deterministic.
+
+- `work.hpp`: a thread-local `WorkMeter` (`tl_work`, `add_work`); `WorkScope` makes a solve's meter
+  current and hands a nested solve's work (restart, RENS, RINS sub-MIPs) to its parent; `Budget` =
+  work mark + wall deadline (implicit from a deadline, so callers without work budgets keep meaning).
+- Counted: fedlp (`Stats::work`, `CountingFactor` wraps every factor: FTRAN/BTRAN by result nonzeros
+  when hyper-sparse else basis nonzeros + m, factorizations by basis nonzeros, PRICE passes by rows
+  or columns touched; `max_work` stops a solve like `max_iter`); the IPM by symbolic flops; the
+  propagator's entry visits; FJ's effort; separators' and heuristics' loops (estimates); arc-flow
+  CG; symmetry detection; presolve's local work counters.
+- Phase budgets are shares of `work_limit` (default `time_limit * work_rate`, `work_rate` = 4e8: the
+  geometric mean of fedlp's rate over 32 MIPLIB instances under bench load, spread x1.7). A phase
+  also stops at `work_wall_factor` (4) x its share of the time (safety net); the time limit alone
+  ends the solve. Decisions made on measured seconds (cheap root LP, tree cut share, restart window,
+  RENS/RINS/repair totals) use work.
+- fedlp `lu_auto` chose Markowitz by timing a trial factorization (the last nondeterminism: mc11
+  diverged at cut round 8 between two unloaded runs); it now compares operation counts.
+- Check: the same solve alone and next to a busy loop (x1.4 slower) gives identical work, pivots,
+  cuts, nodes and objective on 12 of 14 MIPLIB instances (node limit 200-300); the other two hit the
+  60 s hard stop. `test_solves_are_deterministic_in_work_units`.
+- Still on the clock: the IPM's own budget inside `barrier` (its flops count only once it ends), the
+  hard stop, logging and `poll`.

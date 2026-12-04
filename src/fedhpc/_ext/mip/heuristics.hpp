@@ -31,6 +31,7 @@
 #include "lp_relaxation.hpp"
 #include "model.hpp"
 #include "propagate.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -61,7 +62,7 @@ inline bool simple_rounding(const MipModel& P, const std::vector<double>& x, con
 // bounds and basis come back as they were.
 inline bool continuous_completion(const MipModel& P, LpRelaxation& lp, const std::vector<double>& lb,
                                   const std::vector<double>& ub, std::vector<double>& y,
-                                  Clock::time_point deadline) {
+                                  const Budget& deadline) {
     if ((int)P.int_idx.size() == P.n) {
         y = lb;
         return P.feasible(y.data(), 1e-6, 1e-6);
@@ -95,13 +96,14 @@ struct DiveOptions {
 // The dive from the node whose domain the propagator holds and the LP has
 // solved (bounds synced); incumbent may be empty. True with y feasible.
 inline bool guided_dive(const MipModel& P, Propagator& prop, LpRelaxation& lp, const std::vector<double>& incumbent,
-                        const DiveOptions& o, Clock::time_point deadline, std::vector<double>& y) {
+                        const DiveOptions& o, const Budget& deadline, std::vector<double>& y) {
     const LpState basis = lp.state();
     const size_t base = prop.level();
     std::vector<double> x;
     bool found = false;
     for (int depth = 0; depth < o.max_depth; ++depth) {
-        if (Clock::now() > deadline) break;
+        if (deadline.over()) break;
+        add_work(2 * (long long)P.n);   // the candidate scan
         lp.x(x);
         const std::vector<double>& lb = prop.lb();
         const std::vector<double>& ub = prop.ub();
@@ -173,7 +175,7 @@ struct FixPropStats {
 // it. The propagator is left reset to [lb, ub] plus the decisions; the LP
 // comes back as it was.
 inline bool fix_and_propagate(const MipModel& P, Propagator& prop, LpRelaxation& lp, const std::vector<double>& x,
-                              const std::vector<double>& lb, const std::vector<double>& ub, Clock::time_point deadline,
+                              const std::vector<double>& lb, const std::vector<double>& ub, const Budget& deadline,
                               std::vector<double>& y, FixPropStats* stats = nullptr, double tol = 1e-6,
                               int max_backjumps = 200) {
     prop.reset(lb.data(), ub.data());
@@ -237,7 +239,7 @@ inline bool fix_and_propagate(const MipModel& P, Propagator& prop, LpRelaxation&
     size_t k = 0;
     long long jumps = 0;
     while (k < order.size()) {
-        if (Clock::now() > deadline) return false;
+        if (deadline.over()) return false;
         const int j = order[k];
         const double lj = prop.lb()[j], uj = prop.ub()[j];
         if (lj == uj) {
@@ -296,7 +298,7 @@ inline bool fix_and_propagate(const MipModel& P, Propagator& prop, LpRelaxation&
             prop.undo(lev);
             const double zero = 0.0, onev = 1.0;
             for (int j : open_rest) {
-                if (Clock::now() > deadline) return false;
+                if (deadline.over()) return false;
                 if (prop.lb()[j] == prop.ub()[j]) continue;
                 const size_t lv = prop.level();
                 if (!prop.change(&j, &zero, &zero, 1, 20)) {
@@ -382,7 +384,7 @@ inline bool rens_bounds_rounded(const MipModel& P, Propagator& prop, const std::
 // The propagator and the LP come back as they were.
 inline bool rens_bounds_dive(const MipModel& P, Propagator& prop, LpRelaxation& lp, const std::vector<double>& xroot,
                              const std::vector<double>& lb, const std::vector<double>& ub, std::vector<double>& nl,
-                             std::vector<double>& nu, double target, Clock::time_point deadline,
+                             std::vector<double>& nu, double target, const Budget& deadline,
                              long long iteration_limit = 1000, double tol = 1e-6) {
     const LpState basis = lp.state();
     prop.reset(lb.data(), ub.data());
@@ -402,7 +404,7 @@ inline bool rens_bounds_dive(const MipModel& P, Propagator& prop, LpRelaxation& 
     int backtracks = 0;
     double step = 0.1;
     bool ok = true;
-    while (Clock::now() < deadline) {
+    while (!deadline.over()) {
         const double rate = (double)n_fixed() / (double)n_open;
         if (rate >= target) break;
         lp.x(x);
@@ -520,7 +522,7 @@ struct PumpOptions {
 // back as they were. (The random flips use std::mt19937_64, not numpy's
 // generator: the same rule, other draws.)
 inline bool feasibility_pump(const MipModel& P, LpRelaxation& lp, const std::vector<double>& x,
-                             const std::vector<double>& lb, const std::vector<double>& ub, Clock::time_point deadline,
+                             const std::vector<double>& lb, const std::vector<double>& ub, const Budget& deadline,
                              Propagator* prop, std::vector<double>& y, const PumpOptions& o = {}) {
     std::vector<int> binary;
     for (int j : P.int_idx)
@@ -547,7 +549,7 @@ inline bool feasibility_pump(const MipModel& P, LpRelaxation& lp, const std::vec
         return k;
     };
     for (int rnd = 0; rnd < o.max_rounds && !found; ++rnd) {
-        if (Clock::now() > deadline) break;
+        if (deadline.over()) break;
         for (int j = 0; j < P.n; ++j) cost[j] = alpha * scale * c0[j];
         for (int j : binary) cost[j] += xt[j] > 0.5 ? -1.0 : 1.0;
         lp.set_costs(cost);

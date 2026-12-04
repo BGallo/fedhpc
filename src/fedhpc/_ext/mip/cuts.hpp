@@ -37,6 +37,7 @@
 
 #include "lp_relaxation.hpp"
 #include "model.hpp"
+#include "work.hpp"
 
 namespace fedmip {
 
@@ -157,7 +158,7 @@ struct ZeroHalfOptions {
 inline std::vector<Cut> zerohalf_cuts(int m, int n, const int* rstart, const int* col, const double* val,
                                       const double* row_lo, const double* row_hi, const char* impint, const double* x,
                                       const double* lb, const double* ub, const CutParams& par,
-                                      const ZeroHalfOptions& o, std::chrono::steady_clock::time_point deadline) {
+                                      const ZeroHalfOptions& o, const Budget& deadline) {
     std::vector<Cut> out;
     std::vector<char> use_up(n);
     std::vector<double> y(n), bnd_v(n);
@@ -292,8 +293,8 @@ inline std::vector<Cut> zerohalf_cuts(int m, int n, const int* rstart, const int
     long long work = 0;
     std::vector<Row*> next;
     for (int c : order) {
-        work += (long long)active.size();
-        if (work > o.max_work || std::chrono::steady_clock::now() > deadline || (int)out.size() >= o.max_cuts) break;
+        work += (long long)active.size(), add_work((long long)active.size());
+        if (work > o.max_work || deadline.over() || (int)out.size() >= o.max_cuts) break;
         if (active.empty()) break;
         Row* piv = nullptr;
         for (Row* r : active)
@@ -812,7 +813,7 @@ struct CmirOptions {
 // column index (the Python version iterates a set).
 inline std::vector<Cut> cmir_cuts(const MipModel& P, const double* x, const double* lb, const double* ub,
                                   const CutParams& par, const VarBounds* vb, const CmirOptions& o,
-                                  Clock::time_point deadline) {
+                                  const Budget& deadline) {
     std::vector<Cut> out;
     const int m = P.m, n = P.n;
     std::vector<char> tight_hi(m), tight_lo(m), fracint(n);
@@ -867,7 +868,8 @@ inline std::vector<Cut> cmir_cuts(const MipModel& P, const double* x, const doub
     std::vector<int> used;
     std::vector<std::pair<int, double>> colrows;
     for (int i : rows) {
-        if (Clock::now() > deadline) break;
+        if (deadline.over()) break;
+        add_work(4 * (long long)(P.rstart[i + 1] - P.rstart[i]) + 16);   // aggregation and the MIR's scan (estimate)
         for (int side = 0; side < 2; ++side) {
             double rhs;
             double sgn;

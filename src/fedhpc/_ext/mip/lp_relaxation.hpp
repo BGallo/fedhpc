@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../lp/solver.hpp"
+#include "work.hpp"
 #include "model.hpp"
 #include "reformulate.hpp"
 
@@ -208,6 +209,11 @@ public:
         dual_iterations_ += S_.stats().dual_iterations;
         phase1_ += S_.stats().phase1_iterations;
         cleanups_ += S_.stats().cleanups;
+        // the interior point's work: its factorisations' flops (symbolic, deterministic)
+        {
+            const long long w = S_.stats().work + (long long)((double)S_.last_ipm().iterations * S_.last_ipm().flops);
+            work_ += w, add_work(w);
+        }
         barrier_status_ = S_.crossover_skipped_ ? 5 : S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;
         barrier_seconds_ = S_.last_ipm().seconds, crossover_seconds_ = S_.crossover_seconds();
         status_ = (int)st;
@@ -221,12 +227,15 @@ public:
 
     // one solve, at most iteration_limit pivots (0: none) and not past the
     // deadline; ITERATION_LIMIT also when the deadline passes mid-solve
-    int solve(long long iteration_limit, Clock::time_point deadline) {
+    // work_limit: at most this many fedlp work units (0: none), the
+    // deterministic budget; the deadline is the hard stop
+    int solve(long long iteration_limit, Clock::time_point deadline, long long work_limit = 0) {
         const double left = std::chrono::duration<double>(deadline - Clock::now()).count();
-        const fedlp::Status st =
-            S_.solve_counted(iteration_limit > 0 ? iteration_limit : (1LL << 62), std::max(0.01, left));
+        const fedlp::Status st = S_.solve_counted(iteration_limit > 0 ? iteration_limit : (1LL << 62),
+                                                  std::max(0.01, left), std::max(0LL, work_limit));
         ++solves_;
         iterations_ += S_.stats().iterations;
+        work_ += S_.stats().work, add_work(S_.stats().work);
         dual_iterations_ += S_.stats().dual_iterations;
         uncertified_ += S_.stats().uncertified_infeasible;
         phase1_ += S_.stats().phase1_iterations;
@@ -236,8 +245,17 @@ public:
         status_ = (int)st;
         return status_;
     }
+    // one solve within a phase's budget: its deadline, and no more fedlp work
+    // than the budget has left (during the solve only the LP works, so the
+    // solve's work counts against it one for one); none left: not started
+    int solve(long long iteration_limit, const Budget& b) {
+        const long long left = b.work_left();
+        if (left <= 0) return status_ = LP_ITERATION_LIMIT;
+        return solve(iteration_limit, b.deadline, left == LLONG_MAX ? 0 : left);
+    }
     int status() const { return status_; }
     long long iterations() const { return iterations_; }
+    long long work() const { return work_; }   // fedlp work units over every solve (deterministic)
     long long dual_iterations() const { return dual_iterations_; }   // of iterations(), by the dual simplex
     long long cleanups() const { return cleanups_; }
     long long uncertified() const { return uncertified_; }
@@ -600,7 +618,7 @@ private:
     std::vector<int> ages_;
     std::vector<int> ids_;
     std::vector<double> vals_;
-    long long iterations_ = 0, solves_ = 0, rebuilds_ = 0;
+    long long iterations_ = 0, solves_ = 0, rebuilds_ = 0, work_ = 0;
     long long restores_updated_ = 0, restores_refactored_ = 0, restore_failures_ = 0;
     long long dual_iterations_ = 0, cleanups_ = 0, uncertified_ = 0, phase1_ = 0, dual_gaveup_ = 0;
     int barrier_status_ = -1, barrier_iterations_ = 0;

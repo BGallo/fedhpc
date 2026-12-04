@@ -27,6 +27,8 @@
 #include <numeric>
 #include <vector>
 
+#include <memory>
+
 #include "dense_inverse.hpp"
 #include "model.hpp"
 
@@ -64,6 +66,66 @@ public:
 };
 
 // The explicit dense inverse behind the interface.
+// Deterministic work accounting (fedlp::Stats::work): every call on the
+// factor adds an estimate of the entries it touches, from sizes only (the
+// result's nonzeros when the factor reports them, else the basis's nonzeros
+// for a dense pass), never from the clock: the same solve counts the same
+// work on any machine and under any load. Budgets in work units make fedmip
+// reproducible (search, heuristics and cut loops stop at the same point).
+class CountingFactor final : public BasisFactor {
+public:
+    CountingFactor(std::unique_ptr<BasisFactor> f, long long* work) : f_(std::move(f)), w_(work) {}
+    void reset(int m) override { m_ = m, basis_nnz_ = m, f_->reset(m); }
+    bool factorize(const Model& M, std::vector<int>& head) override {
+        long long nz = 0;
+        for (int j : head) nz += M.col_nnz(j);
+        basis_nnz_ = std::max<long long>(nz, m_);
+        *w_ += 4 * basis_nnz_ + m_;
+        return f_->factorize(M, head);
+    }
+    void ftran(const Model& M, int j, double* out) override {
+        f_->ftran(M, j, out);
+        *w_ += M.col_nnz(j) + solve_cost(f_->last_nz());
+    }
+    void ftran_inplace(double* x) override {
+        f_->ftran_inplace(x);
+        *w_ += solve_cost(f_->inplace_nz());
+    }
+    void ftran_inplace(double* x, const std::vector<int>& nz) override {
+        f_->ftran_inplace(x, nz);
+        *w_ += (long long)nz.size() + solve_cost(f_->inplace_nz());
+    }
+    void btran_inplace(double* y) override {
+        f_->btran_inplace(y);
+        *w_ += basis_nnz_ + m_;
+    }
+    const double* row(int r) override {
+        const double* p = f_->row(r);
+        *w_ += solve_cost(f_->row_nz());
+        return p;
+    }
+    bool update(int r, const double* alpha) override {
+        *w_ += m_ / 8 + 16;
+        return f_->update(r, alpha);
+    }
+    const char* name() const override { return f_->name(); }
+    const std::vector<int>* last_nz() const override { return f_->last_nz(); }
+    const std::vector<int>* inplace_nz() const override { return f_->inplace_nz(); }
+    const std::vector<int>* row_nz() const override { return f_->row_nz(); }
+    const std::vector<std::pair<int, int>>* singular() const override { return f_->singular(); }
+
+private:
+    // a hyper-sparse result (a tenth of m or less): its size; else a dense pass
+    long long solve_cost(const std::vector<int>* nz) const {
+        if (nz && (long long)nz->size() * 10 <= m_) return 16 + 4 * (long long)nz->size();
+        return basis_nnz_ + m_;
+    }
+    std::unique_ptr<BasisFactor> f_;
+    long long* w_;
+    int m_ = 0;
+    long long basis_nnz_ = 0;
+};
+
 class DenseFactor final : public BasisFactor {
 public:
     void reset(int m) override { inv_.reset(m), m_ = m, tmp_.assign(m, 0.0); }
