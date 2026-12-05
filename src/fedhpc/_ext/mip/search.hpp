@@ -1294,6 +1294,9 @@ private:
             // it ends once that many are in). The stash is looked at only
             // there too: checked at every node it churned rows in and out
             // (neos5: 148 k each way in 60 s).
+            if (sep_queue && std::getenv("FEDMIP_TREE_SEP_TRACE"))
+                std::fprintf(stderr, "queue node %lld: cut rows %d cap %lld aged %d period %lld\n", nodes, lp().cut_count(), cut_cap_,
+                             opt_.cut_age_limit > 0 ? lp().aged_count(opt_.cut_age_limit) : -1, cut_period_);
             bool node_done = false;   // pruned, infeasible or integral by the cuts
             const double first_obj = lp_obj;
             const int sep_rounds = sep_queue ? std::max(1, opt_.tree_cut_rounds) : 1;

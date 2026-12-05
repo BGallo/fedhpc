@@ -210,6 +210,13 @@ struct Options {
     // looped 27 shift/unshift rounds, 11.7 k pivots, from 4 dual
     // infeasibilities (HiGHS switches between its dual and primal clean-ups)
     int cleanup_dual_switches = 4;
+    // a warm start not dual feasible (and not flippable) enters the dual all
+    // the same when its perturbation is mode 2, which shifts every wrong-sided
+    // reduced cost to zero (HiGHS's cost shifting), if at most this share of
+    // the rows' count is dual infeasible (0: off). An iteration-capped root
+    // dual probe left snp-02-004-104 with 5.1 k such columns (perturbation
+    // removed) and the resumed solve ran 114 k primal pivots
+    double dual_shift_start = 0.25;
     // true: the sparse LU factorises right-looking with Markowitz pivoting
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
@@ -302,7 +309,7 @@ struct Stats {
     // deterministic work units (CountingFactor's solves, pricing passes):
     // a measure of effort that does not depend on the clock or the load
     long long work = 0;
-    long long refactors = 0, stability_refactors = 0, perturbations = 0, cleanups = 0, cleanup_dual_switches = 0;
+    long long refactors = 0, stability_refactors = 0, perturbations = 0, cleanups = 0, cleanup_dual_switches = 0, dual_shift_starts = 0;
     long long row_pivots = 0, col_pivots = 0;   // how pivot rows were computed
     long long sifts = 0, admitted = 0, evicted = 0;
     long long dual_iterations = 0, dual_solves = 0;
@@ -2654,6 +2661,11 @@ private:
             compute_y(), compute_d();
             bool df = dual_feasible();
             if (!df && try_flip) df = flip_to_dual_feasible();
+            if (!df && !crashed_here && infeasible_start && opt.dual_shift_start > 0 && opt.dual_perturb && opt.dual_perturb_mode == 2) {
+                long long k = 0;
+                for (int j = 0, n = M_.cols(); j < n; ++j) k += eligible(j);
+                if (k <= opt.dual_shift_start * M_.rows()) df = true, ++stats_.dual_shift_starts;
+            }
             // the crash's singleton structurals moved reduced costs of
             // columns with one infinite bound to the wrong side: from the
             // slack basis every such column is flippable or not, by its

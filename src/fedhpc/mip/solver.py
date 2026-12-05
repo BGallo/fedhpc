@@ -67,6 +67,7 @@ class MipOptions:
     implied_int_round: bool = True        # implied integers need no integral bounds: theirs are rounded in (zero-half after a restart)
     cut_pool_store: bool = True           # unselected cuts stay in a pool, offered again while violated (HiGHS's cut pool; A/B pool1: cls70 46 -> 47 solved, sgm 23.5 -> 22.1 s, Kramer =)
     cut_pool_age_limit: int = 30
+    crash_in_solve: bool = True           # cold LP starts crash inside fedlp's solve, so its slack-basis fallback applies (snp-02-004-104 root LP 62 s -> ?)
     tree_tableau_cuts: bool = False       # tableau cuts in the tree's separation too (HiGHS; A/B pool1: cls70 49 -> 47 solved, Kramer =)
     sb_highs: bool = False                # HiGHS's reliability branching: 8 observations, sliding budget, every unreliable candidate
     sb_highs_reliability: int = 8

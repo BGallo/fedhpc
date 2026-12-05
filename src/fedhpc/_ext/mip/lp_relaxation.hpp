@@ -539,7 +539,16 @@ public:
     }
 
     // fedlp's crash (an unusable basis: every variable at its lower bound)
-    void crash() { S_.set_basis(std::vector<char>(S_.rows() + S_.cols(), 1)); }
+    // (crash_in_solve: the solve crashes instead, so fedlp knows the basis is
+    // its crash's and may replace it by the slack basis when the crash is not
+    // flippable to dual feasible: snp-02-004-104's flow-root dual probe went
+    // to the primal and the root LP took 62 s, 203 k pivots - 7407003's rule
+    // never fired through set_basis)
+    void crash() {
+        if (crash_in_solve_) S_.invalidate_basis();
+        else S_.set_basis(std::vector<char>(S_.rows() + S_.cols(), 1));
+    }
+    void set_crash_in_solve(bool v) { crash_in_solve_ = v; }
     // fedlp's crash basis at the next solve (a fresh LP's start, not the slack basis)
     void invalidate_basis() { S_.invalidate_basis(); }
     // the rows' logicals basic; a reformulated block's slacks in place of
@@ -561,6 +570,9 @@ public:
     const LpRow& cut_row(int r) const { return cuts_[r - m0_]; }
     int cut_rank(int r) const { return r < m0_ ? 1 : cuts_[r - m0_].rank; }
     int cut_count() const { return S_.rows() - m0_; }
+private:
+    bool crash_in_solve_ = true;
+public:
     double row_lo(int r) const { return row_lo_[r]; }
     double row_hi(int r) const { return row_hi_[r]; }
 
