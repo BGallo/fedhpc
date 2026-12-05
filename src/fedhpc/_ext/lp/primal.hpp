@@ -263,8 +263,11 @@ struct Options {
     // factorisation's cost (the classic balance), between
     // dual_refactor_min and dual_refactor_interval_max pivots; 0: the fixed
     // dual_refactor_interval. snp-02-004-104 (78 k rows): 400 refactors at
-    // 200 pivots, ~30 % of the dual; adaptive 61
-    int dual_refactor_adaptive = 1;
+    // 200 pivots, ~30 % of the dual; adaptive 61, 10.6 -> 8.4 s. Off: A/B
+    // rfa1 cls70 49 -> 47 solved (beasleyC3 18.6 s -> time-out, comp07-2idx,
+    // seymour1 lost, nu25-pr12 gained), Kramer 44 -> 43 - the tree's short
+    // warm solves (a base from the first 8 pivots) went on stale factors
+    int dual_refactor_adaptive = 0;
     int dual_refactor_min = 50, dual_refactor_interval_max = 2000;
     double dual_perturb_scale = 1e-6;
     // 0: perturbations dual_perturb_scale (1 + |c_j|) U[0.5, 1.5); 1: HiGHS's
