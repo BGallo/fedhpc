@@ -64,6 +64,7 @@ class MipOptions:
     presolve_options: dict = field(default_factory=dict)   # presolve()'s switches (doubletons=False, ...)
     cut_rounds: int = 200
     cut_warm_perturb: bool = True         # the root cut loop's warm re-solves in the tree's dual perturbation mode (mode 2 is for the cold root LP)
+    implied_int_round: bool = True        # implied integers need no integral bounds: theirs are rounded in (zero-half after a restart)
     sb_highs: bool = False                # HiGHS's reliability branching: 8 observations, sliding budget, every unreliable candidate
     sb_highs_reliability: int = 8
     sb_degeneracy: float = 0.0            # no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off, treeq2 neutral-negative)

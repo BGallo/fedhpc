@@ -322,7 +322,7 @@ inline std::vector<Cut> zerohalf_cuts(int m, int n, const int* rstart, const int
 // integral bounds that sits in an equality row with an integral right-hand
 // side whose other entries are integral coefficients on such columns, its
 // own coefficient +-1; repeated, as one detection can enable another
-inline std::vector<char> implied_integers(const MipModel& P, int rounds = 5) {
+inline std::vector<char> implied_integers(const MipModel& P, int rounds = 5, bool require_int_bounds = true) {
     std::vector<char> imp(P.integer);
     auto integral = [](double v) { return std::fabs(v - std::nearbyint(v)) < 1e-9; };
     std::vector<char> eq(P.m), int_bounds(P.n);
@@ -339,7 +339,11 @@ inline std::vector<char> implied_integers(const MipModel& P, int rounds = 5) {
                 if (!(integral(P.val[e]) && imp[P.col[e]])) ++nbad, bad_e = e;
             if (nbad != 1) continue;
             const int j = P.col[bad_e];
-            if (std::fabs(std::fabs(P.val[bad_e]) - 1.0) < 1e-12 && !imp[j] && int_bounds[j]) fresh.push_back(j);
+            // (its bounds need not be integral: it is integral at every
+            // feasible point, so the caller may round them - a restart's
+            // presolve left 600 such columns at ub 1.76 on AF_N50_M2_R4,
+            // and every row with one was lost to zero-half)
+            if (std::fabs(std::fabs(P.val[bad_e]) - 1.0) < 1e-12 && !imp[j] && (int_bounds[j] || !require_int_bounds)) fresh.push_back(j);
         }
         if (fresh.empty()) break;
         for (int j : fresh) imp[j] = 1;
