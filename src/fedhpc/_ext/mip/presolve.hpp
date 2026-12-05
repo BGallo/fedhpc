@@ -1063,6 +1063,23 @@ private:
         std::vector<char> dirty(m_, 0), pinned(n_, 0), is_sub(n_, 0), mark(n_, 0);
         std::vector<Postsolve::Sub> subs;
         std::vector<int> drop;
+        // per row, once (the rows do not change until substitute()): its
+        // largest |a|, and whether every column is integer with an integer
+        // coefficient and the side integral - then a +-1 pivot is integral
+        // without a pass over the row (AF_N100_M2_R9: 662 k columns over
+        // ~200-entry rows, 1.4 s a call)
+        std::vector<double> ramax(m_, 0.0);
+        std::vector<char> rint(m_, 0);
+        for (int i = 0; i < m_; ++i) {
+            if (!row_alive_[i]) continue;
+            bool ok = std::isfinite(row_hi_[i]) && std::fabs(row_hi_[i] - std::nearbyint(row_hi_[i])) < 1e-9;
+            double mx = 0.0;
+            for (const Entry& e : cur_[i]) {
+                mx = std::max(mx, std::fabs(e.second));
+                ok = ok && int_[e.first] && std::fabs(e.second - std::nearbyint(e.second)) < 1e-9;
+            }
+            ramax[i] = mx, rint[i] = ok;
+        }
         for (int j = 0; j < n_; ++j) {
             if (!col_alive_[j] || pinned[j] || is_sub[j]) continue;
             const auto& rj = rows_of[j];
@@ -1073,11 +1090,9 @@ private:
             for (auto [i, a] : rj) {
                 if (dirty[i] || !(row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i]))) continue;
                 if (cur_[i].size() < 2 || cur_[i].size() > 1000) continue;
-                double amax = 0.0;
-                for (const Entry& e : cur_[i]) amax = std::max(amax, std::fabs(e.second));
-                if (std::fabs(a) < 0.01 * amax) continue;
+                if (std::fabs(a) < 0.01 * ramax[i]) continue;
                 // an integer column: the substitution must be integral (implied integer)
-                if (int_[j]) {
+                if (int_[j] && !(rint[i] && std::fabs(a) == 1.0)) {
                     bool integral = std::fabs(row_hi_[i] / a - std::nearbyint(row_hi_[i] / a)) < 1e-9;
                     for (const Entry& e : cur_[i]) {
                         if (e.first == j || !integral) continue;
