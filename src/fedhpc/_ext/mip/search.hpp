@@ -466,15 +466,19 @@ private:
         const long long w = opt_.work_limit > 0 ? (long long)(share * opt_.work_limit) : (long long)(share * opt_.time_limit * opt_.work_rate);
         return Budget(std::min(deadline_, safety), work_now() + w);
     }
+    static double int_obj_tol(double v) { return std::max(1e-6, 1e-9 * std::fabs(v)); }
     double round_bound(double v) const {
-        if (opt_.int_obj && std::isfinite(v)) return std::ceil(v - P_.offset - 1e-6) + P_.offset;
+        // the LP value's rounding error grows with its size: an absolute
+        // 1e-6 took piperout-08's 125055.000007 to a bound of 125056, above
+        // the optimum 125055 (no incumbent ever found then)
+        if (opt_.int_obj && std::isfinite(v)) return std::ceil(v - P_.offset - int_obj_tol(v)) + P_.offset;
         return v;
     }
     double gap_tol() const { return std::max(opt_.gap_abs, opt_.gap_rel * std::max(1.0, std::fabs(inc_obj_))); }
     bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
     double cutoff() const {
         if (!std::isfinite(inc_obj_)) return INFINITY;
-        return opt_.int_obj ? inc_obj_ - 1.0 + 1e-6 : inc_obj_ - gap_tol();
+        return opt_.int_obj ? inc_obj_ - 1.0 + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
     }
     long long total_iterations() const { return opt_.iterations0 + lp_iterations(); }
 
