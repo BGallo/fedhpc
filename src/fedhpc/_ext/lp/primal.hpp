@@ -30,6 +30,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -47,6 +48,16 @@
 #endif
 
 namespace fedlp {
+// a vector whose resize leaves new ints uninitialised: the dual's pivot-row
+// list is resized to n every column-wise PRICE and overwritten from 0
+template <class T>
+struct NoInitAlloc : std::allocator<T> {
+    template <class U> struct rebind { using other = NoInitAlloc<U>; };
+    NoInitAlloc() = default;
+    template <class U> NoInitAlloc(const NoInitAlloc<U>&) noexcept {}
+    template <class U> void construct(U* p) noexcept { ::new ((void*)p) U; }
+    template <class U, class... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
+};
 namespace kern {
 // a[j] = v0[j] rho[i0[j]] + v1[j] rho[i1[j]] + v2[j] rho[i2[j]] over a padded
 // 3-wide ELLPACK copy of the columns (padding: index m, where rho is 0). The
@@ -552,7 +563,20 @@ private:
     static constexpr int kEllWMax = 12;
     std::vector<int> ellw_i_[kEllWMax + 1], ellw_col_[kEllWMax + 1];   // by width 4..kEllWMax (ellw)
     std::vector<double> ellw_v_[kEllWMax + 1];
-    std::vector<double> ell_v_[3], adot_, rhop_;
+    // The column-wise dual PRICE in fixed chunks of kPriceChunk columns:
+    // chunk c's columns of width w are ellw_col_[w][wofs_[w][c] ..
+    // wofs_[w][c + 1]) (padded to 4 with column n, a scratch slot), its
+    // long ones ell_long_[lofs_[c] .. lofs_[c + 1]). Each chunk computes its
+    // pivot-row entries and candidates alone, into its own slice of the
+    // outputs, so the chunks run on any number of threads with the same
+    // arithmetic and, compacted in chunk order, the same result.
+    static constexpr int kPriceChunk = 2048;
+    // the passes over the pivot row's nonzeros (candidates, d update) go to
+    // the pool from this many chunks: below, the dispatch costs more than it saves
+    static constexpr int kParMinChunks = 4;
+    std::vector<int> wofs_[kEllWMax + 1], lofs_;
+    std::vector<int> pc_cnt_, pc_k_;
+    std::vector<double> ell_v_[3], rhop_;
     std::vector<double> flipv_;
     std::vector<int> flipped_, fnz_;
     std::vector<double> infeas_;   // the dual's primal infeasibility by position
@@ -2141,39 +2165,58 @@ private:
     // entries across each row's boundary as it enters or leaves the basis.
     // rp_t_ is an entry's index within its column, cpos_ (by column entry)
     // its position here.
-    std::vector<int> rp_start_, rp_nb_, rp_col_, rp_t_, cstart_, cpos_;
+    // The copy is split into rp_blocks_ column blocks (a function of n
+    // alone, never of the threads): segment (b, k) holds row k's entries in
+    // block b's columns, from rp_start_[b m + k], its nonbasic ones first
+    // (rp_nb_[b m + k] of them); rp_nbt_[k] is row k's nonbasic count over
+    // the blocks. The row-wise PRICE runs a block at a time, each into its
+    // own column range, so the blocks go to threads with the same sums (a
+    // column has one entry per row, summed in rho's row order either way).
+    std::vector<int> rp_start_, rp_nb_, rp_nbt_, rp_col_, rp_t_, cstart_, cpos_;
     std::vector<double> rp_val_;
+    int rp_blocks_ = 1, rp_bw_ = 1;
+    std::vector<std::vector<int>> rp_bnz_;   // per block: its pivot-row nonzero columns
     void build_nb_rows() {
         const int m = M_.rows(), n = M_.cols();
+        rp_blocks_ = std::max(1, std::min(8, n / 8192));
+        rp_bw_ = (n + rp_blocks_ - 1) / rp_blocks_;
+        const int B = rp_blocks_;
         cstart_.assign(n + 1, 0);
         for (int j = 0; j < n; ++j) cstart_[j + 1] = cstart_[j] + (st_[j] == DEAD ? 0 : M_.col_nnz(j));
-        std::vector<int> cnt(m, 0), nbc(m, 0);
+        std::vector<int> cnt((size_t)B * m, 0), nbc((size_t)B * m, 0);
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
+            const size_t bo = (size_t)(j / rp_bw_) * m;
             const int* ix = M_.col_idx(j);
             for (int t = 0, nz = M_.col_nnz(j); t < nz; ++t) {
-                ++cnt[ix[t]];
-                if (st_[j] != BASIC) ++nbc[ix[t]];
+                ++cnt[bo + ix[t]];
+                if (st_[j] != BASIC) ++nbc[bo + ix[t]];
             }
         }
-        rp_start_.assign(m + 1, 0);
-        for (int k = 0; k < m; ++k) rp_start_[k + 1] = rp_start_[k] + cnt[k];
-        const int nnz = rp_start_[m];
+        rp_start_.assign((size_t)B * m + 1, 0);
+        for (size_t s2 = 0; s2 < (size_t)B * m; ++s2) rp_start_[s2 + 1] = rp_start_[s2] + cnt[s2];
+        const int nnz = rp_start_[(size_t)B * m];
         rp_col_.resize(nnz), rp_t_.resize(nnz), rp_val_.resize(nnz), cpos_.resize(cstart_[n]);
         rp_nb_ = nbc;
-        std::vector<int> fn(m), fb(m);
-        for (int k = 0; k < m; ++k) fn[k] = rp_start_[k], fb[k] = rp_start_[k] + nbc[k];
+        rp_nbt_.assign(m, 0);
+        for (int b = 0; b < B; ++b)
+            for (int k = 0; k < m; ++k) rp_nbt_[k] += nbc[(size_t)b * m + k];
+        std::vector<int> fn((size_t)B * m), fb((size_t)B * m);
+        for (size_t s2 = 0; s2 < (size_t)B * m; ++s2) fn[s2] = rp_start_[s2], fb[s2] = rp_start_[s2] + nbc[s2];
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
             const bool nb = st_[j] != BASIC;
+            const size_t bo = (size_t)(j / rp_bw_) * m;
             const int* ix = M_.col_idx(j);
             const double* v = M_.col_val(j);
             for (int t = 0, nz = M_.col_nnz(j); t < nz; ++t) {
-                const int k = ix[t], at = nb ? fn[k]++ : fb[k]++;
+                const size_t sk = bo + ix[t];
+                const int at = nb ? fn[sk]++ : fb[sk]++;
                 rp_col_[at] = j, rp_t_[at] = t, rp_val_[at] = v[t];
                 cpos_[cstart_[j] + t] = at;
             }
         }
+        rp_bnz_.resize(B);
     }
     void rp_swap(int p, int b) {
         if (p == b) return;
@@ -2182,17 +2225,21 @@ private:
         cpos_[cstart_[rp_col_[b]] + rp_t_[b]] = b;
     }
     void rp_to_basic(int j) {   // j entered the basis
+        const size_t bo = (size_t)(j / rp_bw_) * M_.rows();
         const int* ix = M_.col_idx(j);
         for (int t = 0, nz = M_.col_nnz(j); t < nz; ++t) {
-            const int k = ix[t];
-            rp_swap(cpos_[cstart_[j] + t], rp_start_[k] + --rp_nb_[k]);
+            const size_t sk = bo + ix[t];
+            rp_swap(cpos_[cstart_[j] + t], rp_start_[sk] + --rp_nb_[sk]);
+            --rp_nbt_[ix[t]];
         }
     }
     void rp_to_nonbasic(int j) {   // j left it
+        const size_t bo = (size_t)(j / rp_bw_) * M_.rows();
         const int* ix = M_.col_idx(j);
         for (int t = 0, nz = M_.col_nnz(j); t < nz; ++t) {
-            const int k = ix[t];
-            rp_swap(cpos_[cstart_[j] + t], rp_start_[k] + rp_nb_[k]++);
+            const size_t sk = bo + ix[t];
+            rp_swap(cpos_[cstart_[j] + t], rp_start_[sk] + rp_nb_[sk]++);
+            ++rp_nbt_[ix[t]];
         }
     }
 
@@ -2242,29 +2289,40 @@ private:
             ell_long_.clear();
             for (int w = 4; w <= kEllWMax; ++w) ellw_col_[w].clear();
             for (int t = 0; t < 3; ++t) ell_i_[t].assign(n, m), ell_v_[t].assign(n, 0.0);
-            for (int j = 0; j < n; ++j) {
-                const int e = cs[j], len = cs[j + 1] - e;
-                if (len > 3) {
-                    if (len <= kEllWMax) ellw_col_[len].push_back(j);
-                    else ell_long_.push_back(j);
-                    continue;
+            const int nch = (n + kPriceChunk - 1) / kPriceChunk;
+            lofs_.assign(1, 0);
+            for (int w = 4; w <= kEllWMax; ++w) wofs_[w].assign(1, 0);
+            for (int c = 0; c < nch; ++c) {
+                for (int j = c * kPriceChunk, j1 = std::min(n, j + kPriceChunk); j < j1; ++j) {
+                    const int e = cs[j], len = cs[j + 1] - e;
+                    if (len > 3) {
+                        if (len <= kEllWMax) ellw_col_[len].push_back(j);
+                        else ell_long_.push_back(j);
+                        continue;
+                    }
+                    for (int t = 0; t < len; ++t) ell_i_[t][j] = ci[e + t], ell_v_[t][j] = cv[e + t];
                 }
-                for (int t = 0; t < len; ++t) ell_i_[t][j] = ci[e + t], ell_v_[t][j] = cv[e + t];
+                for (int w = 4; w <= kEllWMax; ++w) {   // whole groups of 4 within the chunk
+                    while (ellw_col_[w].size() % 4) ellw_col_[w].push_back(n);
+                    wofs_[w].push_back((int)ellw_col_[w].size());
+                }
+                lofs_.push_back((int)ell_long_.size());
             }
             for (int w = 4; w <= kEllWMax; ++w) {
                 const std::vector<int>& cl = ellw_col_[w];
-                const size_t sz = (cl.size() + 3) / 4 * 4 * (size_t)w;
+                const size_t sz = cl.size() * (size_t)w;
                 ellw_i_[w].assign(sz, m), ellw_v_[w].assign(sz, 0.0);
                 for (size_t k = 0; k < cl.size(); ++k) {
+                    if (cl[k] == n) continue;   // padding: index m (rho 0), value 0
                     const size_t b = k / 4 * w * 4 + k % 4;
                     for (int t = 0; t < w; ++t) ellw_i_[w][b + 4 * t] = ci[cs[cl[k]] + t], ellw_v_[w][b + 4 * t] = cv[cs[cl[k]] + t];
                 }
             }
-            adot_.resize(n);
+            pc_cnt_.assign(nch, 0), pc_k_.assign(nch, 0);
             rhop_.assign(m + 1, 0.0);
         }
-        std::vector<double> arow(n, 0.0);
-        std::vector<int> nzj;
+        std::vector<double> arow(n + 1, 0.0);   // [n]: the chunks' padding slot
+        std::vector<int, NoInitAlloc<int>> nzj;
         int stall_refactors = 0;   // refactorisations in a row without a pivot
         std::vector<char> inz(n, 0);
         ++stats_.dual_solves;
@@ -2386,22 +2444,39 @@ private:
             }
             FEDLP_LAP(t_dbtran);
             int fusedK = -1;   // candidates already collected by a fused PRICE
+            bool colwise = false;   // by the chunked column-wise PRICE (ct_ filled, inz untouched)
             long long rowcost = 0;
-            if (rp) for (int k : rnz_) rowcost += rp_nb_[k];
+            if (rp) for (int k : rnz_) rowcost += rp_nbt_[k];
             else for (int k : rnz_) rowcost += (long long)M_.row(k).size();
             // the pass below: row-wise over rho's rows, or column-wise over the candidates
             stats_.work += std::min(3 * rowcost, ws ? work_nnz() : M_.nnz()) + (long long)rnz_.size();
             if (rp && 3 * rowcost < M_.nnz()) {
-                // the nonbasic part of each row only: no status tests
-                for (int k : rnz_) {
-                    const double rk = rho_[k];
-                    for (int e = rp_start_[k], f = e + rp_nb_[k]; e < f; ++e) {
-                        const int j = rp_col_[e];
-                        if (ws && !in_work_[j]) continue;
-                        if (!inz[j]) inz[j] = 1, nzj.push_back(j), arow[j] = 0.0;
-                        arow[j] += rk * rp_val_[e];
+                // the nonbasic part of each row only: no status tests; a
+                // column block at a time, each into its own columns
+                auto block = [&](int b) {
+                    std::vector<int>& z = rp_bnz_[b];
+                    z.clear();
+                    const size_t bo = (size_t)b * m;
+                    const double* rh = rho_.data();
+                    const int* rc = rp_col_.data();
+                    const double* rv = rp_val_.data();
+                    double* ar = arow.data();
+                    char* iz = inz.data();
+                    for (int k : rnz_) {
+                        const double rk = rh[k];
+                        for (int e = rp_start_[bo + k], f = e + rp_nb_[bo + k]; e < f; ++e) {
+                            const int j = rc[e];
+                            if (ws && !in_work_[j]) continue;
+                            if (!iz[j]) iz[j] = 1, z.push_back(j), ar[j] = 0.0;
+                            ar[j] += rk * rv[e];
+                        }
                     }
-                }
+                };
+                const int B = rp_blocks_;
+                if (opt.threads > 1 && B > 1 && rowcost > opt.parallel_min_nnz / 4) ThreadPool::global(opt.threads - 1).run(B, block);
+                else for (int b = 0; b < B; ++b) block(b);
+                nzj.clear();
+                for (int b = 0; b < B; ++b) nzj.insert(nzj.end(), rp_bnz_[b].begin(), rp_bnz_[b].end());
             } else if (3 * rowcost < (ws ? work_nnz() : M_.nnz())) {
                 for (int k : rnz_) {
                     const double rk = rho_[k];
@@ -2425,54 +2500,89 @@ private:
                 // order here, where the separate pass gathered them at the
                 // row's 20-85 k scattered entries (AF_N50_M2_R4: rho is 44 %
                 // dense, so this path prices most pivots)
-                const int* cs = M_.col_starts();
-                const int* ci = M_.idx_data();
-                const double* cv = M_.val_data();
-                const double* rh = rho_.data();
-                const char* st = st_.data();
-                const char* fx = dfix_.data();
-                const double* dv = d_.data();
-                const double sg = below ? 1.0 : -1.0, pv = opt.pivot_tol;
                 if ((int)cj_.size() < n) cj_.resize(n), cdd_.resize(n), ca_.resize(n), ct_.resize(n);
-                int* oj = cj_.data();
-                double* od = cdd_.data();
-                double* oa = ca_.data();
-                double* ar = arow.data();
-                char* iz = inz.data();
-                // the dot products: SIMD over the ELLPACK copy, the long
-                // columns apart
-                std::copy(rho_.begin(), rho_.begin() + m, rhop_.begin());
-                double* ad = adot_.data();
-                kern::ell3(ell_i_[0].data(), ell_i_[1].data(), ell_i_[2].data(), ell_v_[0].data(), ell_v_[1].data(),
-                           ell_v_[2].data(), rhop_.data(), ad, n, kern::has_avx2_fma());
-                for (int w = 4; w <= kEllWMax; ++w)
-                    if (!ellw_col_[w].empty())
-                        kern::ellw(w, (int)ellw_col_[w].size(), ellw_i_[w].data(), ellw_v_[w].data(), ellw_col_[w].data(),
-                                   rhop_.data(), ad, kern::has_avx2_fma());
-                for (int j : ell_long_) {
-                    double a = 0.0;
-                    for (int t = cs[j], f = cs[j + 1]; t < f; ++t) a += rh[ci[t]] * cv[t];
-                    ad[j] = a;
-                }
-                int K = 0, cnt = 0;
                 nzj.resize(n);
-                int* oz = nzj.data();
-                for (int j = 0; j < n; ++j) {
-                    const char sj = st[j];
-                    // fixed columns never enter nor flip: no pivot-row entry
-                    // (their d_j goes stale; the phase's end recomputes d)
-                    if (sj == BASIC || sj == DEAD || fx[j]) continue;
-                    const double a = ad[j];
-                    // branch-free appends: about half the rows' entries are 0
-                    const bool nz = a != 0.0;
-                    ar[j] = a, iz[j] = nz, oz[cnt] = j, cnt += nz;
-                    const double as = sg * a, fa = std::fabs(a);
-                    const bool lo = sj == AT_LB, ok = nz & (fa >= pv) & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
-                    oj[K] = j, od[K] = lo ? dv[j] : -dv[j], oa[K] = fa;
-                    K += ok;
+                std::copy(rho_.begin(), rho_.begin() + m, rhop_.begin());
+                const int nch = (int)pc_cnt_.size();
+                const bool par = opt.threads > 1 && nch > 1 && M_.nnz() > opt.parallel_min_nnz;
+                const bool simd = kern::has_avx2_fma();
+                const double sg = below ? 1.0 : -1.0, pv = opt.pivot_tol;
+                double* ar = arow.data();
+                // one chunk: its pivot-row entries (straight into arow, the
+                // ELLPACK slice, its width buckets, its long columns), then its
+                // nonbasic columns' nonzeros and ratio-test candidates into
+                // the outputs' slice at the chunk's first column
+                // outputs at kb (candidates) and zb (nonzeros): the running
+                // counts when serial, the chunk's own slice when threaded
+                auto chunk = [&](int c, int kb, int zb) {
+                    const int j0 = c * kPriceChunk, j1 = std::min(n, j0 + kPriceChunk);
+                    const double* rh = rhop_.data();
+                    kern::ell3(ell_i_[0].data() + j0, ell_i_[1].data() + j0, ell_i_[2].data() + j0, ell_v_[0].data() + j0,
+                               ell_v_[1].data() + j0, ell_v_[2].data() + j0, rh, ar + j0, j1 - j0, simd);
+                    for (int w = 4; w <= kEllWMax; ++w) {
+                        const int b0 = wofs_[w][c], b1 = wofs_[w][c + 1];
+                        if (b1 > b0)
+                            kern::ellw(w, b1 - b0, ellw_i_[w].data() + (size_t)b0 * w, ellw_v_[w].data() + (size_t)b0 * w,
+                                       ellw_col_[w].data() + b0, rh, ar, simd);
+                    }
+                    {
+                        const int* cs = M_.col_starts();
+                        const int* ci = M_.idx_data();
+                        const double* cv = M_.val_data();
+                        for (int t0 = lofs_[c], t1 = lofs_[c + 1]; t0 < t1; ++t0) {
+                            const int j = ell_long_[t0];
+                            double a = 0.0;
+                            for (int t = cs[j], f = cs[j + 1]; t < f; ++t) a += rh[ci[t]] * cv[t];
+                            ar[j] = a;
+                        }
+                    }
+                    const char* st = st_.data();
+                    const char* fx = dfix_.data();
+                    const double* dv = d_.data();
+                    int* oz = nzj.data() + zb;
+                    int* oj = cj_.data() + kb;
+                    double* od = cdd_.data() + kb;
+                    double* oa = ca_.data() + kb;
+                    double* ot = ct_.data() + kb;
+                    int K = 0, cnt = 0;
+                    for (int j = j0; j < j1; ++j) {
+                        const char sj = st[j];
+                        // fixed columns never enter nor flip: no pivot-row entry
+                        // (their d_j goes stale; the phase's end recomputes d)
+                        if (sj == BASIC || sj == DEAD || fx[j]) continue;
+                        const double a = ar[j];
+                        // branch-free appends: about half the rows' entries are 0
+                        const bool nz = a != 0.0;
+                        oz[cnt] = j, cnt += nz;
+                        const double as = sg * a, fa = std::fabs(a);
+                        const bool lo = sj == AT_LB, ok = nz & (fa >= pv) & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        const double dd = lo ? dv[j] : -dv[j];
+                        oj[K] = j, od[K] = dd, oa[K] = fa, ot[K] = dd > 0.0 ? dd : 0.0;
+                        K += ok;
+                    }
+                    pc_cnt_[c] = cnt, pc_k_[c] = K;
+                };
+                int K = 0, cnt = 0;
+                if (par) {
+                    ThreadPool::global(opt.threads - 1).run(nch, [&](int c) { chunk(c, c * kPriceChunk, c * kPriceChunk); });
+                    // the slices compacted in chunk order (chunk 0's in place)
+                    for (int c = 0; c < nch; ++c) {
+                        const int j0 = c * kPriceChunk, kc = pc_k_[c], zc = pc_cnt_[c];
+                        if (c > 0 && kc > 0) {
+                            std::memmove(cj_.data() + K, cj_.data() + j0, sizeof(int) * kc);
+                            std::memmove(cdd_.data() + K, cdd_.data() + j0, sizeof(double) * kc);
+                            std::memmove(ca_.data() + K, ca_.data() + j0, sizeof(double) * kc);
+                            std::memmove(ct_.data() + K, ct_.data() + j0, sizeof(double) * kc);
+                        }
+                        if (c > 0 && zc > 0) std::memmove(nzj.data() + cnt, nzj.data() + j0, sizeof(int) * zc);
+                        K += kc, cnt += zc;
+                    }
+                } else {
+                    for (int c = 0; c < nch; ++c) chunk(c, K, cnt), K += pc_k_[c], cnt += pc_cnt_[c];
                 }
                 nzj.resize(cnt);
                 fusedK = K;
+                colwise = true;
             }
             stats_.d_rho_nnz += (long long)rnz_.size(), stats_.d_row_nnz += (long long)nzj.size();
             FEDLP_LAP(t_dprice);
@@ -2499,15 +2609,41 @@ private:
                 int* oj = cj_.data();
                 double* od = cdd_.data();
                 double* oa = ca_.data();
-                for (int j : nzj) {
-                    const double a = ar[j], as = sgn * a, fa = std::fabs(a);
-                    const char sj = st[j];
-                    const bool lo = sj == AT_LB, ok = (fa >= piv) & !fx[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
-                    oj[K] = j, od[K] = lo ? dv[j] : -dv[j], oa[K] = fa;
-                    K += ok;
+                // over the row's nonzeros in fixed ranges (as the column-wise
+                // chunks: the same candidates in the same order on any threads)
+                const int* zj = nzj.data();
+                const int nc = (nz0 + kPriceChunk - 1) / kPriceChunk;
+                if ((int)pc_k_.size() < nc) pc_k_.resize(nc);
+                auto cands = [&](int c, int kb) {
+                    int k = 0;
+                    for (int t = c * kPriceChunk, f = std::min(nz0, t + kPriceChunk); t < f; ++t) {
+                        const int j = zj[t];
+                        const double a = ar[j], as = sgn * a, fa = std::fabs(a);
+                        const char sj = st[j];
+                        const bool lo = sj == AT_LB, ok = (fa >= piv) & !fx[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        oj[kb + k] = j, od[kb + k] = lo ? dv[j] : -dv[j], oa[kb + k] = fa;
+                        k += ok;
+                    }
+                    pc_k_[c] = k;
+                };
+                if (opt.threads > 1 && nc >= kParMinChunks && M_.nnz() > opt.parallel_min_nnz) {
+                    ThreadPool::global(opt.threads - 1).run(nc, [&](int c) { cands(c, c * kPriceChunk); });
+                    for (int c = 0; c < nc; ++c) {
+                        const int kc = pc_k_[c], b = c * kPriceChunk;
+                        if (c > 0 && kc > 0) {
+                            std::memmove(oj + K, oj + b, sizeof(int) * kc);
+                            std::memmove(od + K, od + b, sizeof(double) * kc);
+                            std::memmove(oa + K, oa + b, sizeof(double) * kc);
+                        }
+                        K += kc;
+                    }
+                } else {
+                    for (int c = 0; c < nc; ++c) cands(c, K), K += pc_k_[c];
                 }
             }
+            bool ct_ready = colwise;
             if (!taboo_.empty() && taboo_var_ == head_[r]) {
+                ct_ready = false;
                 int K2 = 0;
                 for (int k = 0; k < K; ++k) {
                     if (std::find(taboo_.begin(), taboo_.end(), cj_[k]) != taboo_.end()) continue;
@@ -2525,7 +2661,8 @@ private:
                 // Harris's bound, which uses it with the tolerance)
                 const double* od = cdd_.data();
                 double* ot = ct_.data();
-                for (int k = 0; k < K; ++k) ot[k] = od[k] > 0.0 ? od[k] : 0.0;
+                if (!ct_ready)
+                    for (int k = 0; k < K; ++k) ot[k] = od[k] > 0.0 ? od[k] : 0.0;
             }
             if (K == 0) {
                 for (int j : nzj) inz[j] = 0;
@@ -2787,9 +2924,26 @@ private:
             const double td = d_[q] / arq;
             for (int i : anz_) xb_[i] -= tp * alpha_[i];
             const double xq = x_[q] + tp;
-            for (int j : nzj) {
-                if (j != q) d_[j] -= td * arow[j];
-                inz[j] = 0;
+            {
+                // the row's nonzeros in fixed ranges: disjoint columns, any
+                // thread count (inz marks only the row-wise paths' entries)
+                const int* zj = nzj.data();
+                const double* ar = arow.data();
+                double* d = d_.data();
+                char* iz = inz.data();
+                const int nzc = (int)nzj.size();
+                auto upd = [&](int c) {
+                    const int k0 = c * kPriceChunk, f = std::min(nzc, k0 + kPriceChunk);
+                    for (int k = k0; k < f; ++k) {
+                        const int j = zj[k];
+                        if (j != q) d[j] -= td * ar[j];
+                    }
+                    if (!colwise)
+                        for (int k = k0; k < f; ++k) iz[zj[k]] = 0;
+                };
+                const int nc = (nzc + kPriceChunk - 1) / kPriceChunk;
+                if (opt.threads > 1 && nc >= kParMinChunks && M_.nnz() > opt.parallel_min_nnz) ThreadPool::global(opt.threads - 1).run(nc, upd);
+                else for (int c = 0; c < nc; ++c) upd(c);
             }
             nzj.clear();
             d_[l] = -td;
