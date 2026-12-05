@@ -48,7 +48,8 @@ inline MipModel with_cut_rows(const MipModel& P, const LpRelaxation& lp) {
 inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const std::vector<double>& x,
                                      const double* lb, const double* ub, const VarBounds* vb,
                                      const std::vector<char>& isint, const Budget& deadline,
-                                     int* tried = nullptr, bool score = false, bool dense_filter = true) {
+                                     int* tried = nullptr, bool score = false, bool dense_filter = true,
+                                     bool slack_rows = false) {
     std::vector<Cut> out;
     if (lp.network() || !lp.refresh_factor()) return out;
     const MipModel P = lp.rows() > lp.base_rows() ? with_cut_rows(P0, lp) : P0;
@@ -63,6 +64,28 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
     for (int j = 0; j < n; ++j) nint += isint[j] != 0;
     for (int i = 0, rows = lp.rows(); i < rows; ++i) {
         const int h = lp.basic_head(i);
+        if (h < 0 && slack_rows) {
+            // a basic logical of an integral row (integer coefficients over
+            // integers) at a fractional activity: HiGHS's tableau separator
+            // takes those too (isRowIntegral). nu25-pr12 tableau-only root
+            // 53592 -> 53621 (HiGHS 53735); all separators 53720 in 144
+            // rounds -> 53732 in 73, solved in 29 s (was 60 s limit)
+            const int r = -1 - h;
+            if (r >= m) continue;
+            double act = 0.0;
+            bool intg = true;
+            for (int e = P.rstart[r]; e < P.rstart[r + 1] && intg; ++e) {
+                const int j = P.col[e];
+                intg = isint[j] && P.integer[j] && P.val[e] == std::nearbyint(P.val[e]);
+                act += P.val[e] * x[j];
+            }
+            if (!intg) continue;
+            const double f = act - std::floor(act);
+            const double fr = std::min(f, 1.0 - f);
+            if (fr < 1000 * cg::kFeasTol) continue;
+            cand.push_back({i, f * (1.0 - f)});
+            continue;
+        }
         if (h < 0 || h >= n || !isint[h]) continue;
         const double f = x[h] - std::floor(x[h]);
         const double fr = std::min(f, 1.0 - f);
@@ -155,7 +178,8 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
             ~Best() { if (on && best < 0 && o.size() > o0) best = sc; }
         } best_guard{score, best_score, score ? cand_score[ci_] : 0.0, out, out0};
         add_work(2LL * lp.rows() + (long long)row.index.size());   // the BTRAN and the (previous) row's PRICE: an estimate
-        if (!lp.tableau_row(c.pos, row) || row.basic_col < 0) {
+        const int bh = lp.basic_head(c.pos);
+        if (!lp.tableau_row(c.pos, row) || (row.basic_col < 0 && !(bh < 0 && -1 - bh < m))) {
             ++st_row;
             continue;
         }
@@ -163,8 +187,18 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
         touched.clear(), cut_terms.clear();
         double rhs = 0.0;   // the base equation's right-hand side
         bool ok = true;
-        add(row.basic_col, 1.0);
-        rhs += x[row.basic_col];
+        if (row.basic_col >= 0) {
+            add(row.basic_col, 1.0);
+            rhs += x[row.basic_col];
+        } else {
+            // the basic logical l_r = sigma (rhs_r - s_r), at its value
+            const int r = -1 - bh;
+            double sig, rr, slo, shi;
+            lp.logical_info(r, sig, rr, slo, shi);
+            rhs += row.value;
+            add(n + r, -sig);
+            rhs -= sig * rr;
+        }
         for (size_t k = 0; k < row.coef.size() && ok; ++k) {
             const double a = row.coef[k];
             if (row.kind[k] == 0) {

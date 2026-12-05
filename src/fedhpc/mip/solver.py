@@ -219,6 +219,7 @@ class MipOptions:
     root_dual_stall_mode: int = -1        # 2: root LPs restart cold under this perturbation when the dual stalls (-1: never)
     root_recut: bool = True               # a second root cut loop after the root heuristics fixed columns
     early_fixprop: bool = False           # randomized rounding (HiGHS's) on the root LP point before the cut loop
+    tableau_slacks: bool = False          # tableau cuts also from basic slacks of integral rows
     gomory_min_frac: float = 0.01         # least fractionality of a Gomory row (HiGHS's 1e-3 lost MIPLIB v24)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s
     # against 56 s, mik-250-20-75-4 gap 1.1e-3 against 6.0e-3, but gen-ip002,
