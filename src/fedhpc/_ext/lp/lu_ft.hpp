@@ -77,6 +77,7 @@ public:
         long long nz = 0;
         for (int j : head) nz += M.col_nnz(j);
         last_cost_ = (double)(fops_ - f0) + (double)factor_fill() + 4.0 * (double)nz + (double)m_;
+        fdense_ = 0;
         return ok;
     }
     double factor_cost() const override { return last_cost_; }
@@ -92,12 +93,16 @@ public:
         // machine under any load (fedmip's work units need determinism)
         std::vector<int> h = head;
         markowitz_ = true;
-        fops_ = 0;
+        fops_ = 0, fdense_ = 0;
         const bool ok1 = factorize_(M, h) && singular_.empty();
         const size_t f1 = factor_fill();
         // (a Markowitz operation is ~half a left-looking one's time: fitted
-        // on the trials' measured times, neos-1354092, trento1, qap10)
-        const double t1 = 0.5 * (double)fops_ + (double)f1 + m_;
+        // on the trials' measured times, neos-1354092, trento1, qap10; a
+        // dense-finish one a quarter: cod105, 75 M operations, 60 M dense,
+        // in 12 ms where the left-looking 52 M take 19 ms)
+        const double t1 = 0.5 * (double)fops_ + 0.25 * (double)fdense_ + (double)f1 + m_;
+        const bool went_dense = fdense_ > 0;
+        fdense_ = 0;
         markowitz_ = false;
         fops_ = 0;
         const bool ok0 = factorize_(M, head);
@@ -118,7 +123,11 @@ public:
             std::fprintf(stderr, "LUTRIAL m %d fill %.3f ops %.3f time %.3f\n", m_, (double)f1 / f0, t1 / t_0, tm / tl);
             factorize_(M, head);
         }
-        if ((double)f1 < kMkFill * (double)f0 && t1 < kMkTime * t_0) {
+        // Markowitz: clearly sparser and not much slower, or about as
+        // sparse and clearly faster (a dense finish: cod105's root LP 4.7 ->
+        // 2.3 s, where its 6 % more fill had kept the left-looking LU)
+        if (((double)f1 < kMkFill * (double)f0 && t1 < kMkTime * t_0) ||
+            (went_dense && (double)f1 < 1.1 * (double)f0 && t1 < 0.7 * t_0)) {
             markowitz_ = true;
             return factorize_(M, head);
         }
@@ -128,6 +137,7 @@ public:
     static constexpr double kMkFill = 0.75, kMkTime = 2.0;
     bool lu_auto_ = false, mk_ban_ = false;
     mutable long long fops_ = 0;   // elimination operations (lu_auto's cost measure)
+    long long fdense_ = 0;         // the dense finish's (contiguous axpys: a fraction of a sparse one's time)
     int nfac_ = 0, mk_early_ = 0;
     bool factorize_(const Model& M, std::vector<int>& head) {
         const int m = m_;
@@ -261,6 +271,7 @@ public:
     double mk_utol_ = 0.01;  // and >= mk_utol_ x the column's largest U entry
     std::vector<double> mk_umax_;
     void set_markowitz(bool on) { markowitz_ = on; }
+    void set_dense(double d) { mk_dense_ = d; }
     void set_lu_auto(bool on) { lu_auto_ = on; }
     struct Buckets {   // items 0..n-1 in doubly linked lists by count
         std::vector<int> head, next, prev, cnt;
@@ -291,6 +302,88 @@ public:
     std::vector<double> mk_cmx_;
     std::vector<int> mk_pos_;
     Buckets mk_cb_, mk_rb_;
+
+    // The rest of a Markowitz factorisation by dense LU: the active
+    // submatrix (columns not done, rows not done; mk_cr_/mk_cv_ hold its
+    // entries) into a column-major array, then partial pivoting column by
+    // column (the largest entry of the next column, the active rows kept in
+    // front so each update is one contiguous axpy), the L etas and U
+    // entries in the sparse factor's own form. A column with nothing above
+    // 1e-11 left is dependent (sing_cols, as drop_col).
+    double mk_dense_ = 0.3;   // active density that switches to dense (0: never)
+    std::vector<double> dn_;
+    void dense_finish(std::vector<char>& col_done, std::vector<char>& row_done, int& done, std::vector<int>& sing_cols,
+                      std::vector<double>& umax) {
+        auto& cr = mk_cr_;
+        auto& cv = mk_cv_;
+        const int m = m_;
+        std::vector<int> cols, rows, rpos(m, -1);
+        for (int c = 0; c < m; ++c)
+            if (!col_done[c]) cols.push_back(c);
+        for (int r = 0; r < m; ++r)
+            if (!row_done[r]) rpos[r] = (int)rows.size(), rows.push_back(r);
+        const int kc = (int)cols.size(), kr = (int)rows.size();
+        dn_.assign((size_t)kc * kr, 0.0);
+        for (int a = 0; a < kc; ++a) {
+            double* col = dn_.data() + (size_t)a * kr;
+            const int c = cols[a];
+            for (size_t t = 0; t < cr[c].size(); ++t) col[rpos[cr[c][t]]] += cv[c][t];
+            cr[c].clear(), cv[c].clear();
+        }
+        // rows[0 .. act) are active; a pivot row swaps to position act-1
+        int act = kr;
+        auto swap_rows = [&](int p, int q) {
+            if (p == q) return;
+            std::swap(rows[p], rows[q]);
+            for (int a = 0; a < kc; ++a) {
+                double* col = dn_.data() + (size_t)a * kr;
+                std::swap(col[p], col[q]);
+            }
+        };
+        std::vector<double> mul;
+        for (int a = 0; a < kc; ++a) {
+            const int c = cols[a];
+            double* col = dn_.data() + (size_t)a * kr;
+            int p = -1;
+            double mx = 0.0;
+            for (int i = 0; i < act; ++i)
+                if (std::fabs(col[i]) > mx) mx = std::fabs(col[i]), p = i;
+            fdense_ += act;
+            if (p < 0 || mx <= 1e-11) {   // dependent
+                col_done[c] = 2, sing_cols.push_back(c);
+                continue;
+            }
+            swap_rows(p, act - 1);
+            --act;
+            const int pr = rows[act];
+            const double piv = col[act];
+            lpiv_.push_back(pr);
+            eta_of_row_[pr] = (int)lpiv_.size() - 1;
+            mul.assign(act, 0.0);
+            for (int i = 0; i < act; ++i) {
+                const double mu = col[i] / piv;
+                mul[i] = mu;
+                if (std::fabs(mu) > 1e-14) lidx_.push_back(rows[i]), lval_.push_back(mu);
+            }
+            lstart_.push_back((int)lidx_.size());
+            for (int b = a + 1; b < kc; ++b) {
+                double* cb2 = dn_.data() + (size_t)b * kr;
+                const double apc = cb2[act];
+                if (apc == 0.0) continue;
+                const int c2 = cols[b];
+                ucol_[c2].push_back({pr, apc}), umax[c2] = std::max(umax[c2], std::fabs(apc));
+                const double* mp = mul.data();
+                for (int i = 0; i < act; ++i) cb2[i] -= mp[i] * apc;
+                cb2[act] = 0.0;
+            }
+            fdense_ += (long long)act * (kc - a);
+            diag_[c] = piv, prow_[c] = pr;
+            ord_.push_back(c);
+            col_done[c] = 1, row_done[pr] = 1, ++done;
+        }
+        // rows never pivoted stay not done (the caller's singular handling)
+        (void)rows;
+    }
 
     bool factor_markowitz(const Model& M, std::vector<int>& head) {
         const int m = m_;
@@ -349,10 +442,12 @@ public:
         std::vector<int> lrows;
         std::vector<double> lmul;
         std::vector<int> sing_cols;
+        long long act_nz = 0;   // entries of the active submatrix (the kernel's, then updated)
         // a dependent column (empty, or no entry above 1e-11, in the active
         // submatrix) leaves without a pivot, as in the left-looking code: only
         // those are offered to the basis repair
         auto drop_col = [&](int c) {
+            act_nz -= (long long)cr[c].size();
             for (int i : cr[c]) {
                 erase_int(rc[i], c);
                 rb.move(i, (int)rc[i].size());
@@ -467,13 +562,24 @@ public:
             }
             cb.init(m, m), rb.init(m, m);
             for (int c = 0; c < m; ++c)
-                if (!col_done[c]) cb.insert(c, (int)cr[c].size());
+                if (!col_done[c]) cb.insert(c, (int)cr[c].size()), act_nz += (long long)cr[c].size();
             for (int i = 0; i < m; ++i)
                 if (!row_done[i]) rb.insert(i, (int)rc[i].size());
         }
         while (done + (int)sing_cols.size() < m) {
             int pc = -1, pr = -1;
             ucheck = true;
+            {
+                // a dense active submatrix: finished by dense LU (BASICLU's
+                // switch). cod105's bases (1024 rows, 39 k nonzeros) filled
+                // to 241 k here, 320 M operations of sparse bookkeeping, about
+                // 100 ms a factorisation and half of its tree search
+                const long long k = m - done - (long long)sing_cols.size();
+                if (mk_dense_ > 0 && k >= 32 && (double)act_nz >= mk_dense_ * (double)k * (double)k) {
+                    dense_finish(col_done, row_done, done, sing_cols, umax);
+                    break;
+                }
+            }
             if (cb.head.size() > 0 && cb.head[0] >= 0) {
                 drop_col(cb.head[0]);
                 continue;
@@ -573,6 +679,7 @@ public:
                 rb.move(i, (int)rc[i].size());
             }
             col_done[pc] = 1, cb.remove(pc);
+            act_nz -= (long long)cr[pc].size();
             cr[pc].clear(), cv[pc].clear();
             // the pivot row: U entries, and the update of its columns
             for (int c2 : rc[pr]) {
@@ -594,6 +701,7 @@ public:
                     pos[R[last]] = t, R[t] = R[last], V[t] = V[last];
                     R.pop_back(), V.pop_back();
                     pos[pr] = -1;
+                    --act_nz;
                 }
                 if (apc != 0.0) ucol_[c2].push_back({pr, apc}), umax[c2] = std::max(umax[c2], std::fabs(apc));
                 for (size_t t = 0; t < lrows.size(); ++t) {
@@ -605,6 +713,7 @@ public:
                     } else {
                         pos[i] = (int)R.size();
                         R.push_back(i), V.push_back(d);
+                        ++act_nz;
                         rc[i].push_back(c2);
                         rb.move(i, (int)rc[i].size());
                     }

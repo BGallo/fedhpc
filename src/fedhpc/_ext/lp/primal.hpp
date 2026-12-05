@@ -223,6 +223,7 @@ struct Options {
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
     bool lu_markowitz = false;
+    double lu_dense = 0.3;   // Markowitz LU: active density from which it finishes dense (0: never)
     bool dual_perturb_basics = false;   // mode 2 perturbs basic structurals too (HiGHS; before the warm-start fix)
     bool lu_auto = true;    // per-basis choice between the two LUs (LuFT::factorize; 42 hard LPs 35 -> 36 solved, sgm 12.8 -> 11.5 s)
     // barrier's crossover fixes the columns strict complementarity puts at
@@ -918,6 +919,7 @@ private:
         if (opt.factor == 3 || (opt.factor == 0 && m > opt.dense_max_rows)) {
             auto lu = std::make_unique<LuFT>();
             lu->set_markowitz(opt.lu_markowitz);
+            lu->set_dense(opt.lu_dense);
             lu->set_lu_auto(opt.lu_auto && !opt.lu_markowitz);   // an explicit choice wins
             fac_ = std::move(lu);
         }
