@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -203,6 +204,12 @@ struct Options {
     int dual_flip_min_rows = -1;
     // the primal's clean-up after the dual without bound perturbation (HiGHS)
     bool dual_cleanup_unperturbed = true;
+    // a primal clean-up whose bound shifts, removed, leave the basis primal
+    // infeasible but dual feasible goes back to the dual (at most this many
+    // times a solve) instead of primal phase 1: AF_N50_M2_R4's node LPs
+    // looped 27 shift/unshift rounds, 11.7 k pivots, from 4 dual
+    // infeasibilities (HiGHS switches between its dual and primal clean-ups)
+    int cleanup_dual_switches = 4;
     // true: the sparse LU factorises right-looking with Markowitz pivoting
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
@@ -295,7 +302,7 @@ struct Stats {
     // deterministic work units (CountingFactor's solves, pricing passes):
     // a measure of effort that does not depend on the clock or the load
     long long work = 0;
-    long long refactors = 0, stability_refactors = 0, perturbations = 0, cleanups = 0;
+    long long refactors = 0, stability_refactors = 0, perturbations = 0, cleanups = 0, cleanup_dual_switches = 0;
     long long row_pivots = 0, col_pivots = 0;   // how pivot rows were computed
     long long sifts = 0, admitted = 0, evicted = 0;
     long long dual_iterations = 0, dual_solves = 0;
@@ -2694,7 +2701,35 @@ private:
         // where the re-solve takes 12 k)
         bool allow_perturb = !(dual_done && opt.dual_cleanup_unperturbed);
         int cleanups_here = 0;
+        static const long long ptrace = std::getenv("FEDLP_PRIMAL_AFTER") ? std::atoll(std::getenv("FEDLP_PRIMAL_AFTER")) : -1;
+        const long long pt_it0 = stats_.iterations, pt_p10 = stats_.phase1_iterations;
+        int ndinf0 = -1;
+        if (ptrace >= 0) {
+            compute_y(), compute_d();
+            ndinf0 = 0;
+            for (int j = 0, n = M_.cols(); j < n; ++j) ndinf0 += eligible(j);
+        }
+        struct PT {
+            const long long& lim; std::function<void()> f;
+            ~PT() { if (lim >= 0) f(); }
+        } pt_guard{ptrace, [&] {
+            const long long d = stats_.iterations - pt_it0;
+            if (d > ptrace)
+                std::fprintf(stderr, "PRIMAL_AFTER dual_done %d post_dual_pinf %.3e dinf_cols %d primal its %lld (phase1 %lld) cleanups %d rows %d\n",
+                             (int)dual_done, infeasibility(), ndinf0, d, stats_.phase1_iterations - pt_p10, cleanups_here, M_.rows());
+        }};
+        int dual_switches = 0;
         for (int round = 0; round < 50; ++round) {
+            if (round > 0 && opt.dual && dual_switches < opt.cleanup_dual_switches && infeasibility() > opt.primal_tol) {
+                compute_y(), compute_d();
+                if (dual_feasible()) {
+                    ++dual_switches, ++stats_.cleanup_dual_switches;
+                    Status s = dual_phase();
+                    if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
+                    if (s == Status::Infeasible && certified_infeasible()) return s;
+                    allow_perturb = false;
+                }
+            }
             if (infeasibility() > opt.primal_tol) {
                 Status s = phase1();
                 compute_y(), compute_d();

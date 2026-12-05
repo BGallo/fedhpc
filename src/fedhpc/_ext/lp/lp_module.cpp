@@ -131,6 +131,7 @@ py::dict stats(const Solver& S) {
     d["flips"] = s.flips, d["degenerate"] = s.degenerate, d["refactors"] = s.refactors;
     d["stability_refactors"] = s.stability_refactors, d["perturbations"] = s.perturbations;
     d["cleanups"] = s.cleanups, d["seconds"] = s.seconds;
+    d["cleanup_dual_switches"] = s.cleanup_dual_switches;
     d["row_pivots"] = s.row_pivots, d["col_pivots"] = s.col_pivots;
     d["sifts"] = s.sifts, d["admitted"] = s.admitted, d["evicted"] = s.evicted;
     d["dual_iterations"] = s.dual_iterations, d["dual_solves"] = s.dual_solves;
