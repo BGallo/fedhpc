@@ -648,6 +648,12 @@ public:
     double raw_value(int id) const { return S_.value(id); }
     double logical_value(int r) const { return S_.logical(r); }
 
+    // row `position` of B^-1: the LP rows' weights in its tableau row
+    bool btran_row(int position, std::vector<int>& rows, std::vector<double>& vals) {
+        if (!have_rows_ || net_) return false;
+        S_.btran_row(position, rows, vals);
+        return true;
+    }
     // Row `position` of B^-1 A over problem columns and logicals; false
     // when it involves a split free column (no single bound status) or the
     // relaxation has no row bookkeeping

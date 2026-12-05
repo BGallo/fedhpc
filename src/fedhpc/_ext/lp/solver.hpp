@@ -328,6 +328,20 @@ public:
         const int j = S_->head(i), m = M_->rows();
         return j >= m ? j - m : -1 - j;
     }
+    // row i of B^-1 (the weights of the rows in the tableau row), in the
+    // unscaled model's terms as tableau_row's logical entries: rows and values
+    void btran_row(int i, std::vector<int>& rows, std::vector<double>& vals) {
+        if (i < 0 || i >= M_->rows()) throw std::out_of_range("basis position");
+        rows.clear(), vals.clear();
+        const double* r = S_->btran_row(i);
+        if (!r) return;
+        const int m = M_->rows();
+        const double vh = scaled_ ? var_scale(S_->head(i)) : 1.0;
+        for (int k = 0; k < m; ++k) {
+            if (std::fabs(r[k]) <= 1e-14) continue;
+            rows.push_back(k), vals.push_back(scaled_ ? r[k] * vh / var_scale(k) : r[k]);
+        }
+    }
     // row i of B^-1 A over the nonbasic columns, ids encoded as basic_head's
     void tableau_row(int i, std::vector<int>& ids, std::vector<double>& vals) {
         if (i < 0 || i >= M_->rows()) throw std::out_of_range("basis position");

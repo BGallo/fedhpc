@@ -1064,6 +1064,11 @@ public:
     }
     // the column basic at position i
     int head(int i) const { return head_[i]; }
+    // row i of B^-1 (dense, m entries; valid until the next factor call)
+    const double* btran_row(int i) {
+        if (!basis_valid_) return nullptr;
+        return fac_->row(i);
+    }
     // The nonbasic part of row i of B^-1 A (logicals included), for cut
     // separation: x_head(i) + sum_j abar_j x_j = xbar_i.
     void tableau_row(int i, std::vector<int>& cols, std::vector<double>& vals) {

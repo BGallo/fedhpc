@@ -48,7 +48,7 @@ inline MipModel with_cut_rows(const MipModel& P, const LpRelaxation& lp) {
 inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const std::vector<double>& x,
                                      const double* lb, const double* ub, const VarBounds* vb,
                                      const std::vector<char>& isint, const Budget& deadline,
-                                     int* tried = nullptr) {
+                                     int* tried = nullptr, bool score = false) {
     std::vector<Cut> out;
     if (lp.network() || !lp.refresh_factor()) return out;
     const MipModel P = lp.rows() > lp.base_rows() ? with_cut_rows(P0, lp) : P0;
@@ -59,6 +59,7 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
     };
     std::vector<Cand> cand;
     int nint = 0;
+    std::vector<double> frac_of;   // per basis position (score)
     for (int j = 0; j < n; ++j) nint += isint[j] != 0;
     for (int i = 0, rows = lp.rows(); i < rows; ++i) {
         const int h = lp.basic_head(i);
@@ -68,11 +69,54 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
         if (fr < 1000 * cg::kFeasTol) continue;
         cand.push_back({i, f * (1.0 - f)});
     }
+    if (score) frac_of.assign(lp.rows(), 0.0);
+    for (const Cand& c : cand)
+        if (score) frac_of[c.pos] = c.score;
     if (cand.empty()) return out;
     std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
     const size_t max_tries = (size_t)(200 + 0.1 * std::min(m, nint));
     if (cand.size() > max_tries) cand.resize(max_tries);
     if (tried) *tried += (int)cand.size();
+    // HiGHS's HighsTableauSeparator: every candidate's B^-1 row (a BTRAN,
+    // no PRICE) scores it, f (1 - f) over the squared norm of its rows'
+    // weights scaled by each row's largest |a| (0 past a 1e4 weight range or
+    // with a single row); the rows are tried best first, until a score below
+    // 0.25 % (after 50 cuts 1 %) of the first productive one or 1000 cuts.
+    // Kramer's AF_N50_M2_R4_1: 7.9 s of tableau rows (PRICE and c-MIR over
+    // 24 k columns for each of ~450 candidates a round) for a bound +10
+    std::vector<double> cand_score;
+    if (score) {
+        const int rows = lp.rows();
+        std::vector<double> rmax(rows, 1.0);
+        for (int r = 0; r < std::min(rows, m); ++r) {
+            double mx = 0.0;
+            for (int e = P.rstart[r]; e < P.rstart[r + 1]; ++e) mx = std::max(mx, std::fabs(P.val[e]));
+            if (mx > 0) rmax[r] = mx;
+        }
+        std::vector<int> ri;
+        std::vector<double> rv;
+        std::vector<std::pair<double, int>> sc;
+        for (size_t k = 0; k < cand.size(); ++k) {
+            if (deadline.over()) break;
+            add_work(2LL * rows);
+            if (!lp.btran_row(cand[k].pos, ri, rv) || ri.size() <= 1) continue;
+            double mn = INFINITY, mx = 0.0, n2 = 0.0;
+            int cnt = 0;
+            for (size_t t = 0; t < ri.size(); ++t) {
+                const double w = rmax[ri[t]] * std::fabs(rv[t]);
+                if (w <= 1e-6) continue;
+                mn = std::min(mn, w), mx = std::max(mx, w), n2 += w * w, ++cnt;
+            }
+            if (cnt <= 1 || mx / mn > 1e4) continue;
+            const double v = frac_of[cand[k].pos] / n2;
+            if (v > 1e-6) sc.push_back({v, (int)k});
+        }
+        std::stable_sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<Cand> c2;
+        for (const auto& [v, k] : sc) c2.push_back(cand[k]), cand_score.push_back(v);
+        cand.swap(c2);
+    }
+    double best_score = -1.0;
 
     TransformedLp T(P, x.data(), lb, ub, vb);
     CutGenerator gen(T);
@@ -88,8 +132,22 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
     std::vector<std::pair<double, std::pair<double, double>>> cut_terms;   // (coef, (l_lo, l_hi))
     std::vector<int> bi, ci;
     std::vector<double> bv, cv;
-    for (const Cand& c : cand) {
+    for (size_t ci_ = 0; ci_ < cand.size(); ++ci_) {
+        const Cand& c = cand[ci_];
         if (deadline.over()) break;
+        const size_t out0 = out.size();
+        if (score) {
+            if (out.size() >= 1000) break;
+            if (cand_score[ci_] < (out.size() >= 50 ? 0.01 : 0.0025) * best_score) break;
+        }
+        struct Best {   // the first candidate that gives a cut sets the scale
+            bool on;
+            double& best;
+            double sc;
+            const std::vector<Cut>& o;
+            size_t o0;
+            ~Best() { if (on && best < 0 && o.size() > o0) best = sc; }
+        } best_guard{score, best_score, score ? cand_score[ci_] : 0.0, out, out0};
         add_work(2LL * lp.rows() + (long long)row.index.size());   // the BTRAN and the (previous) row's PRICE: an estimate
         if (!lp.tableau_row(c.pos, row) || row.basic_col < 0) {
             ++st_row;
@@ -195,7 +253,7 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
                 while (std::fscanf(f, "%lf", &v) == 1) xs.push_back(v);
                 std::fclose(f);
             }
-        if ((int)xs.size() >= P0.n)
+        if ((int)xs.size() == P0.n)
             for (const Cut& c : out) {
                 double act = 0.0, sc = 0.0;
                 for (size_t k = 0; k < c.cols.size(); ++k) act += c.coef[k] * xs[c.cols[k]], sc += std::fabs(c.coef[k]);
