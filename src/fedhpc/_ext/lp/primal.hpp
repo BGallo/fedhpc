@@ -72,6 +72,26 @@ __attribute__((target("avx2,fma"))) inline void ell3_avx2(const int* i0, const i
     }
     for (; j < n; ++j) a[j] = v0[j] * rho[i0[j]] + v1[j] * rho[i1[j]] + v2[j] * rho[i2[j]];
 }
+// The same over the columns of W entries (4 <= W <= kEllWMax), bucketed by
+// length: chunks of 4 columns, chunk-major (index and value of entry t of
+// column 4c+l at (c W + t) 4 + l), padding index m; a[col[k]] gets column k.
+// AF_N50_M2_R4 after its restarts: half the columns have 4-8 entries (cut
+// rows added to them), 75 % of the nonzeros, that went scalar.
+__attribute__((target("avx2,fma"))) inline void ellw_avx2(int W, int cnt, const int* idx, const double* val,
+                                                            const int* col, const double* rho, double* a) {
+    alignas(32) double t4[4];
+    for (int c = 0; 4 * c < cnt; ++c) {
+        const int* ic = idx + (size_t)c * W * 4;
+        const double* vc = val + (size_t)c * W * 4;
+        __m256d s = _mm256_mul_pd(_mm256_loadu_pd(vc), _mm256_i32gather_pd(rho, _mm_loadu_si128((const __m128i*)ic), 8));
+        for (int t = 1; t < W; ++t)
+            s = _mm256_fmadd_pd(_mm256_loadu_pd(vc + 4 * t),
+                                _mm256_i32gather_pd(rho, _mm_loadu_si128((const __m128i*)(ic + 4 * t)), 8), s);
+        _mm256_store_pd(t4, s);
+        const int k0 = 4 * c, kk = std::min(4, cnt - k0);
+        for (int l = 0; l < kk; ++l) a[col[k0 + l]] = t4[l];
+    }
+}
 inline bool has_avx2_fma() {
     static const bool b = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     return b;
@@ -79,6 +99,21 @@ inline bool has_avx2_fma() {
 #else
 inline bool has_avx2_fma() { return false; }
 #endif
+inline void ellw_scalar(int W, int cnt, const int* idx, const double* val, const int* col, const double* rho, double* a) {
+    for (int k = 0; k < cnt; ++k) {
+        const size_t b = (size_t)(k / 4) * W * 4 + (k % 4);
+        double x = 0.0;
+        for (int t = 0; t < W; ++t) x += val[b + 4 * t] * rho[idx[b + 4 * t]];
+        a[col[k]] = x;
+    }
+}
+inline void ellw(int W, int cnt, const int* idx, const double* val, const int* col, const double* rho, double* a, bool simd) {
+#ifdef FEDLP_X86
+    if (simd) return ellw_avx2(W, cnt, idx, val, col, rho, a);
+#endif
+    (void)simd;
+    ellw_scalar(W, cnt, idx, val, col, rho, a);
+}
 inline void ell3(const int* i0, const int* i1, const int* i2, const double* v0, const double* v1, const double* v2,
                  const double* rho, double* a, int n, bool simd) {
 #ifdef FEDLP_X86
@@ -514,6 +549,9 @@ private:
     // with more entries are padded out and summed apart from ell_long_),
     // the dot products' buffer, and rho with a 0 appended for the padding
     std::vector<int> ell_i_[3], ell_long_;
+    static constexpr int kEllWMax = 12;
+    std::vector<int> ellw_i_[kEllWMax + 1], ellw_col_[kEllWMax + 1];   // by width 4..kEllWMax (ellw)
+    std::vector<double> ellw_v_[kEllWMax + 1];
     std::vector<double> ell_v_[3], adot_, rhop_;
     std::vector<double> flipv_;
     std::vector<int> flipped_, fnz_;
@@ -2202,14 +2240,25 @@ private:
             const int* ci = M_.idx_data();
             const double* cv = M_.val_data();
             ell_long_.clear();
+            for (int w = 4; w <= kEllWMax; ++w) ellw_col_[w].clear();
             for (int t = 0; t < 3; ++t) ell_i_[t].assign(n, m), ell_v_[t].assign(n, 0.0);
             for (int j = 0; j < n; ++j) {
                 const int e = cs[j], len = cs[j + 1] - e;
                 if (len > 3) {
-                    ell_long_.push_back(j);
+                    if (len <= kEllWMax) ellw_col_[len].push_back(j);
+                    else ell_long_.push_back(j);
                     continue;
                 }
                 for (int t = 0; t < len; ++t) ell_i_[t][j] = ci[e + t], ell_v_[t][j] = cv[e + t];
+            }
+            for (int w = 4; w <= kEllWMax; ++w) {
+                const std::vector<int>& cl = ellw_col_[w];
+                const size_t sz = (cl.size() + 3) / 4 * 4 * (size_t)w;
+                ellw_i_[w].assign(sz, m), ellw_v_[w].assign(sz, 0.0);
+                for (size_t k = 0; k < cl.size(); ++k) {
+                    const size_t b = k / 4 * w * 4 + k % 4;
+                    for (int t = 0; t < w; ++t) ellw_i_[w][b + 4 * t] = ci[cs[cl[k]] + t], ellw_v_[w][b + 4 * t] = cv[cs[cl[k]] + t];
+                }
             }
             adot_.resize(n);
             rhop_.assign(m + 1, 0.0);
@@ -2396,6 +2445,10 @@ private:
                 double* ad = adot_.data();
                 kern::ell3(ell_i_[0].data(), ell_i_[1].data(), ell_i_[2].data(), ell_v_[0].data(), ell_v_[1].data(),
                            ell_v_[2].data(), rhop_.data(), ad, n, kern::has_avx2_fma());
+                for (int w = 4; w <= kEllWMax; ++w)
+                    if (!ellw_col_[w].empty())
+                        kern::ellw(w, (int)ellw_col_[w].size(), ellw_i_[w].data(), ellw_v_[w].data(), ellw_col_[w].data(),
+                                   rhop_.data(), ad, kern::has_avx2_fma());
                 for (int j : ell_long_) {
                     double a = 0.0;
                     for (int t = cs[j], f = cs[j + 1]; t < f; ++t) a += rh[ci[t]] * cv[t];

@@ -109,20 +109,6 @@ public:
         const size_t f0 = factor_fill();
         const double t_0 = (double)(fops_ + (long long)f0 + m_);
         if (!ok0 || !singular_.empty() || !ok1) return ok0;
-        if (std::getenv("FEDLP_LU_TRACE")) {
-            using clk = std::chrono::steady_clock;
-            std::vector<int> h2 = head, h3 = head;
-            markowitz_ = true;
-            auto a = clk::now();
-            for (int r = 0; r < 3; ++r) h2 = head, factorize_(M, h2);
-            const double tm = std::chrono::duration<double>(clk::now() - a).count();
-            markowitz_ = false;
-            a = clk::now();
-            for (int r = 0; r < 3; ++r) h3 = head, factorize_(M, h3);
-            const double tl = std::chrono::duration<double>(clk::now() - a).count();
-            std::fprintf(stderr, "LUTRIAL m %d fill %.3f ops %.3f time %.3f\n", m_, (double)f1 / f0, t1 / t_0, tm / tl);
-            factorize_(M, head);
-        }
         // Markowitz: clearly sparser and not much slower, or about as
         // sparse and clearly faster (a dense finish: cod105's root LP 4.7 ->
         // 2.3 s, where its 6 % more fill had kept the left-looking LU)
