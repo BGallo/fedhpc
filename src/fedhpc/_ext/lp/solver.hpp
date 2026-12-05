@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -282,13 +282,25 @@ public:
         crossover_face_seconds_ = std::chrono::duration<double>(Clock::now() - t1).count();
         if (!fixed.empty()) {   // the bounds back, the simplex from the face's optimum
             for (auto& [j, b] : fixed) M_->set_bounds(j, b.first, b.second), S_->bounds_changed(j);
+            bool primal_after = opt_.crossover_primal && st == Status::Optimal;
+            const bool xo_trace = std::getenv("FEDLP_XO_TRACE") != nullptr;
+            if (primal_after && (opt_.crossover_auto_ratio > 0 || xo_trace)) {
+                std::vector<int> fc;
+                for (auto& [j, b] : fixed) fc.push_back(j);
+                const auto [kd, kp] = S_->face_infeasibilities(fc);
+                crossover_dual_infeasible_ = kd;
+                if (opt_.crossover_auto_ratio > 0 && kd > opt_.crossover_auto_ratio * m) primal_after = false;
+                if (xo_trace)
+                    std::fprintf(stderr, "XO restore: %lld dual infeasible of %zu fixed, %lld rows primal infeasible if flipped -> %s\n",
+                                 kd, fc.size(), kp, primal_after ? "primal" : "dual");
+            }
             const double left2 = time_limit - std::chrono::duration<double>(Clock::now() - t0).count();
             opt_.time_limit = std::max(0.01, left2);
             S_->opt = opt_;
             S_->opt.force_flip_start = opt_.crossover_flip;
             // the face's optimum stays primal feasible with the bounds back:
             // the primal simplex from it (only the unfixed columns price in)
-            if (opt_.crossover_primal && st == Status::Optimal) S_->opt.dual = false;
+            if (primal_after) S_->opt.dual = false;
             st = S_->solve();
             S_->opt.force_flip_start = false;
             S_->opt.dual = opt_.dual;
@@ -487,7 +499,7 @@ public:
     const Stats& stats() const { return S_->stats(); }
     IpmResult last_ipm_;
     double crossover_seconds_ = 0.0;
-    long long crossover_fixed_ = 0, crossover_face_pivots_ = 0;
+    long long crossover_fixed_ = 0, crossover_face_pivots_ = 0, crossover_dual_infeasible_ = -1;
     bool crossover_skipped_ = false;
     double crossover_face_seconds_ = 0.0;
     void reset_stats() { S_->reset_stats(); }

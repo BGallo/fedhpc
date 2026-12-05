@@ -281,6 +281,15 @@ struct Options {
     bool force_flip_start = false;
     double crossover_min_fixed_share = 0.5;   // fewer structurals fixed: no crossover (Solver::barrier)
     bool crossover_primal = true;   // Solver::barrier: the primal simplex after restoring the face's bounds
+    // ... unless more than this many times the rows of the restored columns
+    // are dual infeasible there: the dual simplex then (primal pivots ~0.5
+    // per dual infeasibility, dual pivots ~7 per row: TI/AF_N100_M2_R0
+    // 67-69 k of 260 k, root LP 18.7 -> 11.8 s; AF_N100_M2_R4 15.6 k,
+    // primal 8.5 s vs dual 22 s). 0: off. xoa1 (cls70 + Kramer, 60 s + 2
+    // permuted copies): Kramer 132 = 132 of 162, pd gap 6.9e-2 -> 2.2e-3
+    // (TI_N100_M2_R0_1#c2, AF_N100_M2_R0_1#c1: no incumbent -> solved roots);
+    // MIPLIB 142 vs 141 of 210, gaps the same
+    double crossover_auto_ratio = 12.0;
     bool crossover_flip = false;  // Solver::barrier uses force_flip_start after restoring the face's bounds (AF_N100_M2_R0: 363 k pivots vs 45 k without)
     int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them
@@ -1125,6 +1134,39 @@ public:
         if (!basis_valid_ || since_refactor_ == 0) return basis_valid_;
         basis_valid_ = refactor();
         return basis_valid_;
+    }
+    // A crossover's face solved and its fixed columns' bounds restored:
+    // (kd) of `cols`, those dual infeasible at the current basis (what the
+    // primal simplex from here has to repair), and (kp) the rows the basic
+    // variables would leave their bounds at were those columns flipped to
+    // their other bound (what the dual simplex has to repair)
+    std::pair<long long, long long> face_infeasibilities(const std::vector<int>& cols) {
+        if (!basis_valid_) return {-1, -1};
+        const int m = M_.rows();
+        compute_y();
+        std::vector<double> r(m, 0.0);
+        long long kd = 0;
+        for (int j : cols) {
+            const char sj = st_[j];
+            if (sj != AT_LB && sj != AT_UB) continue;
+            const double d = M_.obj(j) - M_.dot(y_.data(), j);
+            const bool bad = (sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j));
+            if (!bad) continue;
+            ++kd;
+            const double delta = sj == AT_LB ? ubw(j) - lbw(j) : lbw(j) - ubw(j);
+            if (!std::isfinite(delta)) continue;
+            const int* ix = M_.col_idx(j);
+            const double* v = M_.col_val(j);
+            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) r[ix[k]] += v[k] * delta;
+        }
+        fac_->ftran_inplace(r.data());
+        long long kp = 0;
+        for (int i = 0; i < m; ++i) {
+            const int j = head_[i];
+            const double x = xb_[i] - r[i], l = lbw(j), u = ubw(j);
+            kp += x < l - opt.primal_tol * (1.0 + std::fabs(l)) || x > u + opt.primal_tol * (1.0 + std::fabs(u));
+        }
+        return {kd, kp};
     }
     // the column basic at position i
     int head(int i) const { return head_[i]; }
