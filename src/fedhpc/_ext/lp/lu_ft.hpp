@@ -651,13 +651,22 @@ public:
         // ftmp_, which the solves leave all zero (clear_rows), so only the
         // spike's entries are copied
         for (int i : nzf_) ftmp_[i] = v[i];
-        out_nz_.clear();
         if (hyper() && (int)nzf_.size() * kSparseU < m_ && col_dense_ < kHyperDensity) {
-            std::fill(out, out + m_, 0.0);
+            // the same buffer as the last call, untouched since (the simplex's
+            // alpha): zero outside the last result's pattern, cleared by it
+            // instead of an O(m) fill (snp-02-004-104, 78 k rows: 8 % of the dual)
+            if (out == last_out_ && last_out_m_ == m_) {
+                for (int i : out_nz_) out[i] = 0.0;
+            } else {
+                std::fill(out, out + m_, 0.0);
+            }
+            out_nz_.clear();
             solve_U_sparse(ftmp_.data(), out, nzf_, out_nz_, true);
         } else {
+            out_nz_.clear();
             solve_U(ftmp_.data(), out, &out_nz_, true);
         }
+        last_out_ = out, last_out_m_ = m_;
         col_dense_ = 0.9 * col_dense_ + 0.1 * (double)out_nz_.size() / m_;
         have_spike_ = true;
     }
@@ -676,6 +685,12 @@ public:
         nzf_.assign(nz.begin(), nz.end());
         ftran_pattern(x);
     }
+    void ftran_inplace_complete(double* x, const std::vector<int>& nz) override {
+        nzf_.assign(nz.begin(), nz.end());
+        pattern_complete_ = true;
+        ftran_pattern(x);
+        pattern_complete_ = false;
+    }
     // a sparse right-hand side takes only the L etas it reaches and the U
     // columns it reaches; nzf_ holds x's pattern on entry
     void ftran_pattern(double* x) {
@@ -690,7 +705,10 @@ public:
             if (pattern_complete_) {
                 // x is zero outside nzf_ (after L and R too): its entries move to
                 // ftmp_ (all zero between calls, the U solves clear what they read)
-                for (int i : nzf_) ftmp_[i] = x[i], x[i] = 0.0;
+                // (a pattern may list a row twice - the flips' fnz_ when a sum
+                // cancelled to 0 - and the second visit must not overwrite)
+                for (int i : nzf_)
+                    if (x[i] != 0.0) ftmp_[i] = x[i], x[i] = 0.0;
                 if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity)
                     solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
                 else
@@ -988,7 +1006,9 @@ private:
     std::vector<int> prow_, ord_;   // ord_: U's column order; -1 where update() moved one out
     std::vector<int> pos_ord_, uheap_;   // each column's slot in ord_ (valid when pos_valid_)
     bool pos_valid_ = false;
-    bool pattern_complete_ = false;   // ftran_pattern's nzf_ is x's whole support
+    bool pattern_complete_ = false;
+    const double* last_out_ = nullptr;   // ftran()'s last output buffer: zero outside out_nz_
+    int last_out_m_ = -1;   // ftran_pattern's nzf_ is x's whole support
     std::vector<std::vector<std::pair<int, double>>> ucol_, urow_;
     std::vector<double> spike_, tmp_, rowbuf_, w_, bz_;
     std::vector<int> rowbuf_pat_;

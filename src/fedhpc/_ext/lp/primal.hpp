@@ -217,6 +217,7 @@ struct Options {
     // dual probe left snp-02-004-104 with 5.1 k such columns (perturbation
     // removed) and the resumed solve ran 114 k primal pivots
     double dual_shift_start = 0.25;
+    bool ftran_complete = true;   // FTRANs whose input pattern is complete skip the O(m) copy (lu_ft.hpp)
     // true: the sparse LU factorises right-looking with Markowitz pivoting
     // (as HiGHS's HFactor; see LuFT::markowitz_ for why it is not the
     // default); false: the left-looking one (sparsest column first)
@@ -2501,7 +2502,8 @@ private:
                         flipv_[ix[e]] += v[e] * dx;
                     }
                 }
-                fac_->ftran_inplace(flipv_.data(), fnz_);
+                if (opt.ftran_complete) fac_->ftran_inplace_complete(flipv_.data(), fnz_);   // zero outside fnz_
+                else fac_->ftran_inplace(flipv_.data(), fnz_);
                 if (const std::vector<int>* nz = fac_->inplace_nz()) {
                     for (int i : *nz) xb_[i] -= flipv_[i], set_inf(i, infeas_of(i));
                     flip_pat_.assign(nz->begin(), nz->end()), flip_dense_ = false;
@@ -2520,7 +2522,11 @@ private:
                 } else {
                     tau_.assign(rho_.begin(), rho_.end());
                 }
-                fac_->ftran_inplace(tau_.data(), rnz_);
+                // tau_ is zero outside rho_pat_ when rho_ is sparse (rnz_ leaves
+                // its tiny entries out): the U solve then needs no O(m) copy
+                // and clear (snp-02-004-104, 78 k rows: 11 % of the dual)
+                if (opt.ftran_complete && !rho_dense_) fac_->ftran_inplace_complete(tau_.data(), rho_pat_);
+                else fac_->ftran_inplace(tau_.data(), rnz_);
                 if (const std::vector<int>* tz = fac_->inplace_nz()) {
                     tau_pat_.assign(tz->begin(), tz->end());   // tau_ is zero outside it
                     tau_dense_ = false;

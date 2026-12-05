@@ -47,6 +47,8 @@ public:
         (void)nz;
         ftran_inplace(x);
     }
+    // the same, with x zero outside nz (a superset of its support): no O(m) pass
+    virtual void ftran_inplace_complete(double* x, const std::vector<int>& nz) { ftran_inplace(x, nz); }
     virtual void btran_inplace(double* y) = 0;
     virtual const double* row(int r) = 0;                          // e_r' B^-1
     // false: the factor could not absorb the update (refactorise)
@@ -90,6 +92,10 @@ public:
     void ftran_inplace(double* x) override {
         f_->ftran_inplace(x);
         *w_ += solve_cost(f_->inplace_nz());
+    }
+    void ftran_inplace_complete(double* x, const std::vector<int>& nz) override {
+        f_->ftran_inplace_complete(x, nz);
+        *w_ += (long long)nz.size() + solve_cost(f_->inplace_nz());
     }
     void ftran_inplace(double* x, const std::vector<int>& nz) override {
         f_->ftran_inplace(x, nz);
