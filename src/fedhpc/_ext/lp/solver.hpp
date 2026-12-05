@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -218,6 +218,33 @@ public:
                            (r.status != IpmResult::kRefused && r.pinf < 1e-6 && r.dinf < 1e-6 && gap < 1e-5);
         if (!close) return Status::IterationLimit;
         const int m = M_->rows(), n = M_->cols();
+        if (opt_.crossover_push) {
+            const auto dl = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(time_limit));
+            const auto t1 = Clock::now();
+            const auto ps = S_->push_crossover(r.x, r.z, r.y, opt_.crossover_ztol, dl);
+            push_stats_ = ps;
+            const bool tr = std::getenv("FEDLP_XO_TRACE") != nullptr;
+            if (tr)
+                std::fprintf(stderr, "XO push ok %d basic_z %lld dual pushes %lld pivots %lld superbasic %lld primal pushes %lld pivots %lld refactors %lld %.2fs\n",
+                             (int)ps.ok, ps.basic_nonzero_z, ps.dual_pushes, ps.dual_pivots, ps.superbasic, ps.primal_pushes,
+                             ps.primal_pivots, ps.refactors, ps.seconds);
+            if (ps.ok) {
+                crossover_fixed_ = 0, crossover_skipped_ = false;
+                const double left = time_limit - std::chrono::duration<double>(Clock::now() - t0).count();
+                opt_.max_iter = max_iter, opt_.time_limit = std::max(0.01, left), opt_.max_work = 0;
+                S_->opt = opt_;
+                const char* pd = std::getenv("FEDLP_PUSH_DUAL");
+                S_->opt.dual = pd ? std::atoi(pd) != 0 : opt_.crossover_push_dual;
+                S_->reset_stats();
+                Status st = S_->solve();
+                S_->opt.dual = opt_.dual;
+                crossover_face_pivots_ = S_->stats().iterations;
+                crossover_face_seconds_ = 0.0;
+                crossover_seconds_ = std::chrono::duration<double>(Clock::now() - t1).count();
+                if (tr) std::fprintf(stderr, "XO push cleanup status %d pivots %lld %.2fs\n", (int)st, (long long)S_->stats().iterations, crossover_seconds_);
+                return st;
+            }
+        }
         // the optimal face: a structural at a bound with a clearly nonzero
         // reduced cost stays there in every optimal solution (strict
         // complementarity). Those are fixed, the simplex solves what is
@@ -500,6 +527,7 @@ public:
     IpmResult last_ipm_;
     double crossover_seconds_ = 0.0;
     long long crossover_fixed_ = 0, crossover_face_pivots_ = 0, crossover_dual_infeasible_ = -1;
+    PrimalSimplex::PushStats push_stats_;
     bool crossover_skipped_ = false;
     double crossover_face_seconds_ = 0.0;
     void reset_stats() { S_->reset_stats(); }

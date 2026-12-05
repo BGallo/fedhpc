@@ -290,6 +290,14 @@ struct Options {
     // (TI_N100_M2_R0_1#c2, AF_N100_M2_R0_1#c1: no incumbent -> solved roots);
     // MIPLIB 142 vs 141 of 210, gaps the same
     double crossover_auto_ratio = 12.0;
+    // Solver::barrier: the crossover by pushes (PrimalSimplex::push_crossover,
+    // ipx's) instead of the optimal face; the simplex after it is the dual
+    // with crossover_push_dual. TI_N100_M2_R0_1: crossover 5.6 s / 15.5 k
+    // pivots -> 0.22 s / 57 (Gurobi 0.39 s). xop1 (Kramer, 60 s + 2
+    // permuted copies): 132 = 132 of 162, originals 45 vs 44 (AF_N50_M2_R4_1,
+    // Gurobi-only before, solved), root LP AF_N100_M2_R0_1 35.8 -> 12.0 s
+    bool crossover_push = true;
+    bool crossover_push_dual = false;
     bool crossover_flip = false;  // Solver::barrier uses force_flip_start after restoring the face's bounds (AF_N100_M2_R0: 363 k pivots vs 45 k without)
     int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them
@@ -1167,6 +1175,310 @@ public:
             kp += x < l - opt.primal_tol * (1.0 + std::fabs(l)) || x > u + opt.primal_tol * (1.0 + std::fabs(u));
         }
         return {kd, kp};
+    }
+    // Crossover by pushes (ipx's Crossover::PushAll) from an interior point
+    // x, z (per model column, logicals first; z = c - A'y). A basis is chosen
+    // by the weights dist-to-bound / |z| (the m largest; refactor repairs a
+    // singular choice with logicals). The dual push then takes each basic
+    // column with z != 0 to z = 0 along its row of B^-1 (a nonbasic whose z
+    // would change sign, or an interior one, blocks and enters); the primal
+    // push takes each nonbasic column strictly inside its bounds to a bound
+    // along its B^-1 column (a basic reaching a bound blocks and leaves).
+    // Every push moves at most one column into the basis, so the pivots are
+    // bounded by the interior point's superbasics, not by the distance from a
+    // vertex (the face crossover's 15-26 k on Kramer's N100 roots). The
+    // result is installed as the current basis; the simplex finishes.
+    struct PushStats {
+        bool ok = false;
+        long long dual_pushes = 0, dual_pivots = 0, primal_pushes = 0, primal_pivots = 0, refactors = 0;
+        long long superbasic = 0, basic_nonzero_z = 0;
+        double seconds = 0.0;
+    };
+    PushStats push_crossover(const std::vector<double>& x0, const std::vector<double>& zipm, const std::vector<double>& y0,
+                             double ztol_rel, std::chrono::steady_clock::time_point deadline) {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        PushStats ps;
+        sync_columns();
+        const int m = M_.rows(), n = M_.cols();
+        if ((int)x0.size() != n || (int)zipm.size() != n || (int)y0.size() != m) return ps;
+        // z = c - A'y exactly from the interior point's y (the pushes keep
+        // that identity; the IPM's zl - zu meets it only to its tolerance,
+        // and it reports 0 on fixed columns)
+        std::vector<double> z0(n, 0.0);
+        double zres = 0.0;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            z0[j] = M_.obj(j) - M_.dot(y0.data(), j);
+            if (M_.lb(j) != M_.ub(j)) zres = std::max(zres, std::fabs(z0[j] - zipm[j]) / (1.0 + std::fabs(M_.obj(j))));
+        }
+        if (std::getenv("FEDLP_XO_TRACE")) std::fprintf(stderr, "XO push: |c - A'y - z_ipm| max rel %.2e\n", zres);
+        std::vector<double> x(n, 0.0), z(n, 0.0), w(n, 0.0);
+        double zmax = 0.0;
+        for (int j = 0; j < n; ++j)
+            if (st_[j] != DEAD) zmax = std::max(zmax, std::fabs(z0[j]));
+        const double ztol = ztol_rel * (1.0 + zmax);
+        std::vector<char> want(n, AT_LB);
+        std::vector<int> live;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) {
+                want[j] = DEAD;
+                continue;
+            }
+            const double l = M_.lb(j), u = M_.ub(j);
+            double xj = std::min(std::max(x0[j], l), u);
+            const double xtol = 1e-6 * (1.0 + std::fabs(xj));
+            if (xj - l <= xtol) xj = l;
+            else if (u - xj <= xtol) xj = u;
+            x[j] = xj, z[j] = std::fabs(z0[j]) <= ztol ? 0.0 : z0[j];
+            const double dist = std::min(xj - l, u - xj);   // inf for a free column
+            w[j] = (std::isfinite(dist) ? dist : 1e30) / (std::fabs(z[j]) + ztol);
+            want[j] = (std::isfinite(u) && (!std::isfinite(l) || u - xj < xj - l)) ? AT_UB : AT_LB;
+            live.push_back(j);
+        }
+        if ((int)live.size() < m) return ps;
+        std::nth_element(live.begin(), live.begin() + (m - 1), live.end(), [&](int a, int b) { return w[a] > w[b]; });
+        for (int k = 0; k < m; ++k) want[live[k]] = BASIC;
+        if (!warm_start(want)) return ps;
+        std::vector<int> pos(n, -1);
+        for (int i = 0; i < m; ++i) pos[head_[i]] = i;
+        // a row-wise copy for the dual push's tableau rows
+        std::vector<int> rs(m + 1, 0), rc;
+        std::vector<double> rv;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            const int* ix = M_.col_idx(j);
+            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) ++rs[ix[k] + 1];
+        }
+        for (int i = 0; i < m; ++i) rs[i + 1] += rs[i];
+        rc.resize(rs[m]), rv.resize(rs[m]);
+        {
+            std::vector<int> fill(rs.begin(), rs.end() - 1);
+            for (int j = 0; j < n; ++j) {
+                if (st_[j] == DEAD) continue;
+                const int* ix = M_.col_idx(j);
+                const double* v = M_.col_val(j);
+                for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) rc[fill[ix[k]]] = j, rv[fill[ix[k]]++] = v[k];
+            }
+        }
+        int updates = 0;
+        auto local_refactor = [&]() {
+            ++ps.refactors;
+            updates = 0;
+            if (!fac_->factorize(M_, head_)) return false;
+            for (int i = 0; i < m; ++i) pos[head_[i]] = i;
+            return true;
+        };
+        auto replace = [&](int r, int q) {   // q (alpha_ = B^-1 a_q current) enters at position r
+            const int l = head_[r];
+            const bool upd = fac_->update(r, alpha_.data());
+            head_[r] = q, pos[q] = r, pos[l] = -1;
+            if (!upd || ++updates >= 100) return local_refactor();   // a refused update: the new basis from scratch
+            return true;
+        };
+        // ---- dual push
+        std::vector<int> D;
+        for (int i = 0; i < m; ++i)
+            if (z[head_[i]] != 0.0) D.push_back(head_[i]);
+        ps.basic_nonzero_z = (long long)D.size();
+        std::sort(D.begin(), D.end(), [&](int a, int b) { return w[a] < w[b]; });
+        std::vector<double> rho(m), arow(n, 0.0);
+        std::vector<int> anzc;
+        std::vector<char> mark(n, 0);
+        for (int j : D) {
+            if (Clock::now() > deadline) return ps;
+            if (pos[j] < 0 || z[j] == 0.0) continue;
+            const int r = pos[j];
+            {
+                const double* rr = fac_->row(r);
+                std::copy(rr, rr + m, rho.begin());
+            }
+            anzc.clear();
+            for (int i = 0; i < m; ++i) {
+                const double ri = rho[i];
+                if (ri == 0.0) continue;
+                for (int e = rs[i]; e < rs[i + 1]; ++e) {
+                    const int k = rc[e];
+                    if (pos[k] >= 0) continue;
+                    if (!mark[k]) mark[k] = 1, anzc.push_back(k);
+                    arow[k] += ri * rv[e];
+                }
+            }
+            const double t = z[j], sg = t > 0 ? 1.0 : -1.0;
+            // ratio test (two passes, Harris): s >= 0 the step, z_k(s) = z_k - sg s a_k
+            double smin = std::fabs(t);
+            for (int k : anzc) {
+                const double a = arow[k];
+                if (std::fabs(a) < 1e-9) continue;
+                const double l = M_.lb(k), u = M_.ub(k);
+                if (l == u) continue;
+                const double dz = -sg * a;
+                const bool atl = x[k] == l, atu = x[k] == u;
+                double sk;
+                if (atl) {
+                    if (dz >= 0 || z[k] < 0) continue;
+                    sk = (z[k] + ztol) / -dz;
+                } else if (atu) {
+                    if (dz <= 0 || z[k] > 0) continue;
+                    sk = (-z[k] + ztol) / dz;
+                } else {
+                    sk = ztol / std::fabs(dz);
+                }
+                smin = std::min(smin, sk);
+            }
+            int q = -1;
+            double sq = 0.0, best = 0.0;
+            if (smin < std::fabs(t)) {
+                for (int k : anzc) {
+                    const double a = arow[k];
+                    if (std::fabs(a) < 1e-9) continue;
+                    const double l = M_.lb(k), u = M_.ub(k);
+                    if (l == u) continue;
+                    const double dz = -sg * a;
+                    const bool atl = x[k] == l, atu = x[k] == u;
+                    double sk;
+                    if (atl) {
+                        if (dz >= 0 || z[k] < 0) continue;
+                        sk = z[k] / -dz;
+                    } else if (atu) {
+                        if (dz <= 0 || z[k] > 0) continue;
+                        sk = -z[k] / dz;
+                    } else {
+                        sk = 0.0;
+                    }
+                    if (sk <= smin && std::fabs(a) > best) best = std::fabs(a), q = k, sq = std::max(sk, 0.0);
+                }
+            }
+            const double step = q < 0 ? std::fabs(t) : sq;
+            for (int k : anzc) {
+                z[k] -= sg * step * arow[k];
+                arow[k] = 0.0, mark[k] = 0;
+            }
+            if (q < 0) {
+                z[j] = 0.0;
+                ++ps.dual_pushes;
+                continue;
+            }
+            z[j] = t - sg * step;
+            z[q] = 0.0;
+            ftran_alpha(q);
+            if (std::fabs(alpha_[r]) < 1e-9) return ps;
+            if (!replace(r, q)) return ps;
+            ++ps.dual_pivots;
+            // j is pushed again if it is still basic later (it is not: it left)
+        }
+        // ---- primal push
+        std::vector<int> P;
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD || pos[j] >= 0) continue;
+            const double l = M_.lb(j), u = M_.ub(j);
+            if (x[j] == l || x[j] == u) continue;
+            if (!std::isfinite(l) && !std::isfinite(u)) continue;
+            P.push_back(j);
+        }
+        ps.superbasic = (long long)P.size();
+        std::sort(P.begin(), P.end(), [&](int a, int b) { return w[a] > w[b]; });
+        const double ptol = opt.primal_tol;
+        for (int j : P) {
+            if (Clock::now() > deadline) return ps;
+            if (pos[j] >= 0) continue;
+            const double l = M_.lb(j), u = M_.ub(j);
+            double target;
+            if (z[j] > 0 && std::isfinite(l)) target = l;
+            else if (z[j] < 0 && std::isfinite(u)) target = u;
+            else if (!std::isfinite(u) || (std::isfinite(l) && x[j] - l <= u - x[j])) target = l;
+            else target = u;
+            const double delta = target - x[j], sd = delta > 0 ? 1.0 : -1.0;
+            ftran_alpha(j);
+            // basics move by -s sd alpha_i, s in [0, |delta|]
+            double smin = std::fabs(delta);
+            for (int i : anz_) {
+                const double a = sd * alpha_[i];
+                if (std::fabs(a) < 1e-9) continue;
+                const int b = head_[i];
+                const double xb = x[b], lo = M_.lb(b), hi = M_.ub(b);
+                if (a > 0) {
+                    if (!std::isfinite(lo) || xb < lo - ptol) continue;
+                    smin = std::min(smin, (xb - lo + ptol) / a);
+                } else {
+                    if (!std::isfinite(hi) || xb > hi + ptol) continue;
+                    smin = std::min(smin, (hi - xb + ptol) / -a);
+                }
+            }
+            int r = -1;
+            double sr = 0.0, best = 0.0;
+            bool r_upper = false;
+            if (smin < std::fabs(delta)) {
+                for (int i : anz_) {
+                    const double a = sd * alpha_[i];
+                    if (std::fabs(a) < 1e-9) continue;
+                    const int b = head_[i];
+                    const double xb = x[b], lo = M_.lb(b), hi = M_.ub(b);
+                    double si;
+                    bool up;
+                    if (a > 0) {
+                        if (!std::isfinite(lo) || xb < lo - ptol) continue;
+                        si = (xb - lo) / a, up = false;
+                    } else {
+                        if (!std::isfinite(hi) || xb > hi + ptol) continue;
+                        si = (hi - xb) / -a, up = true;
+                    }
+                    if (si <= smin && std::fabs(a) > best) best = std::fabs(a), r = i, sr = std::max(si, 0.0), r_upper = up;
+                }
+            }
+            const double step = r < 0 ? std::fabs(delta) : sr;
+            for (int i : anz_) x[head_[i]] -= step * sd * alpha_[i];
+            if (r < 0) {
+                x[j] = target;
+                ++ps.primal_pushes;
+                continue;
+            }
+            x[j] += sd * step;
+            const int b = head_[r];
+            x[b] = r_upper ? M_.ub(b) : M_.lb(b);
+            if (!replace(r, j)) return ps;
+            ++ps.primal_pivots;
+        }
+        // ---- install
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            if (pos[j] >= 0) {
+                want[j] = BASIC;
+                continue;
+            }
+            const double l = M_.lb(j), u = M_.ub(j);
+            want[j] = (std::isfinite(u) && (!std::isfinite(l) || u - x[j] < x[j] - l)) ? AT_UB : AT_LB;
+        }
+        basis_valid_ = false;   // the factor holds the pushes' updates: warm_start refactorises
+        ps.ok = warm_start(want);
+        ps.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (ps.ok && std::getenv("FEDLP_XO_TRACE")) {
+            long long pinf = 0, dinf = 0, zdis = 0, dbig[4] = {0, 0, 0, 0};
+            double dmax = 0.0;
+            double pmax = 0.0, psum = 0.0;
+            for (int i = 0; i < m; ++i) {
+                const int j = head_[i];
+                const double l = M_.lb(j), u = M_.ub(j), v = xb_[i];
+                const double e = v < l ? l - v : (v > u ? v - u : 0.0);
+                if (e > opt.primal_tol * (1.0 + std::fabs(e > 0 && v < l ? l : u))) ++pinf, psum += e;
+                pmax = std::max(pmax, e);
+            }
+            for (int j = 0; j < n; ++j) {
+                const char sj = st_[j];
+                if (sj != AT_LB && sj != AT_UB || M_.lb(j) == M_.ub(j)) continue;
+                const double d = d_[j];
+                if ((sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j))) {
+                    ++dinf;
+                    const double e = std::fabs(d) / (1.0 + std::fabs(M_.obj(j)));
+                    dmax = std::max(dmax, e);
+                    dbig[0] += e > 1e-6, dbig[1] += e > 1e-5, dbig[2] += e > 1e-4, dbig[3] += e > 1e-3;
+                }
+                if ((d > 0) != (z[j] > 0) && std::fabs(d - z[j]) > 1e-6 * (1 + std::fabs(z[j]))) ++zdis;
+            }
+            std::fprintf(stderr, "XO push installed: primal infeasible %lld (max %.2e sum %.2e), dual infeasible %lld (max rel %.2e; >1e-6 %lld >1e-5 %lld >1e-4 %lld >1e-3 %lld), d vs pushed z sign differs %lld\n",
+                         pinf, pmax, psum, dinf, dmax, dbig[0], dbig[1], dbig[2], dbig[3], zdis);
+        }
+        return ps;
     }
     // the column basic at position i
     int head(int i) const { return head_[i]; }
