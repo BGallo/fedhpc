@@ -312,6 +312,41 @@ inline bool fix_and_propagate(const MipModel& P, Propagator& prop, LpRelaxation&
     return continuous_completion(P, lp, prop.lb(), prop.ub(), y, deadline);
 }
 
+// ------------------------------------------------- randomized rounding
+// HiGHS's randomizedRounding: the integers in column order, each rounded
+// towards its unlocked side (up with no up-locks, down with no down-locks),
+// else at a random threshold in [0.1, 0.9]; clamped to the propagated
+// domain, fixed and propagated; a dead end ends the try (no backtracking).
+// The continuous part completed by the LP. Cheap: one propagation pass.
+inline bool randomized_rounding(const MipModel& P, Propagator& prop, LpRelaxation& lp, const std::vector<double>& x,
+                                const std::vector<double>& lb, const std::vector<double>& ub,
+                                const std::vector<int>& down_locks, const std::vector<int>& up_locks,
+                                unsigned long long seed, const Budget& deadline, std::vector<double>& y,
+                                double tol = 1e-6) {
+    prop.reset(lb.data(), ub.data());
+    unsigned long long st = seed * 0x9E3779B97F4A7C15ull + 1;
+    auto rnd = [&]() {   // splitmix64 -> [0.1, 0.9)
+        unsigned long long z = (st += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        return 0.1 + 0.8 * (double)(z >> 11) * (1.0 / 9007199254740992.0);
+    };
+    int k = 0;
+    for (int j : P.int_idx) {
+        if ((++k & 255) == 0 && deadline.over()) return false;
+        const double lj = prop.lb()[j], uj = prop.ub()[j];
+        if (lj == uj) continue;
+        double v;
+        if (up_locks[j] == 0) v = std::ceil(x[j] - tol);
+        else if (down_locks[j] == 0) v = std::floor(x[j] + tol);
+        else v = std::floor(x[j] + rnd());
+        v = std::min(uj, std::max(lj, v));
+        if (!prop.change(&j, &v, &v, 1, 20)) return false;
+    }
+    return continuous_completion(P, lp, prop.lb(), prop.ub(), y, deadline);
+}
+
 // ------------------------------------------------------- RENS and RINS
 // heuristics.rens_problem: the integers bounded to their LP value's floor
 // and ceiling (LP-integral ones fixed); false when fewer than min_fixed of
