@@ -574,7 +574,7 @@ private:
     // the passes over the pivot row's nonzeros (candidates, d update) go to
     // the pool from this many chunks: below, the dispatch costs more than it saves
     static constexpr int kParMinChunks = 4;
-    std::vector<int> wofs_[kEllWMax + 1], lofs_;
+    std::vector<int> wofs_[kEllWMax + 1], lofs_, act_;
     std::vector<int> pc_cnt_, pc_k_;
     std::vector<double> ell_v_[3], rhop_;
     std::vector<double> flipv_;
@@ -2288,22 +2288,32 @@ private:
             const double* cv = M_.val_data();
             ell_long_.clear();
             for (int w = 4; w <= kEllWMax; ++w) ellw_col_[w].clear();
-            for (int t = 0; t < 3; ++t) ell_i_[t].assign(n, m), ell_v_[t].assign(n, 0.0);
-            const int nch = (n + kPriceChunk - 1) / kPriceChunk;
+            // over the phase's active columns only: fixed ones (dfix_,
+            // static through the phase) never enter nor flip, and were 12 %
+            // of AF_N50_M2_R4's columns, 28 % of TI_N50_M2_R0's, in their
+            // tree's dual phases. Positions p index act_; ELLPACK and
+            // buckets by position, the width buckets' entries by position
+            // within the chunk (kPriceChunk: the padding slot)
+            act_.clear();
+            for (int j = 0; j < n; ++j)
+                if (!dfix_[j]) act_.push_back(j);
+            const int na = (int)act_.size();
+            for (int t = 0; t < 3; ++t) ell_i_[t].assign(na, m), ell_v_[t].assign(na, 0.0);
+            const int nch = (na + kPriceChunk - 1) / kPriceChunk;
             lofs_.assign(1, 0);
             for (int w = 4; w <= kEllWMax; ++w) wofs_[w].assign(1, 0);
             for (int c = 0; c < nch; ++c) {
-                for (int j = c * kPriceChunk, j1 = std::min(n, j + kPriceChunk); j < j1; ++j) {
-                    const int e = cs[j], len = cs[j + 1] - e;
+                for (int p = c * kPriceChunk, p1 = std::min(na, p + kPriceChunk); p < p1; ++p) {
+                    const int j = act_[p], e = cs[j], len = cs[j + 1] - e;
                     if (len > 3) {
-                        if (len <= kEllWMax) ellw_col_[len].push_back(j);
-                        else ell_long_.push_back(j);
+                        if (len <= kEllWMax) ellw_col_[len].push_back(p - c * kPriceChunk);
+                        else ell_long_.push_back(p);
                         continue;
                     }
-                    for (int t = 0; t < len; ++t) ell_i_[t][j] = ci[e + t], ell_v_[t][j] = cv[e + t];
+                    for (int t = 0; t < len; ++t) ell_i_[t][p] = ci[e + t], ell_v_[t][p] = cv[e + t];
                 }
                 for (int w = 4; w <= kEllWMax; ++w) {   // whole groups of 4 within the chunk
-                    while (ellw_col_[w].size() % 4) ellw_col_[w].push_back(n);
+                    while (ellw_col_[w].size() % 4) ellw_col_[w].push_back(kPriceChunk);
                     wofs_[w].push_back((int)ellw_col_[w].size());
                 }
                 lofs_.push_back((int)ell_long_.size());
@@ -2312,16 +2322,18 @@ private:
                 const std::vector<int>& cl = ellw_col_[w];
                 const size_t sz = cl.size() * (size_t)w;
                 ellw_i_[w].assign(sz, m), ellw_v_[w].assign(sz, 0.0);
-                for (size_t k = 0; k < cl.size(); ++k) {
-                    if (cl[k] == n) continue;   // padding: index m (rho 0), value 0
-                    const size_t b = k / 4 * w * 4 + k % 4;
-                    for (int t = 0; t < w; ++t) ellw_i_[w][b + 4 * t] = ci[cs[cl[k]] + t], ellw_v_[w][b + 4 * t] = cv[cs[cl[k]] + t];
-                }
+                for (int c = 0; c < nch; ++c)
+                    for (int k = wofs_[w][c]; k < wofs_[w][c + 1]; ++k) {
+                        if (cl[k] == kPriceChunk) continue;   // padding: index m (rho 0), value 0
+                        const int j = act_[c * kPriceChunk + cl[k]];
+                        const size_t b = (size_t)k / 4 * w * 4 + k % 4;
+                        for (int t = 0; t < w; ++t) ellw_i_[w][b + 4 * t] = ci[cs[j] + t], ellw_v_[w][b + 4 * t] = cv[cs[j] + t];
+                    }
             }
             pc_cnt_.assign(nch, 0), pc_k_.assign(nch, 0);
             rhop_.assign(m + 1, 0.0);
         }
-        std::vector<double> arow(n + 1, 0.0);   // [n]: the chunks' padding slot
+        std::vector<double> arow(n, 0.0);
         std::vector<int, NoInitAlloc<int>> nzj;
         int stall_refactors = 0;   // refactorisations in a row without a pivot
         std::vector<char> inz(n, 0);
@@ -2514,30 +2526,32 @@ private:
                 // the outputs' slice at the chunk's first column
                 // outputs at kb (candidates) and zb (nonzeros): the running
                 // counts when serial, the chunk's own slice when threaded
+                const int na = (int)act_.size();
                 auto chunk = [&](int c, int kb, int zb) {
-                    const int j0 = c * kPriceChunk, j1 = std::min(n, j0 + kPriceChunk);
+                    const int p0 = c * kPriceChunk, p1 = std::min(na, p0 + kPriceChunk);
                     const double* rh = rhop_.data();
-                    kern::ell3(ell_i_[0].data() + j0, ell_i_[1].data() + j0, ell_i_[2].data() + j0, ell_v_[0].data() + j0,
-                               ell_v_[1].data() + j0, ell_v_[2].data() + j0, rh, ar + j0, j1 - j0, simd);
+                    alignas(32) double adl[kPriceChunk + 1];   // the chunk's entries by position (+ padding slot)
+                    kern::ell3(ell_i_[0].data() + p0, ell_i_[1].data() + p0, ell_i_[2].data() + p0, ell_v_[0].data() + p0,
+                               ell_v_[1].data() + p0, ell_v_[2].data() + p0, rh, adl, p1 - p0, simd);
                     for (int w = 4; w <= kEllWMax; ++w) {
                         const int b0 = wofs_[w][c], b1 = wofs_[w][c + 1];
                         if (b1 > b0)
                             kern::ellw(w, b1 - b0, ellw_i_[w].data() + (size_t)b0 * w, ellw_v_[w].data() + (size_t)b0 * w,
-                                       ellw_col_[w].data() + b0, rh, ar, simd);
+                                       ellw_col_[w].data() + b0, rh, adl, simd);
                     }
                     {
                         const int* cs = M_.col_starts();
                         const int* ci = M_.idx_data();
                         const double* cv = M_.val_data();
                         for (int t0 = lofs_[c], t1 = lofs_[c + 1]; t0 < t1; ++t0) {
-                            const int j = ell_long_[t0];
+                            const int p = ell_long_[t0], j = act_[p];
                             double a = 0.0;
                             for (int t = cs[j], f = cs[j + 1]; t < f; ++t) a += rh[ci[t]] * cv[t];
-                            ar[j] = a;
+                            adl[p - p0] = a;
                         }
                     }
+                    const int* aj = act_.data();
                     const char* st = st_.data();
-                    const char* fx = dfix_.data();
                     const double* dv = d_.data();
                     int* oz = nzj.data() + zb;
                     int* oj = cj_.data() + kb;
@@ -2545,12 +2559,14 @@ private:
                     double* oa = ca_.data() + kb;
                     double* ot = ct_.data() + kb;
                     int K = 0, cnt = 0;
-                    for (int j = j0; j < j1; ++j) {
+                    for (int p = p0; p < p1; ++p) {
+                        const int j = aj[p];
                         const char sj = st[j];
-                        // fixed columns never enter nor flip: no pivot-row entry
-                        // (their d_j goes stale; the phase's end recomputes d)
-                        if (sj == BASIC || sj == DEAD || fx[j]) continue;
-                        const double a = ar[j];
+                        // (fixed columns are not active: they never enter nor
+                        // flip, their d_j goes stale; the phase's end recomputes d)
+                        if (sj == BASIC) continue;
+                        const double a = adl[p - p0];
+                        ar[j] = a;
                         // branch-free appends: about half the rows' entries are 0
                         const bool nz = a != 0.0;
                         oz[cnt] = j, cnt += nz;
