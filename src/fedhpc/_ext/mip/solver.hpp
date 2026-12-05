@@ -1799,9 +1799,9 @@ private:
                 write_mps(D, dump);
             }
             if (std::getenv("FEDMIP_CUT_TRACE"))
-                std::fprintf(stderr, "cut round %d: %zu cuts, LP status %d, %lld pivots (dual %lld), %.2fs, obj %.12g\n", rnd + 1,
+                std::fprintf(stderr, "cut round %d: %zu cuts, LP status %d, %lld pivots (dual %lld), %.2fs, obj %.12g, cut rows %d\n", rnd + 1,
                              sel.size(), st, lp.iterations() - it0, lp.dual_iterations(),
-                             std::chrono::duration<double>(Clock::now() - ts).count(), lp.objective());
+                             std::chrono::duration<double>(Clock::now() - ts).count(), lp.objective(), lp.rows() - lp.base_rows());
             if (st != LP_OPTIMAL) {
                 // this round's cuts out, the previous LP and basis back
                 std::vector<int> fresh;
