@@ -217,6 +217,7 @@ struct Options {
     // the other bound and runs the dual (barrier's crossover after the face)
     bool force_flip_start = false;
     double crossover_min_fixed_share = 0.5;   // fewer structurals fixed: no crossover (Solver::barrier)
+    bool crossover_primal = true;   // Solver::barrier: the primal simplex after restoring the face's bounds
     bool crossover_flip = false;  // Solver::barrier uses force_flip_start after restoring the face's bounds (AF_N100_M2_R0: 363 k pivots vs 45 k without)
     int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them

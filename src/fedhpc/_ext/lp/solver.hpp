@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, dual_cleanup_unperturbed) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -271,10 +271,14 @@ public:
         crossover_seconds_ = 0.0;
         const auto t1 = Clock::now();
         const double left = time_limit - std::chrono::duration<double>(t1 - t0).count();
-        opt_.max_iter = max_iter, opt_.time_limit = std::max(0.01, left);
+        // (no work cap: a previous solve_counted's - the MIP root's dual
+        // probe - stayed in opt_ and stopped the face at its budget, 2 k
+        // pivots on AF_N100_M2_R0; the simplex after it took 170 k from there)
+        opt_.max_iter = max_iter, opt_.time_limit = std::max(0.01, left), opt_.max_work = 0;
         S_->opt = opt_;
         Status st = S_->solve();
         crossover_face_pivots_ = S_->stats().iterations;
+        if (std::getenv("FEDLP_XO_TRACE")) std::fprintf(stderr, "XO face status %d pivots %lld stall %lld fixed %zu\n", (int)st, (long long)S_->stats().iterations, (long long)S_->stats().dual_stall_switches, fixed.size());
         crossover_face_seconds_ = std::chrono::duration<double>(Clock::now() - t1).count();
         if (!fixed.empty()) {   // the bounds back, the simplex from the face's optimum
             for (auto& [j, b] : fixed) M_->set_bounds(j, b.first, b.second), S_->bounds_changed(j);
@@ -282,8 +286,13 @@ public:
             opt_.time_limit = std::max(0.01, left2);
             S_->opt = opt_;
             S_->opt.force_flip_start = opt_.crossover_flip;
+            // the face's optimum stays primal feasible with the bounds back:
+            // the primal simplex from it (only the unfixed columns price in)
+            if (opt_.crossover_primal && st == Status::Optimal) S_->opt.dual = false;
             st = S_->solve();
             S_->opt.force_flip_start = false;
+            S_->opt.dual = opt_.dual;
+            if (std::getenv("FEDLP_XO_TRACE")) std::fprintf(stderr, "XO unfix status %d pivots %lld stall %lld\n", (int)st, (long long)S_->stats().iterations, (long long)S_->stats().dual_stall_switches);
         }
         crossover_seconds_ = std::chrono::duration<double>(Clock::now() - t1).count();
         return st;
