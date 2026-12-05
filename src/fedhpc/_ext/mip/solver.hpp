@@ -1471,10 +1471,13 @@ private:
                                  (opt_.root_barrier == 3 && flow_fraction(P) >= opt_.root_barrier_flow_share);
         if (use_barrier && (opt_.root_barrier_network || !lp.network()) && P.n >= 2 * P.m && P.n >= 2000) {
             {
+                const auto tp0 = Clock::now();
                 cold();
+                stats_.reals["root_cold_seconds"] = std::chrono::duration<double>(Clock::now() - tp0).count();
                 const long long cap = (long long)(opt_.root_barrier_probe_pivots * lp.rows());
                 const auto dlp = phase(opt_.root_barrier_probe_share);
                 const int st0 = lp.solve(cap, dlp);
+                stats_.reals["root_probe_seconds"] = std::chrono::duration<double>(Clock::now() - tp0).count();
                 if (st0 == LP_OPTIMAL || st0 == LP_INFEASIBLE || st0 == LP_UNBOUNDED || past_deadline()) {
                     stats_.strs["root_lp_algorithm"] = "dual-probe";
                     return st0;
@@ -1489,7 +1492,9 @@ private:
             // the interior point within the share's work (its iterations'
             // flops: refused when the share cannot pay for a converging run)
             const long long ipm_work = dlb.work_left();
+            const auto tb0 = Clock::now();
             int st = lp.barrier(deadline_, dlb.deadline, ipm_work == LLONG_MAX || !opt_.root_barrier_work_cap ? 0 : ipm_work);
+            stats_.reals["root_barrier_call_seconds"] = std::chrono::duration<double>(Clock::now() - tb0).count();
             stats_.ints["root_barrier_status"] = lp.barrier_status();
             stats_.ints["root_barrier_iterations"] = lp.barrier_iterations();
             stats_.reals["root_barrier_seconds"] = lp.barrier_seconds();

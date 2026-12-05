@@ -1873,6 +1873,21 @@ private:
         const int m = M_.rows();
         std::vector<double> c1(m), y1(m);
         const long long p1_start = stats_.phase1_iterations;
+        // the columns pricing can take this call, ascending: not dead, and
+        // basic or not fixed. Within phase 1 only basic columns' bounds move
+        // (the leaving variable's Harris shift, perturb()), so a nonbasic
+        // fixed one stays out. After a crossover nearly every column is
+        // fixed (TI_N100_M2_R0_1: 259598 of 259671) and the pricing scan
+        // over them was most of phase 1, 16 % of the root
+        std::vector<int> p1cand;
+        {
+            const int n = M_.cols();
+            p1cand.reserve(n);
+            for (int j = 0; j < n; ++j) {
+                const char s = st_[j];
+                if (s != DEAD && (s == BASIC || lbw(j) != ubw(j))) p1cand.push_back(j);
+            }
+        }
         while (true) {
             if (out_of_budget()) return Status::IterationLimit;
             if (opt.phase1_limit > 0 && stats_.phase1_iterations - p1_start >= opt.phase1_limit)
@@ -1899,17 +1914,30 @@ private:
             const int sec = part ? std::max(opt.partial_min_cols, n / 16) : n;
             int scanned = 0;
             int j = part ? (int)(p1pos_ % (size_t)n) : 0;
+            // the columns of [a, b) in ascending order, as the scan over
+            // every index took them
+            auto range = [&](int a, int b) {
+                for (auto it = std::lower_bound(p1cand.begin(), p1cand.end(), a); it != p1cand.end() && *it < b; ++it) {
+                    const int jj = *it;
+                    const char s = st_[jj];
+                    if (s == BASIC || s == DEAD || lbw(jj) == ubw(jj)) continue;
+                    const double d = -M_.dot(y1.data(), jj);
+                    if ((s == AT_LB && d < -1e-12) || (s == AT_UB && d > 1e-12)) {
+                        const double sc = d * d / w_[jj];
+                        if (sc > best) best = sc, q = jj, dq = d;
+                    }
+                }
+            };
             while (scanned < n) {
                 const int stop = std::min(n - scanned, sec);
-                for (int t = 0; t < stop; ++t, ++j) {
-                    if (j == n) j = 0;
-                    const char s = st_[j];
-                    if (s == BASIC || s == DEAD || lbw(j) == ubw(j)) continue;
-                    const double d = -M_.dot(y1.data(), j);
-                    if ((s == AT_LB && d < -1e-12) || (s == AT_UB && d > 1e-12)) {
-                        const double sc = d * d / w_[j];
-                        if (sc > best) best = sc, q = j, dq = d;
-                    }
+                const int e = j + stop;   // the section [j, j + stop), wrapping at n
+                if (e <= n) {
+                    range(j, e);
+                    j = e;
+                } else {
+                    range(j, n);
+                    range(0, e - n);
+                    j = e - n;
                 }
                 scanned += stop;
                 if (q >= 0) break;
