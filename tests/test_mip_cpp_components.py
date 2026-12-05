@@ -202,6 +202,40 @@ def test_cmir_valid_and_close_to_python(seed):
         assert c[2] - c[1] @ x[c[0]] > 0
 
 
+@pytest.mark.parametrize("seed", range(120))
+def test_cuts_valid_with_fractional_sides(seed):
+    """Rows with integral coefficients over integers and a fractional side
+    (cut rows are such): the row activity is an integer variable, and the
+    cut generator complementing it at an unrounded side treated values in
+    0.43 + Z as integers - tableau cuts that cut off neos-3004026-krka's
+    optimum. Every c-MIR and tableau cut must hold at every integer point."""
+    from fedhpc.mip.lp import OPTIMAL, LpRelaxation
+    rng = random.Random(7100 + seed)
+    P, _ = random_ip(rng, rng.randint(2, 5), rng.randint(3, 6), box=rng.choice([2, 3]))
+    # the same integer points: each finite side moved outward by a fraction
+    for i in range(P.m):
+        f = rng.choice([0.25, 0.4, 0.5714285714, 0.8])
+        if np.isfinite(P.row_lo[i]):
+            P.row_lo[i] -= f
+        if np.isfinite(P.row_hi[i]):
+            P.row_hi[i] += f
+    pts = list(integer_points(P))
+    lp = LpRelaxation(P)
+    if lp.solve() != OPTIMAL:
+        return
+    x = lp.x()
+    for use_vb in (True, False):
+        cb = _fedmip.cmir_cuts(cpp(P), x, P.lb, P.ub, dict(min_efficacy=1e-7), use_vb)
+        valid(cb, pts, x)
+    # tableau cuts: every nonbasic logical's row activity enters the base row
+    M = cpp(P)
+    tl = _fedmip.LpRelaxation(M, {"threads": 1}, False)
+    tl.set_bounds(P.lb, P.ub)
+    if tl.solve(0, 10.0) != 0:
+        return
+    valid(tl.tableau_cuts(M, np.asarray(P.integer, np.int8), P.lb, P.ub), pts)
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_cmir_on_fixed_charge_valid(seed):
     """c-MIR with variable bounds on fixed-charge flows: valid for every

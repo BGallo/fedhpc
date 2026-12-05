@@ -391,7 +391,18 @@ void bind_components(py::module_& mod) {
                  lp.x(x);
                  return cuts_full(sep.separate(lp, x));
              },
-             py::arg("model"), py::arg("impint"), py::arg("params") = py::dict());
+             py::arg("model"), py::arg("impint"), py::arg("params") = py::dict())
+        .def("tableau_cuts",
+             [](fedmip::LpRelaxation& lp, const fedmip::MipModel& P, arr<int8_t> impint, arr<double> lb, arr<double> ub) {
+                 if (P.n != lp.n() || P.m != lp.base_rows()) throw std::invalid_argument("model and LP differ");
+                 std::vector<char> ii(impint.data(), impint.data() + impint.size());
+                 if ((int)ii.size() != P.n) throw std::invalid_argument("impint size");
+                 auto l = sized_vec(lb, P.n, "lb"), u = sized_vec(ub, P.n, "ub");
+                 std::vector<double> x;
+                 lp.x(x);
+                 return cuts_full(fedmip::tableau_cuts(P, lp, x, l.data(), u.data(), nullptr, ii, fedmip::Budget()));
+             },
+             py::arg("model"), py::arg("impint"), py::arg("lb"), py::arg("ub"));
 
     mod.def(
         "cover_cuts",

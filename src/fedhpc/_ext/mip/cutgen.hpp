@@ -233,6 +233,17 @@ public:
             if (!std::isfinite(lo_[s]) && std::isnan(lo_[s])) lo_[s] = -INFINITY;
             if (!std::isfinite(hi_[s]) && std::isnan(hi_[s])) hi_[s] = INFINITY;
             integral_[s] = intg;
+            // an integral activity's bounds are integral: rounded in. A row
+            // with integral coefficients over integers and a fractional side
+            // (a cut row: neos-3004026-krka's s >= -4.571) complemented at
+            // its side gave the MIR a "integer" variable taking values in
+            // 0.43 + Z, and tableau cuts that cut off the optimum (the tree
+            // then found the root infeasible)
+            if (intg) {
+                if (std::isfinite(lo_[s])) lo_[s] = std::ceil(lo_[s] - cg::kFeasTol);
+                if (std::isfinite(hi_[s])) hi_[s] = std::floor(hi_[s] + cg::kFeasTol);
+                if (lo_[s] > hi_[s]) integral_[s] = 0, lo_[s] = std::isfinite(P.row_lo[r]) ? P.row_lo[r] : mn, hi_[s] = std::isfinite(P.row_hi[r]) ? P.row_hi[r] : mx;
+            }
             if (lo_[s] == hi_[s]) continue;
             lb_dist_[s] = act - lo_[s];
             if (lb_dist_[s] <= cg::kFeasTol) lb_dist_[s] = 0.0;
