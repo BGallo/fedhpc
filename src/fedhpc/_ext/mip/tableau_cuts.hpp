@@ -48,7 +48,7 @@ inline MipModel with_cut_rows(const MipModel& P, const LpRelaxation& lp) {
 inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const std::vector<double>& x,
                                      const double* lb, const double* ub, const VarBounds* vb,
                                      const std::vector<char>& isint, const Budget& deadline,
-                                     int* tried = nullptr, bool score = false) {
+                                     int* tried = nullptr, bool score = false, bool dense_filter = true) {
     std::vector<Cut> out;
     if (lp.network() || !lp.refresh_factor()) return out;
     const MipModel P = lp.rows() > lp.base_rows() ? with_cut_rows(P0, lp) : P0;
@@ -128,7 +128,13 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
         acc[c] += v;
     };
     TableauRow row;
-    int st_row = 0, st_dyn = 0, st_dir = 0, st_fail = 0;
+    int st_row = 0, st_dyn = 0, st_dir = 0, st_fail = 0, st_dense = 0;
+    // HiGHS skips a base row with more than (10000 + n) / 10 structural
+    // entries (its aggregation's size less the rows'): c-MIR over it costs
+    // its length and its cuts are as dense. AF_N50_M2_R4 after its
+    // restarts: rows of ~6 k entries over 13 k columns, 0.9 ms each, 10 s of
+    // the root for a bound within 7 of the run without tableau cuts
+    const size_t max_len = dense_filter ? (size_t)(10000 + n) / 10 : (size_t)-1;
     std::vector<std::pair<double, std::pair<double, double>>> cut_terms;   // (coef, (l_lo, l_hi))
     std::vector<int> bi, ci;
     std::vector<double> bv, cv;
@@ -188,6 +194,16 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
             ++st_row;
             continue;
         }
+        bool row_dense = false;
+        {
+            size_t len = 0;
+            for (int t : touched) len += t < n && acc[t] != 0.0;
+            row_dense = len > (size_t)(10000 + n) / 10;
+            if (len > max_len) {
+                ++st_dense;
+                continue;
+            }
+        }
         // dynamism of the structural part
         double amax = 0.0, amin = INFINITY;
         for (int t : touched)
@@ -241,7 +257,7 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
             Cut cut;
             cut.cols = ci, cut.coef.resize(cv.size());
             for (size_t k = 0; k < cv.size(); ++k) cut.coef[k] = -cv[k] / cmax;
-            cut.rhs = -crhs / cmax, cut.origin = "tableau";
+            cut.rhs = -crhs / cmax, cut.origin = row_dense ? "tableau_dense" : "tableau";
             out.push_back(std::move(cut));
         }
     }
@@ -263,8 +279,8 @@ inline std::vector<Cut> tableau_cuts(const MipModel& P0, LpRelaxation& lp, const
             }
     }
     if (std::getenv("FEDMIP_TABLEAU_TRACE"))
-        std::fprintf(stderr, "tableau: %zu candidates, %d skipped (row), %d dynamism, %d dir-unusable, %d gen-fail, %zu cuts\n",
-                     cand.size(), st_row, st_dyn, st_dir, st_fail, out.size());
+        std::fprintf(stderr, "tableau: %zu candidates, %d skipped (row), %d dense, %d dynamism, %d dir-unusable, %d gen-fail, %zu cuts\n",
+                     cand.size(), st_row, st_dense, st_dyn, st_dir, st_fail, out.size());
     return out;
 }
 

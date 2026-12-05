@@ -64,7 +64,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -108,6 +108,10 @@ struct SolverOptions {
     long long cut_cheap_max_nnz = 50000;
     double cut_min_improvement = 1e-4, cut_time_share = 0.1;
     double cut_extend = 3.0;   // the root cut loop's budget and round cap stretch up to this while the bound rises (1: off)
+    // tableau rows past (10000 + n) / 10 structural entries (HiGHS skips
+    // them): 0 tried, 1 skipped, 2 tried until two root rounds in a row get
+    // under 10 % of their bound gain (dual x violation) from their cuts
+    int tableau_dense = 2;
     bool heuristics = true, rens = true;
     long long rens_node_limit = 300;
     double rens_time_share = 0.2;
@@ -622,6 +626,10 @@ private:
     double rins_inc_ = INFINITY;
     bool fj_jump_ran_ = false;
     bool sched_lp_ = false;   // the LPs run with sched_dual_perturb_mode
+    // dense tableau rows (tableau_dense = 2): off after two unproductive rounds
+    bool tab_dense_off_ = false;
+    int tab_dense_bad_ = 0;
+    bool skip_dense_tableau() const { return opt_.tableau_dense == 1 || (opt_.tableau_dense == 2 && tab_dense_off_); }
     long long root_lp_pivots_ = 0;   // the cold root LP's pivots (cut re-solves' cap)
     long long root_lp_work_ = -1;    // the root LP's work (-1: not solved)
     std::vector<double> hint0_, root_hint_;   // the restart's parent LP point: original space, presolved
@@ -980,6 +988,7 @@ private:
         so.cut_rows_tail = tail;
         so.rens_retry = opt_.rens_retry && !sched_;
         so.sched_hint = opt_.sched_hint || (bool)sched_;
+        if (tab_dense_off_) so.tableau_dense = 1;   // dense tableau rows found unproductive stay off
         MipSolver sub(Q, so, cb_);
         if (opt_.restart_warm) {   // the LP point (cut-loop columns are Q's too; its rows are the root's and the kept cuts)
             std::vector<double> xh;
@@ -1658,7 +1667,7 @@ private:
                 Timed t(*this, "tableau_cuts");
                 int tried = 0;
                 take(tableau_cuts(P, lp, x, root_lb_.data(), root_ub_.data(), o.cmir ? &vb : nullptr, impint,
-                                  phase(0.03).min(sep_deadline), &tried, o.tableau_score));
+                                  phase(0.03).min(sep_deadline), &tried, o.tableau_score, skip_dense_tableau()));
                 stats_.ints["tableau_rows"] += tried;
             }
             if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
@@ -1776,6 +1785,37 @@ private:
                 lp.solve(0, deadline_);
                 ++stats_.ints["cut_rounds_reverted"];
                 break;
+            }
+            {
+                // the round's bound gain by origin, each new cut's dual x its
+                // violation at the old point: dense tableau rows stay while
+                // they pay (supportcase6: all of round 1's gain, 64-97 % of
+                // most later ones, solved at the root; AF_N50_M2_R4: ~0 %,
+                // 10 s of its root)
+                static const bool trace = std::getenv("FEDMIP_CUT_ORIGINS") != nullptr;
+                const bool judge = o.tableau_cuts && o.tableau_dense == 2 && !tab_dense_off_;
+                if (judge || trace) {
+                    const std::vector<double> y = lp.row_duals();
+                    std::map<std::string, double> g;
+                    double tot = 0.0;
+                    for (size_t k = 0; k < sel.size(); ++k) {
+                        const int r = first_new + (int)k;
+                        if (r >= (int)y.size()) break;
+                        double a = 0.0;
+                        for (size_t t = 0; t < sel[k].cols.size(); ++t) a += sel[k].coef[t] * x[sel[k].cols[t]];
+                        const double c = std::fabs(y[r]) * std::max(0.0, sel[k].rhs - a);
+                        g[sel[k].origin] += c, tot += c;
+                    }
+                    if (judge && tot > 0) {
+                        tab_dense_bad_ = g["tableau_dense"] < 0.1 * tot ? tab_dense_bad_ + 1 : 0;
+                        if (tab_dense_bad_ >= 2) tab_dense_off_ = true, stats_.ints["tableau_dense_off_round"] = rnd + 1;
+                    }
+                    if (trace) {
+                        std::fprintf(stderr, "round %d gain-share:", rnd + 1);
+                        for (auto& [k2, v2] : g) std::fprintf(stderr, " %s %.2f;", k2.c_str(), tot > 0 ? v2 / tot : 0.0);
+                        std::fprintf(stderr, " (dual-weighted %.4g, obj %.10g)%s\n", tot, lp.objective(), tab_dense_off_ ? " dense off" : "");
+                    }
+                }
             }
             stats_.ints["cuts_added"] += (long long)sel.size();
             stats_.ints["cut_rounds"] = rnd + 1;
@@ -2149,7 +2189,7 @@ private:
             Timed t(*this, "tableau_cuts");
             int tried = 0;
             const size_t c0 = cuts.size();
-            take(tableau_cuts(P, *lp_, x, root_lb_.data(), root_ub_.data(), o.cmir ? &vb_ : nullptr, impint_, dl, &tried, o.tableau_score));
+            take(tableau_cuts(P, *lp_, x, root_lb_.data(), root_ub_.data(), o.cmir ? &vb_ : nullptr, impint_, dl, &tried, o.tableau_score, skip_dense_tableau()));
             if (std::getenv("FEDMIP_TREE_SEP_TRACE"))
                 std::fprintf(stderr, "tree tableau: tried %d got %zu (impint %zu, net %d, dl over %d)\n", tried, cuts.size() - c0,
                              impint_.size(), (int)(lp_->network() != nullptr), (int)dl.over());

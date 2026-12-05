@@ -312,6 +312,7 @@ public:
     // the LP has many more columns than rows, strong branching measures
     // ties: 10^(10 (share - 0.7)) times 10 * columns/rows (each 1 below its
     // threshold). >= 10: HiGHS skips strong branching at the node.
+    std::vector<double> row_duals() const { return S_.duals(); }   // by LP row (cut rows after the model's)
     double degeneracy(double tol = 1e-7) const {
         const int m = S_.rows(), nc = S_.cols();
         const std::vector<double> y = S_.duals();
