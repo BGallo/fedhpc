@@ -961,8 +961,69 @@ public:
     // the active entries' count times their norm (an entry at the bound that
     // minimises its contribution to the violated side is inactive), and only
     // the cuts within min_score_factor_ of the best score seen (adapted as HiGHS)
-    std::vector<Cut> select(std::vector<Cut>& cuts, const std::vector<double>& x, int max_cuts,
+    // Store (HiGHS's cut pool): generated cuts that were not selected stay,
+    // and every later call offers the violated ones again with its fresh
+    // cuts; one not violated for store_age_limit calls leaves. (Without it
+    // a round kept 1-2 of mik's 225 candidates and dropped the rest; HiGHS
+    // with mip_pool_age_limit=0: 5.5 k -> 19 k nodes.) A selected cut leaves
+    // the store: the LP (and its aged-row stash) has it.
+    void set_store(bool on, int age_limit = 30, size_t limit = 10000) {
+        store_on_ = on, store_age_limit_ = age_limit, store_limit_ = limit;
+    }
+    size_t stored() const { return store_.size(); }
+    long long store_hits() const { return store_hits_; }
+
+    std::vector<Cut> select(std::vector<Cut>& fresh, const std::vector<double>& x, int max_cuts,
                             const double* lb = nullptr, const double* ub = nullptr) {
+        if (!store_on_) return select_from(fresh, x, max_cuts, lb, ub);
+        // candidates: the fresh cuts, then the stored ones violated at x
+        std::vector<Cut> cand;
+        cand.reserve(fresh.size());
+        for (Cut& c : fresh) cand.push_back(c);
+        const size_t nfresh = cand.size();
+        {
+            size_t w = 0;
+            for (size_t k = 0; k < store_.size(); ++k) {
+                if (store_[k].violation(x.data()) > 1e-6) {
+                    cand.push_back(std::move(store_[k]));
+                    continue;
+                }
+                if (++store_age_[k] > store_age_limit_) {
+                    store_keys_.erase(make_key(store_[k]));
+                    continue;
+                }
+                if (w != k) store_[w] = std::move(store_[k]), store_age_[w] = store_age_[k];
+                ++w;
+            }
+            store_.resize(w), store_age_.resize(w);
+        }
+        std::vector<int> chosen_idx;
+        std::vector<Cut> out = select_from(cand, x, max_cuts, lb, ub, &chosen_idx);
+        std::vector<char> chosen(cand.size(), 0);
+        for (int k : chosen_idx) chosen[k] = 1;
+        for (size_t k = 0; k < cand.size(); ++k) {
+            if (chosen[k]) {
+                if (k >= nfresh) ++store_hits_, store_keys_.erase(make_key(cand[k]));
+                continue;
+            }
+            if (k < nfresh) {   // a fresh cut not taken: stored once
+                Key key = make_key(cand[k]);
+                if (seen_.count(key) || !store_keys_.insert(std::move(key)).second) continue;
+            }
+            store_.push_back(std::move(cand[k])), store_age_.push_back(0);
+        }
+        if (store_.size() > store_limit_) {   // the oldest leave
+            const size_t drop = store_.size() - store_limit_;
+            for (size_t k = 0; k < drop; ++k) store_keys_.erase(make_key(store_[k]));
+            store_.erase(store_.begin(), store_.begin() + (long)drop);
+            store_age_.erase(store_age_.begin(), store_age_.begin() + (long)drop);
+        }
+        return out;
+    }
+
+    std::vector<Cut> select_from(std::vector<Cut>& cuts, const std::vector<double>& x, int max_cuts,
+                                 const double* lb = nullptr, const double* ub = nullptr,
+                                 std::vector<int>* chosen_out = nullptr) {
         std::vector<std::pair<double, int>> scored;
         size_t keep = cuts.size();
         if (lb && ub) {
@@ -1038,10 +1099,17 @@ public:
         }
         std::vector<Cut> out;
         for (int k : chosen) out.push_back(cuts[k]);
+        if (chosen_out) *chosen_out = chosen;
         return out;
     }
 
 private:
+    bool store_on_ = false;
+    int store_age_limit_ = 30;
+    size_t store_limit_ = 10000;
+    std::vector<Cut> store_;
+    std::vector<int> store_age_;
+    long long store_hits_ = 0;
     struct Key {
         std::vector<int> cols;
         std::vector<double> coef;
@@ -1064,7 +1132,7 @@ private:
     }
     CutParams par_;
     double best_score_ = 0.0, min_score_factor_ = 0.9;
-    std::set<Key> seen_;
+    std::set<Key> seen_, store_keys_;
     std::vector<double> dense_;
 };
 
