@@ -34,6 +34,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <cstring>
+#include <unordered_set>
 
 #include "lp_relaxation.hpp"
 #include "model.hpp"
@@ -78,6 +80,10 @@ struct Cut {
     double rhs = 0.0;
     const char* origin = "";
     int rank = 1;   // Chvatal-Gomory rank: 1 + the largest rank of the cuts it was derived from
+    // CutPool's duplicate key, computed on the pool's first look (0: not
+    // yet); a stored cut comes back round after round and kept being
+    // re-keyed (sorted and hashed) each time
+    mutable unsigned long long pool_key = 0;
     double violation(const double* x) const {
         double act = 0.0;
         for (size_t k = 0; k < cols.size(); ++k) act += coef[k] * x[cols[k]];
@@ -1008,7 +1014,7 @@ public:
             }
             if (k < nfresh) {   // a fresh cut not taken: stored once
                 Key key = make_key(cand[k]);
-                if (seen_.count(key) || !store_keys_.insert(std::move(key)).second) continue;
+                if (seen_.count(key) || !store_keys_.insert(key).second) continue;
             }
             store_.push_back(std::move(cand[k])), store_age_.push_back(0);
         }
@@ -1093,7 +1099,7 @@ public:
             }
             for (int j : c.cols) dense_[j] = 0.0;
             if (parallel) continue;
-            seen_.insert(std::move(key));
+            seen_.insert(key);
             chosen.push_back(k);
             norms.push_back(nc);
         }
@@ -1110,29 +1116,47 @@ private:
     std::vector<Cut> store_;
     std::vector<int> store_age_;
     long long store_hits_ = 0;
-    struct Key {
-        std::vector<int> cols;
-        std::vector<double> coef;
-        double rhs;
-        bool operator<(const Key& o) const {
-            if (cols != o.cols) return cols < o.cols;
-            if (coef != o.coef) return coef < o.coef;
-            return rhs < o.rhs;
-        }
-    };
+    // A cut's identity for duplicate tests: a 64-bit hash of its entries
+    // by column, coefficients and rhs rounded to 1e-9 (a collision only
+    // drops a cut as a duplicate). It was a std::set of the sorted entry
+    // vectors, each key built by sorting: 18 % of nu25-pr12's root.
+    using Key = unsigned long long;
     static double r9(double v) { return std::nearbyint(v * 1e9) / 1e9; }
+    static Key mix(Key h, Key v) {
+        v *= 0x9E3779B97F4A7C15ull;
+        v ^= v >> 32;
+        h ^= v + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2);
+        return h;
+    }
+    static Key bits(double v) {
+        v = r9(v);
+        if (v == 0.0) v = 0.0;   // -0 as 0
+        Key b;
+        std::memcpy(&b, &v, sizeof b);
+        return b;
+    }
     static Key make_key(const Cut& c) {
-        std::vector<int> o(c.cols.size());
-        std::iota(o.begin(), o.end(), 0);
-        std::sort(o.begin(), o.end(), [&](int a, int b) { return c.cols[a] < c.cols[b]; });
-        Key k;
-        for (int t : o) k.cols.push_back(c.cols[t]), k.coef.push_back(r9(c.coef[t]));
-        k.rhs = r9(c.rhs);
-        return k;
+        if (c.pool_key == 0) c.pool_key = compute_key(c) | 1ull;   // never 0 once set
+        return c.pool_key;
+    }
+    static Key compute_key(const Cut& c) {
+        const size_t L = c.cols.size();
+        Key h = mix(0xCBF29CE484222325ull, (Key)L);
+        bool sorted = true;
+        for (size_t t = 1; t < L && sorted; ++t) sorted = c.cols[t - 1] < c.cols[t];
+        if (sorted) {
+            for (size_t t = 0; t < L; ++t) h = mix(mix(h, (Key)(unsigned)c.cols[t]), bits(c.coef[t]));
+        } else {
+            std::vector<int> o(L);
+            std::iota(o.begin(), o.end(), 0);
+            std::sort(o.begin(), o.end(), [&](int a, int b) { return c.cols[a] < c.cols[b]; });
+            for (int t : o) h = mix(mix(h, (Key)(unsigned)c.cols[t]), bits(c.coef[t]));
+        }
+        return mix(h, bits(c.rhs));
     }
     CutParams par_;
     double best_score_ = 0.0, min_score_factor_ = 0.9;
-    std::set<Key> seen_, store_keys_;
+    std::unordered_set<Key> seen_, store_keys_;
     std::vector<double> dense_;
 };
 
