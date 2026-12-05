@@ -548,6 +548,55 @@ inline bool rins_bounds(const MipModel& P, const std::vector<double>& x, const s
     return true;
 }
 
+// RINS's neighbourhood when the LP point and the incumbent agree on too
+// few integers (HiGHS's RINS dives on to its fixing rate): the agreeing
+// ones fixed at the incumbent's value, then the other open integers at
+// the LP point's rounding (nearest to integral first), each through the
+// propagator (one that fails is left open), until `target` of the open
+// integers are fixed. nl, nu: the propagated domain. False when fewer
+// than `min_rate` could be fixed. The propagator is left on that domain.
+inline bool rins_fill_bounds(const MipModel& P, Propagator& prop, const std::vector<double>& x, const std::vector<double>& inc,
+                             const std::vector<double>& lb, const std::vector<double>& ub, double min_rate, double target,
+                             std::vector<double>& nl, std::vector<double>& nu, double tol = 1e-6) {
+    prop.reset(lb.data(), ub.data());
+    std::vector<int> agree, other;
+    long long open = 0;
+    for (int j : P.int_idx) {
+        if (!(lb[j] < ub[j])) continue;
+        ++open;
+        (std::fabs(x[j] - inc[j]) <= tol ? agree : other).push_back(j);
+    }
+    if (open == 0 || other.empty()) return false;
+    const std::vector<double>& cl = prop.lb();
+    const std::vector<double>& cu = prop.ub();
+    auto fixed_now = [&]() {
+        long long f = 0;
+        for (int j : P.int_idx)
+            if (lb[j] < ub[j] && cl[j] == cu[j]) ++f;
+        return f;
+    };
+    auto try_fix = [&](int j, double v) {
+        v = std::min(std::max(v, cl[j]), cu[j]);
+        if (cl[j] == cu[j]) return;
+        const size_t lev = prop.level();
+        if (!prop.change(&j, &v, &v, 1, 20)) prop.undo(lev);
+    };
+    for (int j : agree) try_fix(j, std::nearbyint(inc[j]));
+    std::stable_sort(other.begin(), other.end(), [&](int a, int b) {
+        return std::fabs(x[a] - std::nearbyint(x[a])) < std::fabs(x[b] - std::nearbyint(x[b]));
+    });
+    const long long want = (long long)std::ceil(target * (double)open);
+    long long f = fixed_now();
+    for (size_t k = 0; k < other.size() && f < want; ++k) {
+        try_fix(other[k], std::nearbyint(x[other[k]]));
+        if ((k & 15) == 15) f = fixed_now();
+    }
+    f = fixed_now();
+    if ((double)f < min_rate * (double)open || f == open) return false;
+    nl = cl, nu = cu;
+    return true;
+}
+
 // ------------------------------------------------------ feasibility pump
 struct PumpOptions {
     int max_rounds = 200;

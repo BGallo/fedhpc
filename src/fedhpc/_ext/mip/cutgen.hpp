@@ -1151,6 +1151,10 @@ private:
 struct PathCutOptions {
     int max_path = 6;          // rows aggregated at most (HighsPathSeparator::maxPathLen)
     int max_cuts = 400;        // cuts returned at most
+    // rows visited from here (mod m), cyclically; the row after the last
+    // one visited is written back (the next round goes on from there, so a
+    // capped round does not always see the same first rows). null: row 0
+    int* start_row = nullptr;
 };
 
 // HighsPathSeparator::separateLpSolution over the model rows (no
@@ -1260,8 +1264,11 @@ inline std::vector<Cut> path_cuts(const MipModel& P, const double* x, const doub
     };
     const double maxw = 1.0 / cg::kFeasTol, minw = cg::kFeasTol;
     auto in_path = [&](int r) { return std::find(path.begin(), path.end(), r) != path.end(); };
-    for (int i = 0; i < m && (int)out.size() < o.max_cuts; ++i) {
-        if ((i & 31) == 0 && deadline.over()) break;
+    const int i0 = o.start_row && m > 0 ? ((*o.start_row % m) + m) % m : 0;
+    int visited = 0;
+    for (int t = 0; t < m && (int)out.size() < o.max_cuts; ++t, visited = t) {
+        const int i = i0 + t < m ? i0 + t : i0 + t - m;
+        if ((t & 31) == 0 && deadline.over()) break;
         add_work(4 * (long long)(P.rstart[i + 1] - P.rstart[i]) + 16);
         double scales[2];
         switch (rowtype[i]) {
@@ -1371,6 +1378,7 @@ inline std::vector<Cut> path_cuts(const MipModel& P, const double* x, const doub
             if (!try_neg) break;
         }
     }
+    if (o.start_row && m > 0) *o.start_row = (i0 + visited) % m;
     return out;
 }
 

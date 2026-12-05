@@ -53,7 +53,7 @@ namespace fedmip {
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
     X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(int, sb_highs_reliability)                              \
-    X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(bool, heuristics)      \
+    X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(double, obj_step) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio)                                 \
@@ -83,6 +83,7 @@ struct SearchOptions {
     int perturb_switch_mode = 2;
     double int_tol = 1e-6, feas_tol = 1e-6;
     bool int_obj = false;            // integer costs on integer columns only: bounds round up
+    double obj_step = 1.0;           // ... to a multiple of this (MipModel::objective_step)
     bool heuristics = true;
     int dive_frequency = 25;
     double dive_budget_ratio = 0.1;
@@ -477,14 +478,17 @@ private:
         // the LP value's rounding error grows with its size: an absolute
         // 1e-6 took piperout-08's 125055.000007 to a bound of 125056, above
         // the optimum 125055 (no incumbent ever found then)
-        if (opt_.int_obj && std::isfinite(v)) return std::ceil(v - P_.offset - int_obj_tol(v)) + P_.offset;
+        if (opt_.int_obj && std::isfinite(v)) {
+            const double st = opt_.obj_step > 0 ? opt_.obj_step : 1.0;
+            return std::ceil((v - P_.offset - int_obj_tol(v)) / st) * st + P_.offset;
+        }
         return v;
     }
     double gap_tol() const { return std::max(opt_.gap_abs, opt_.gap_rel * std::max(1.0, std::fabs(inc_obj_))); }
     bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
     double cutoff() const {
         if (!std::isfinite(inc_obj_)) return INFINITY;
-        return opt_.int_obj ? inc_obj_ - 1.0 + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
+        return opt_.int_obj ? inc_obj_ - (opt_.obj_step > 0 ? opt_.obj_step : 1.0) + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
     }
     long long total_iterations() const { return opt_.iterations0 + lp_iterations(); }
 

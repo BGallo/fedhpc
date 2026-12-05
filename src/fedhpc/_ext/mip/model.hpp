@@ -80,6 +80,42 @@ struct MipModel {
         drop_csc();
     }
 
+    // The step every objective value moves by (HiGHS's objintscale): the
+    // nonzero costs all on integer columns and all integral multiples of
+    // one value g/s (s <= 1000 the denominator, g the integers' gcd). 0: no
+    // such step. n2seq36q's costs are multiples of 200: with a 52200
+    // incumbent only 52000 is left to rule out, a step of 1 left every node
+    // whose LP bound was above 52000
+    double objective_step() const {
+        std::vector<double> cs;
+        for (int j = 0; j < n; ++j) {
+            if (c[j] == 0) continue;
+            if (!integer[j]) return 0.0;
+            cs.push_back(std::fabs(c[j]));
+        }
+        if (cs.empty()) return 1.0;
+        std::sort(cs.begin(), cs.end());
+        cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
+        for (long long s = 1; s <= 1000; ++s) {
+            bool ok = true;
+            for (double v : cs) {
+                const double w = (double)s * v;
+                if (w > 9e15 || std::fabs(w - std::nearbyint(w)) > 1e-9 * std::max(1.0, w)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            long long g = 0;
+            for (double v : cs) {
+                long long a = std::llround((double)s * v), b = g;
+                while (b) a %= b, std::swap(a, b);
+                g = a;
+            }
+            return g > 0 ? (double)g / (double)s : 0.0;
+        }
+        return 0.0;
+    }
     // integer costs on integer columns only: every node bound rounds up
     bool objective_is_integral() const {
         for (int j = 0; j < n; ++j) {

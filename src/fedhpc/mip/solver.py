@@ -222,6 +222,10 @@ class MipOptions:
     tableau_slacks: bool = False          # tableau cuts also from basic slacks of integral rows
     schedule_before_lp: bool = False      # list scheduling (priority orders) before the root LP on schedules
     cut_extend_moving: bool = False       # cut_extend also while the root's last cut round passed the HiGHS stall test
+    path_rotate: bool = False             # root path separation resumes each round at the row where the last stopped
+    restart_keep_cuts_general: bool = False  # restart_keep_cuts off schedules too (mb4: on schedules only, 143 vs 141)
+    objective_step: bool = False          # integral objectives round to their step (gcd of the costs, HiGHS objintscale), not 1
+    rins_fill: bool = False               # RINS with too little LP/incumbent agreement fixes LP roundings (propagated) up to half the integers
     gomory_min_frac: float = 0.01         # least fractionality of a Gomory row (HiGHS's 1e-3 lost MIPLIB v24)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s
     # against 56 s, mik-250-20-75-4 gap 1.1e-3 against 6.0e-3, but gen-ip002,
