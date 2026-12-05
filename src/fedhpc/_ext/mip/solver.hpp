@@ -190,7 +190,7 @@ struct SolverOptions {
     bool implied_int_round = true; // implied integers need no integral bounds: theirs are rounded in
     bool cut_pool_store = true;    // unselected cuts stay in a pool, offered again while violated (HiGHS's cut pool)
     int cut_pool_age_limit = 30;   // ... until this many calls without a violation
-    bool tree_tableau_cuts = true; // tableau cuts in the tree's separation too (HiGHS)
+    bool tree_tableau_cuts = false; // tableau cuts in the tree's separation too (HiGHS; A/B pool1: cls70 49 -> 47 solved)
     bool sb_highs = false;        // HiGHS's reliability branching scheme (search.hpp)
     int sb_highs_reliability = 8;
     double sb_degeneracy = 0.0;   // no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off - treeq2 neutral-negative)
