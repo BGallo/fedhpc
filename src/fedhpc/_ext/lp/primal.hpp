@@ -2559,19 +2559,28 @@ private:
                     double* oa = ca_.data() + kb;
                     double* ot = ct_.data() + kb;
                     int K = 0, cnt = 0;
-                    for (int p = p0; p < p1; ++p) {
-                        const int j = aj[p];
+                    // the chunk's nonzero positions first (a branch-free
+                    // compaction, ~3 instructions an entry), the rest of the
+                    // pass over those only: about half the row's entries are 0,
+                    // and the full pass was ~20 instructions an entry, 75 % of
+                    // this lambda on AF_N50_M2_R4_1's tree. Zero entries leave
+                    // arow alone: it is read at the row's nonzeros only (nzj,
+                    // the entering column)
+                    int pz[kPriceChunk];
+                    int nzc = 0;
+                    for (int t = 0, L = p1 - p0; t < L; ++t) pz[nzc] = t, nzc += adl[t] != 0.0;
+                    const int* ajc = aj + p0;
+                    for (int u = 0; u < nzc; ++u) {
+                        const int t = pz[u], j = ajc[t];
                         const char sj = st[j];
                         // (fixed columns are not active: they never enter nor
                         // flip, their d_j goes stale; the phase's end recomputes d)
                         if (sj == BASIC) continue;
-                        const double a = adl[p - p0];
+                        const double a = adl[t];
                         ar[j] = a;
-                        // branch-free appends: about half the rows' entries are 0
-                        const bool nz = a != 0.0;
-                        oz[cnt] = j, cnt += nz;
+                        oz[cnt++] = j;
                         const double as = sg * a, fa = std::fabs(a);
-                        const bool lo = sj == AT_LB, ok = nz & (fa >= pv) & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        const bool lo = sj == AT_LB, ok = (fa >= pv) & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
                         const double dd = lo ? dv[j] : -dv[j];
                         oj[K] = j, od[K] = dd, oa[K] = fa, ot[K] = dd > 0.0 ? dd : 0.0;
                         K += ok;

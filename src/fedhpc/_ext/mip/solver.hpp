@@ -1733,6 +1733,9 @@ private:
             std::vector<Cut> sel = o.root_cut_score_mode == 1 ? pool.select(cuts, x, o.cuts_per_round, root_lb_.data(), root_ub_.data())
                                                               : pool.select(cuts, x, o.cuts_per_round);
             if (std::getenv("FEDMIP_CUT_ORIGINS")) {
+                std::fprintf(stderr, "round %d dropped: score %lld eff %lld seen %lld parallel %lld\n", rnd + 1,
+                             pool.sel_trace_[0], pool.sel_trace_[1], pool.sel_trace_[2], pool.sel_trace_[3]);
+                for (long long& v : pool.sel_trace_) v = 0;
                 std::map<std::string, std::array<double, 4>> agg;   // generated, selected, total length, max efficacy
                 for (const Cut& c : cuts) {
                     auto& a = agg[c.origin];

@@ -1065,6 +1065,7 @@ public:
                 min_score_factor_ = scored[upper].first / best_score_;
             }
             keep = num;
+            sel_trace_[0] += (long long)(scored.size() - keep);   // below the score threshold
             scored.resize(keep);
         } else {
             for (size_t k = 0; k < cuts.size(); ++k) scored.push_back({cuts[k].efficacy(x.data()), (int)k});
@@ -1079,12 +1080,16 @@ public:
         for (const auto& [eff, k] : scored) {
             if ((int)chosen.size() >= max_cuts) break;
             if (by_score ? cuts[k].efficacy(x.data()) < par_.min_efficacy : eff < par_.min_efficacy) {
+                ++sel_trace_[1];
                 if (by_score) continue;
                 break;
             }
             const Cut& c = cuts[k];
             Key key = make_key(c);
-            if (seen_.count(key)) continue;
+            if (seen_.count(key)) {
+                ++sel_trace_[2];
+                continue;
+            }
             double nc = 0.0;
             for (double a : c.coef) nc += a * a;
             nc = std::sqrt(nc);
@@ -1098,7 +1103,10 @@ public:
                 parallel = std::fabs(dot) > lim * norms[q];
             }
             for (int j : c.cols) dense_[j] = 0.0;
-            if (parallel) continue;
+            if (parallel) {
+                ++sel_trace_[3];
+                continue;
+            }
             seen_.insert(key);
             chosen.push_back(k);
             norms.push_back(nc);
@@ -1108,6 +1116,9 @@ public:
         if (chosen_out) *chosen_out = chosen;
         return out;
     }
+
+    // selection drops since the last call: below score, efficacy, seen, parallel
+    long long sel_trace_[4] = {0, 0, 0, 0};
 
 private:
     bool store_on_ = false;
