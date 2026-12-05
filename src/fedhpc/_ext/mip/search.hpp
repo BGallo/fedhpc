@@ -61,7 +61,7 @@ namespace fedmip {
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
+    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
     X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, symmetry)
 
 struct SearchOptions {
@@ -128,6 +128,7 @@ struct SearchOptions {
     bool tree_cut_adaptive = true;
     int tree_cut_max_depth = 10;
     long long tree_cut_max_rows = 1000;
+    bool cut_cap_root = true;   // ... counted beyond the cut rows the search starts with
     // the objective as a propagator row c'x <= cutoff (HiGHS's objective
     // propagation): every node domain gets the incumbent's deductions
     bool obj_propagation = true;
@@ -179,6 +180,7 @@ struct SearchStats {
     long long time_branches = 0;
     long long tree_cut_period = 0;   // the adaptive separation period at the end
     long long tree_cuts = 0, tree_cut_calls = 0;   // rows added in the tree, separation calls
+    long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
     double strong_seconds = 0.0;
     // phase -> (seconds, LP pivots)
@@ -344,6 +346,9 @@ public:
 
     SearchResult run(double root_obj, Callbacks cb) {
         lp0_ = lpp_->iterations(), lps0_ = lpp_->seconds();
+        // the cap counts rows beyond the root's: kasai's root left > 300 cut
+        // rows in the LP and the tree never separated (cut_cap_root)
+        cut_cap_ = opt_.tree_cut_max_rows + (opt_.cut_cap_root ? (long long)lpp_->cut_count() : 0LL);
         cb_ = std::move(cb);
         struct Reset {   // the callbacks hold Python objects: never past run()
             Callbacks& c;
@@ -429,7 +434,8 @@ private:
     // cut LPs took over 30 % of the search's time, and halves back towards
     // tree_cut_frequency when over half did
     long long cut_period_ = 1;
-    long long queue_nodes_ = 0;   // nodes taken from the queue (tree_cut_queue's period counts them)
+    long long queue_nodes_ = 0;
+    long long cut_cap_ = 0;       // tree_cut_max_rows over the root's cut rows (run())   // nodes taken from the queue (tree_cut_queue's period counts them)
     int cut_tries_ = 0, cut_gains_ = 0;
     long long cut_work_ = 0;
     void adapt_cut_period(bool gained) {
@@ -1053,6 +1059,7 @@ private:
                 node = std::move(heap.back());
                 heap.pop_back();
                 warm = false;
+                ++stats_.queue_nodes;
             }
             if (node.basis) --stored;
             bool dbg_path = false;
@@ -1290,7 +1297,7 @@ private:
             bool node_done = false;   // pruned, infeasible or integral by the cuts
             const double first_obj = lp_obj;
             const int sep_rounds = sep_queue ? std::max(1, opt_.tree_cut_rounds) : 1;
-            for (int sr = 0; sr < sep_rounds && separate_here && (long long)lp().cut_count() < opt_.tree_cut_max_rows; ++sr) {
+            for (int sr = 0; sr < sep_rounds && separate_here && (long long)lp().cut_count() < cut_cap_; ++sr) {
                 std::vector<LpRow> rows;
                 const long long ws0 = work_now();
                 {
@@ -1315,7 +1322,7 @@ private:
                     {
                         std::vector<LpRow> fresh = cb_.separate(x);
                         ++stats_.tree_cut_calls;
-                        const long long room = opt_.tree_cut_max_rows - (long long)lp().cut_count() - (long long)rows.size();
+                        const long long room = cut_cap_ - (long long)lp().cut_count() - (long long)rows.size();
                         if ((long long)fresh.size() > room) fresh.resize(std::max(0LL, room));
                         stats_.tree_cuts += (long long)fresh.size();
                         for (LpRow& r : fresh) rows.push_back(std::move(r));

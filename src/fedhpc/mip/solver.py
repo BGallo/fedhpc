@@ -272,6 +272,7 @@ class MipOptions:
     tree_cut_frequency: int = 0
     tree_cut_queue: bool = True           # HiGHS's node separation: every node from the queue, rounds while the bound rises (not on schedules)
     tree_cut_queue_sched: bool = False    # ... on detected schedule structure too (treeq2: Kramer -1)
+    cut_cap_root: bool = True             # the tree's cut-row cap counts beyond the root's cut rows (kasai never separated)
     tree_cut_queue_rows: int = 300        # ... at most this many cut rows in the node LPs (aged out at 10 slack solves)
     tree_cut_rounds: int = 10
     cut_age_pin: bool = True              # aged tree cuts tight in an open node's stored basis stay in the LP
