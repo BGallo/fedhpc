@@ -218,6 +218,62 @@ def run_one(solver, path, tl, gap, cpu) -> dict:
     return res
 
 
+def permuted(path: Path, k: int, rows: bool = True) -> Path:
+    """A copy of the model with its rows and columns shuffled (seed k), for
+    performance variability: MIPLIB's permutation runs. The same instance
+    under another order shows how much of a result is the path's luck.
+    Cached in results/mip_bench/mps/perm/ (ignored by git).
+    rows=False keeps the row order: the time-indexed detection reads runs
+    of consecutive capacity rows, so a row shuffle hides that structure
+    (TI_N100_M2_R4: no list scheduling, root LP 0.6 -> 11 s) and measures
+    the detection's order dependence rather than noise."""
+    out = OUT / "mps" / "perm" / f"{path.name.split('.')[0]}.{'p' if rows else 'c'}{k}.mps"
+    if out.exists():
+        return out
+    import highspy
+    import numpy as np
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.readModel(str(path))
+    lp = h.getLp()
+    n, m = lp.num_col_, lp.num_row_
+    rng = np.random.default_rng(k)
+    pc, pr = rng.permutation(n), (rng.permutation(m) if rows else np.arange(m))
+    rinv = np.empty(m, dtype=np.int64)
+    rinv[pr] = np.arange(m)
+    st = np.asarray(lp.a_matrix_.start_)
+    idx = np.asarray(lp.a_matrix_.index_)
+    val = np.asarray(lp.a_matrix_.value_)
+    q = highspy.HighsLp()
+    q.num_col_, q.num_row_ = n, m
+    q.sense_, q.offset_ = lp.sense_, lp.offset_
+    q.col_cost_ = np.asarray(lp.col_cost_)[pc]
+    q.col_lower_ = np.asarray(lp.col_lower_)[pc]
+    q.col_upper_ = np.asarray(lp.col_upper_)[pc]
+    q.row_lower_ = np.asarray(lp.row_lower_)[pr]
+    q.row_upper_ = np.asarray(lp.row_upper_)[pr]
+    integ = lp.integrality_   # a property: one copy, not one per column
+    if len(integ):
+        q.integrality_ = [integ[j] for j in pc]
+    starts, I, V = [0], [], []
+    for j in pc:
+        a, b = st[j], st[j + 1]
+        I.extend(rinv[idx[a:b]].tolist())
+        V.extend(val[a:b].tolist())
+        starts.append(len(I))
+    q.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+    q.a_matrix_.start_, q.a_matrix_.index_, q.a_matrix_.value_ = starts, I, V
+    q.a_matrix_.num_col_, q.a_matrix_.num_row_ = n, m
+    out.parent.mkdir(parents=True, exist_ok=True)
+    g = highspy.Highs()
+    g.setOptionValue("output_flag", False)
+    g.passModel(q)
+    tmp = out.with_suffix(".tmp.mps")
+    g.writeModel(str(tmp))
+    tmp.rename(out)
+    return out
+
+
 def run(args) -> None:
     out = OUT / f"{args.label}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -232,10 +288,13 @@ def run(args) -> None:
             if not path.exists():
                 print("missing", path, file=sys.stderr)
                 continue
-            for solver in args.solvers:
-                key = (path.name.split(".")[0], solver)
-                if key not in done:
-                    tasks.append((key, s, solver, path))
+            for k in range(args.permute + 1):
+                cols_only = args.permute_mode == "cols" or (args.permute_mode == "auto" and path.name[:3] in ("AF_", "TI_"))
+                name = path.name.split(".")[0] + ((f"#c{k}" if cols_only else f"#p{k}") if k else "")
+                for solver in args.solvers:
+                    key = (name, solver)
+                    if key not in done:
+                        tasks.append((key, s, solver, path if k == 0 else permuted(path, k, rows=not cols_only)))
     print(f"{len(tasks)} runs, {args.workers} at a time, {args.time_limit:g} s each", flush=True)
     from concurrent.futures import ThreadPoolExecutor
     cpus = CPUS[: args.workers]
@@ -314,6 +373,9 @@ def main() -> None:
     r.add_argument("--time-limit", type=float, default=60.0)
     r.add_argument("--gap", type=float, default=1e-4)
     r.add_argument("--workers", type=int, default=6)
+    r.add_argument("--permute", type=int, default=0, help="K extra runs per instance on row/column-permuted copies (seeds 1..K)")
+    r.add_argument("--permute-mode", choices=("auto", "both", "cols"), default="auto",
+                   help="what --permute shuffles: rows and columns, columns only, or auto (columns only on the Kramer AF_/TI_ models)")
     r.add_argument("--label", required=True)
     rp = sub.add_parser("report")
     rp.add_argument("--label", required=True)
