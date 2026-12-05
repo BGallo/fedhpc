@@ -64,7 +64,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -236,6 +236,15 @@ struct SolverOptions {
     // incumbent -> one) but AF_N100_M2_R0_1#c2's root LP then misses the
     // limit (bound 468704 -> 0): those roots sit at the limit under load. Off
     bool schedule_before_lp = false;
+    // cut_extend goes on past the budget also while the last round passed
+    // CutProgress (HiGHS's stall test: the LP point still moves or turns
+    // less fractional), not only while the bound rises 0.1 %/round.
+    // snp-02-004-104 under a cutoff: rounds 4-5 moved the point but not the
+    // bound, the loop stopped at 5.8038e8 where rounds 6-8 reach 5.8678e8.
+    // cem1 (cls70 + Kramer, 60 s + 2 permuted copies): MIPLIB 139 vs 141 of
+    // 210 (hypothyroid-k1 3/3 -> 1/3: the longer loop eats its time), pd gap
+    // 0.320 -> 0.293, snp 1.1e-2 -> 1.2e-4; Kramer 132 = 132. Off
+    bool cut_extend_moving = false;
     // a root restart once reduced-cost fixing has fixed this share of the
     // integer columns. HiGHS restarts at 2.5 % (evaluateRootNode); 0.3 before:
     // MIPLIB v35 objectives 28 better vs 16 worse at 0.025 (neos-860300 proven,
@@ -1684,16 +1693,23 @@ private:
             return true;
         };
         long long last_round = 0;
+        bool ctl_moving = false;   // the last round passed CutProgress (HiGHS's stall test)
         std::vector<double> y;
         std::vector<int> age;   // LP cut rows' ages (cut_age_limit)
         std::vector<Cut> aged;
         long long age_epochs = 0;
         for (int rnd = 0; rnd < (int)(ext * max_rounds); ++rnd) {
             const long long used = work() - w_cuts;
-            if (work_frac() > 0.5 || sep_deadline.over() || elapsed() > 0.9 * o.time_limit) break;
-            if ((used + last_round > budget || rnd >= max_rounds) &&
-                !(ext > 1.0 && progressing() && used + last_round <= (long long)(ext * (double)budget)))
+            const bool trace_stop = std::getenv("FEDMIP_CUT_ORIGINS") != nullptr;
+            if (work_frac() > 0.5 || sep_deadline.over() || elapsed() > 0.9 * o.time_limit) {
+                if (trace_stop) std::fprintf(stderr, "round %d: stop, work %.3f deadline %d\n", rnd + 1, work_frac(), (int)sep_deadline.over());
                 break;
+            }
+            if ((used + last_round > budget || rnd >= max_rounds) &&
+                !(ext > 1.0 && (progressing() || (o.cut_extend_moving && ctl_moving)) && used + last_round <= (long long)(ext * (double)budget))) {
+                if (trace_stop) std::fprintf(stderr, "round %d: stop, used %lld last %lld budget %lld\n", rnd + 1, used, last_round, budget);
+                break;
+            }
             poll();
             const long long w_round = work();
             lp.x(x);
@@ -1783,7 +1799,10 @@ private:
                 aged.swap(keep);
                 stats_.ints["cuts_readded"] += back;
             }
-            if (sel.empty()) break;
+            if (sel.empty()) {
+                if (std::getenv("FEDMIP_CUT_ORIGINS")) std::fprintf(stderr, "round %d: no cut selected of %zu\n", rnd + 1, cuts.size());
+                break;
+            }
             std::vector<LpRow> rows;
             for (const Cut& c : sel) rows.push_back({c.cols, c.coef, c.rhs, INFINITY, c.rank});
             // the LP before this round, to come back to if its re-solve fails
@@ -1919,6 +1938,7 @@ private:
             lp.x(x);
             std::string why;
             const bool progress = ctl.update(lp.objective(), x, why);
+            ctl_moving = progress;
             {
                 char buf[200];
                 std::snprintf(buf, sizeof buf, "cut round %d: %zu cuts, bound %.6g%s%s%s", rnd + 1, sel.size(),
