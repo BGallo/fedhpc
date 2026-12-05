@@ -133,6 +133,7 @@ py::dict stats(const Solver& S) {
     d["cleanups"] = s.cleanups, d["seconds"] = s.seconds;
     d["cleanup_dual_switches"] = s.cleanup_dual_switches;
     d["dual_shift_starts"] = s.dual_shift_starts;
+    d["network_crashes"] = s.network_crashes;
     d["row_pivots"] = s.row_pivots, d["col_pivots"] = s.col_pivots;
     d["sifts"] = s.sifts, d["admitted"] = s.admitted, d["evicted"] = s.evicted;
     d["dual_iterations"] = s.dual_iterations, d["dual_solves"] = s.dual_solves;

@@ -378,3 +378,56 @@ def test_scaling_off_unless_asked_or_wide(seed):
     lp.options.scale = 1
     lp.solve()
     assert lp.scaled()
+
+
+def arc_flow_lp(rng, nodes, k, extra_arcs, demands):
+    """A DAG flow LP like an arc-flow model: k units from node 0 to the last
+    node, inflow - outflow rows (equalities), a zero-cost chain i -> i+1 and
+    random forward arcs with costs, plus demand rows (>= 1) over arcs."""
+    arcs = [(i, i + 1, 0.0, float(k)) for i in range(nodes - 1)]
+    for _ in range(extra_arcs):
+        a, b = sorted(rng.sample(range(nodes), 2))
+        arcs.append((a, b, float(rng.randint(1, 50)), float(rng.choice([1, 2]))))
+    n = len(arcs)
+    m = nodes + demands
+    A = np.zeros((m, n))
+    for j, (a, b, _c, _u) in enumerate(arcs):
+        A[b, j], A[a, j] = 1.0, -1.0
+    lo, hi = np.zeros(m), np.zeros(m)
+    lo[0] = hi[0] = -k
+    lo[nodes - 1] = hi[nodes - 1] = k
+    for d in range(demands):
+        for j in rng.sample(range(nodes - 1, n), 3):
+            A[nodes + d, j] = 1.0
+        lo[nodes + d], hi[nodes + d] = 1.0, INF
+    c = np.array([a[2] for a in arcs])
+    ub = np.array([a[3] for a in arcs])
+    return A, lo, hi, c, ub
+
+
+def _solve_dense(A, lo, hi, c, lb, ub, **opts):
+    S = _fedlp.Solver.ranged(list(lo), list(hi))
+    for k, v in dict(threads=1, **opts).items():
+        setattr(S.options, k, v)
+    for j in range(A.shape[1]):
+        nz = np.nonzero(A[:, j])[0]
+        S.add_column(float(c[j]), float(lb[j]), float(ub[j]), list(map(int, nz)), list(A[nz, j]))
+    st = S.solve()
+    return st, S.objective, S.stats()
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_network_crash_same_optimum(seed):
+    """The shortest-path-tree crash (network LPs) starts the dual from a
+    dual-feasible tree basis: same optimum as the slack start, and it fires
+    on arc-flow-like LPs."""
+    rng = random.Random(9300 + seed)
+    k = rng.randint(1, 4)
+    A, lo, hi, c, ub = arc_flow_lp(rng, rng.randint(70, 120), k, rng.randint(150, 400), rng.randint(0, k))
+    lb = np.zeros(A.shape[1])
+    s0, o0, _ = _solve_dense(A, lo, hi, c, lb, ub, network_crash=False, scale=seed % 2)
+    s1, o1, st1 = _solve_dense(A, lo, hi, c, lb, ub, network_crash=True, scale=seed % 2)
+    assert s0 == s1
+    if s0 == OPT:
+        assert o1 == pytest.approx(o0, rel=1e-9, abs=1e-7)
+    assert st1["network_crashes"] == 1

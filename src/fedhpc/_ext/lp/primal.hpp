@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <queue>
 #include <functional>
 #include <array>
 #include <chrono>
@@ -268,6 +269,8 @@ struct Options {
     // seymour1 lost, nu25-pr12 gained), Kramer 44 -> 43 - the tree's short
     // warm solves (a base from the first 8 pivots) went on stale factors
     int dual_refactor_adaptive = 0;
+    // shortest-path-tree crash on network LPs (network_crash())
+    bool network_crash = true;
     int dual_refactor_min = 50, dual_refactor_interval_max = 2000;
     double dual_perturb_scale = 1e-6;
     // 0: perturbations dual_perturb_scale (1 + |c_j|) U[0.5, 1.5); 1: HiGHS's
@@ -324,6 +327,7 @@ struct Stats {
     long long refactors = 0, stability_refactors = 0, perturbations = 0, cleanups = 0, cleanup_dual_switches = 0, dual_shift_starts = 0;
     long long row_pivots = 0, col_pivots = 0;   // how pivot rows were computed
     long long sifts = 0, admitted = 0, evicted = 0;
+    long long network_crashes = 0;
     long long dual_iterations = 0, dual_solves = 0;
     long long majors = 0;   // multiple pricing's full re-pricings
     long long parallel_passes = 0;
@@ -664,6 +668,112 @@ private:
     // master's artificials and null columns) — usually a feasible start.
     // logicals_only: the slack basis (no hinted or singleton structurals),
     // the dual's start when the crash basis is not flippable to dual feasible
+    // Shortest-path-tree crash for network LPs. When most rows are
+    // equalities and most columns arcs (one positive and one negative entry
+    // over the equality rows, any others in inequality rows whose logicals
+    // stay basic), the arcs of a shortest-path tree from a root row (costs
+    // as lengths, label-correcting so scaled coefficients are fine) make a
+    // basis whose duals are potentials with every arc's reduced cost >= 0:
+    // dual feasible, the dual simplex only routes the demand. Kramer's
+    // AF_N100_M2_R9 root LP (10.1 k rows, 662 k arcs): 4252 -> 615 dual
+    // pivots (Gurobi 713), 3.1 -> 0.4 s. False (nothing changed) when the
+    // LP is not such a network or the basis is not dual feasible.
+    bool network_crash() {
+        const int m = M_.rows(), n = M_.cols();
+        int neq = 0;
+        for (int r = 0; r < m; ++r) neq += M_.sense(r) == 'E';
+        if (neq < 64 || 2 * neq < m) return false;
+        // arcs: v -> u (positive entry at u, negative at v)
+        std::vector<int> au, av, aj;
+        int nstruct = 0;
+        for (int j = m; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            ++nstruct;
+            const int* ix = M_.col_idx(j);
+            const double* v = M_.col_val(j);
+            int u = -1, w = -1, ne = 0;
+            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) {
+                if (M_.sense(ix[k]) != 'E') continue;
+                ++ne;
+                if (v[k] > 0) u = ix[k];
+                else if (v[k] < 0) w = ix[k];
+            }
+            if (ne != 2 || u < 0 || w < 0 || !(M_.obj(j) >= 0.0) || !std::isfinite(M_.lb(j))) continue;
+            au.push_back(u), av.push_back(w), aj.push_back(j);
+        }
+        if (2 * (long long)aj.size() < nstruct) return false;
+        const int na = (int)aj.size();
+        std::vector<int> start(m + 1, 0), arc(na);
+        for (int a = 0; a < na; ++a) ++start[av[a] + 1];
+        for (int r = 0; r < m; ++r) start[r + 1] += start[r];
+        {
+            std::vector<int> pos(start.begin(), start.end() - 1);
+            for (int a = 0; a < na; ++a) arc[pos[av[a]]++] = a;
+        }
+        // root: the equality row with a nonzero side reaching the most rows
+        std::vector<int> seen(m, -1), stack;
+        auto reach = [&](int r0, int tag) {
+            int cnt = 0;
+            stack.assign(1, r0), seen[r0] = tag;
+            while (!stack.empty()) {
+                const int x = stack.back();
+                stack.pop_back(), ++cnt;
+                for (int k = start[x]; k < start[x + 1]; ++k) {
+                    const int u = au[arc[k]];
+                    if (seen[u] != tag) seen[u] = tag, stack.push_back(u);
+                }
+            }
+            return cnt;
+        };
+        int root = -1, best = -1, tried = 0;
+        for (int r = 0; r < m && tried < 4; ++r) {
+            if (M_.sense(r) != 'E' || M_.rhs()[r] == 0.0) continue;
+            const int c = reach(r, r);
+            ++tried;
+            if (c > best) best = c, root = r;
+        }
+        if (root < 0) return false;
+        // every equality row the root does not reach roots its own tree
+        std::fill(seen.begin(), seen.end(), -1);
+        reach(root, 0);
+        std::vector<double> y(m, INFINITY);
+        std::vector<int> par(m, -1);
+        using QE = std::pair<double, int>;
+        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+        for (int r = 0; r < m; ++r)
+            if (M_.sense(r) == 'E' && (r == root || seen[r] != 0)) y[r] = 0.0, pq.push({0.0, r});
+        // label-correcting: y_u a_u + y_v a_v <= c_j for every arc (a_v < 0)
+        long long pops = 0;
+        const long long max_pops = 20LL * m + 4LL * na;
+        while (!pq.empty()) {
+            const auto [d, x] = pq.top();
+            pq.pop();
+            if (d > y[x]) continue;
+            if (++pops > max_pops) return false;
+            for (int k = start[x]; k < start[x + 1]; ++k) {
+                const int a = arc[k], j = aj[a], u = au[a];
+                const int* ix = M_.col_idx(j);
+                const double* v = M_.col_val(j);
+                double cu = 0.0, cv = 0.0;
+                for (int e = 0, nz = M_.col_nnz(j); e < nz; ++e)
+                    if (ix[e] == u) cu = v[e];
+                    else if (ix[e] == x) cv = v[e];
+                const double yu = (M_.obj(j) - y[x] * cv) / cu;
+                if (std::isinf(y[u]) ? yu < INFINITY : yu < y[u] - 1e-12 * (1.0 + std::fabs(y[u]))) y[u] = yu, par[u] = j, pq.push({yu, u});
+            }
+        }
+        for (int r = 0; r < m; ++r) {
+            head_[r] = r;
+            if (M_.sense(r) == 'E' && par[r] >= 0) head_[r] = par[r];
+        }
+        if (std::getenv("FEDLP_NETCRASH_TRACE")) {
+            int t = 0;
+            for (int r = 0; r < m; ++r) t += head_[r] != r;
+            std::fprintf(stderr, "netcrash neq %d arcs %d root %d best %d tree %d pops %lld\n", neq, na, root, best, t, pops);
+        }
+        return true;
+    }
+
     void crash(bool logicals_only = false) {
         dse_exact_ = false, dse_approx_ = false;
         const int m = M_.rows(), n = M_.cols();
@@ -674,6 +784,28 @@ private:
             pl_[j] = pu_[j] = 0.0;
         }
         head_.assign(m, -1);
+        if (!logicals_only && opt.network_crash && hint_.empty() && network_crash()) {
+            for (int i = 0; i < m; ++i) st_[head_[i]] = BASIC, pos_[head_[i]] = i;
+            for (int j = 0; j < n; ++j)
+                if (st_[j] != DEAD) admit(j);
+            perturbed_ = false;
+            make_factor();
+            basis_valid_ = refactor();
+            if (basis_valid_) {
+                compute_y(), compute_d();
+                long long bad = 0;
+                for (int j = 0; j < n; ++j)
+                    if (eligible(j) && !(std::isfinite(M_.lb(j)) && std::isfinite(M_.ub(j)))) ++bad;
+                if (bad == 0) { ++stats_.network_crashes; return; }
+            }
+            // not dual feasible (or singular): the default crash
+            for (int j = 0; j < n; ++j) {
+                if (st_[j] == DEAD) continue;
+                const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+                st_[j] = s, x_[j] = rest_value(j, s), pos_[j] = -1;
+            }
+            head_.assign(m, -1);
+        }
         for (int r = 0; r < m; ++r)
             if (M_.sense(r) != 'E') head_[r] = r;
         // hinted columns (e.g. a known feasible solution's) take an equality
