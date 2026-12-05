@@ -54,6 +54,8 @@ public:
     // false: the factor could not absorb the update (refactorise)
     virtual bool update(int r, const double* alpha) = 0;
     virtual const char* name() const = 0;
+    // the last factorisation's cost in work units (0: unknown)
+    virtual double factor_cost() const { return 0.0; }
     // nonzero positions of the last ftran(M, j, out), when the factor
     // tracks them (else null: the caller scans)
     virtual const std::vector<int>* last_nz() const { return nullptr; }
@@ -78,6 +80,7 @@ class CountingFactor final : public BasisFactor {
 public:
     CountingFactor(std::unique_ptr<BasisFactor> f, long long* work) : f_(std::move(f)), w_(work) {}
     void reset(int m) override { m_ = m, basis_nnz_ = m, f_->reset(m); }
+    double factor_cost() const override { return f_->factor_cost(); }
     bool factorize(const Model& M, std::vector<int>& head) override {
         long long nz = 0;
         for (int j : head) nz += M.col_nnz(j);

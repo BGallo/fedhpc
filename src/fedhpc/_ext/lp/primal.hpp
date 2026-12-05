@@ -258,6 +258,14 @@ struct Options {
     // lpfirst masters: 3.54 s at 100, 3.24 s at 200, 3.19 s at 400 with
     // FTRAN's R etas growing)
     int dual_refactor_interval = 200;
+    // the dual refactorises when the pivots' work above the first pivots'
+    // (the updates' growth) since the last factorisation passes that
+    // factorisation's cost (the classic balance), between
+    // dual_refactor_min and dual_refactor_interval_max pivots; 0: the fixed
+    // dual_refactor_interval. snp-02-004-104 (78 k rows): 400 refactors at
+    // 200 pivots, ~30 % of the dual; adaptive 61
+    int dual_refactor_adaptive = 1;
+    int dual_refactor_min = 50, dual_refactor_interval_max = 2000;
     double dual_perturb_scale = 1e-6;
     // 0: perturbations dual_perturb_scale (1 + |c_j|) U[0.5, 1.5); 1: HiGHS's
     // base from the largest cost (dual_phase); 2: HiGHS's HEkk::initialiseCost
@@ -515,6 +523,9 @@ private:
     bool cand_valid_ = false;
     bool perturbed_ = false;
     int since_refactor_ = 0;
+    long long rf_w_prev_ = 0;            // work at the last pivot (adaptive refactoring)
+    double rf_base_ = 0.0, rf_excess_ = 0.0;
+    int rf_base_n_ = 0;
     std::vector<int> taboo_;   // entering columns refused for leaving variable taboo_var_
     int taboo_var_ = -1;
     int degenerate_ = 0;        // degenerate pivots in a row, this solve
@@ -944,6 +955,7 @@ private:
         FEDLP_TIME(t_refactor);
         ++stats_.refactors;
         since_refactor_ = 0;
+        rf_base_ = 0.0, rf_excess_ = 0.0, rf_base_n_ = 0;
         // DSE weights belong to basic columns: carry them through the
         // factor's reordering of positions
         const int m = M_.rows();
@@ -2033,6 +2045,7 @@ private:
     }
 
     Status dual_phase_core() {
+        rf_w_prev_ = stats_.work;   // (adaptive refactoring: this phase's pivots only)
         const int m = M_.rows(), n = M_.cols();
         const bool ws = dual_ws();
         long long checked_at = -1;   // x_B confirmed afresh at this iteration count
@@ -2599,12 +2612,25 @@ private:
             for (int i : anz_) set_inf(i, infeas_of(i));
             set_inf(r, infeas_of(r));
             ++stats_.iterations, ++stats_.dual_iterations;
-            const int interval = fac_->name()[0] == 'l' ? opt.dual_refactor_interval : refactor_interval();
+            const bool lu = fac_->name()[0] == 'l';
+            const int interval = lu ? opt.dual_refactor_interval : refactor_interval();
             if (!stable || !ok) ++stats_.stability_refactors;
-            if (!stable || !ok || ++since_refactor_ >= interval) {
+            bool due;
+            ++since_refactor_;
+            if (lu && opt.dual_refactor_adaptive && fac_->factor_cost() > 0) {
+                const double w = (double)(stats_.work - rf_w_prev_);
+                if (rf_base_n_ < 8) rf_base_ += (w - rf_base_) / ++rf_base_n_;
+                else rf_excess_ += std::max(0.0, w - rf_base_);
+                due = since_refactor_ >= opt.dual_refactor_interval_max ||
+                      (since_refactor_ >= opt.dual_refactor_min && rf_excess_ > fac_->factor_cost());
+            } else {
+                due = since_refactor_ >= interval;
+            }
+            if (!stable || !ok || due) {
                 if (!refactor(!ws)) { stats_.dual_exit = 3; return Status::Numerical; }
                 all_infeas();   // x_B recomputed
             }
+            rf_w_prev_ = stats_.work;
             FEDLP_LAP(t_dfactor);
         }
     }

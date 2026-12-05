@@ -65,10 +65,22 @@ public:
     // kMkEarlyMax times in a row, bans it (splice1k1: 1111 refactorizations
     // in 3000 pivots against 19).
     bool factorize(const Model& M, std::vector<int>& head) override {
-        if (lu_auto_ && !mk_ban_ && ++nfac_ % kTrialEvery == 2) return factorize_trial(M, head);
-        if (lu_auto_ && mk_ban_) markowitz_ = false;
-        return factorize_(M, head);
+        const long long f0 = fops_;
+        bool ok;
+        if (lu_auto_ && !mk_ban_ && ++nfac_ % kTrialEvery == 2) ok = factorize_trial(M, head);
+        else {
+            if (lu_auto_ && mk_ban_) markowitz_ = false;
+            ok = factorize_(M, head);
+        }
+        // its cost, from sizes and operation counts (deterministic): the
+        // eliminations, the fill written and a few passes over the basis
+        long long nz = 0;
+        for (int j : head) nz += M.col_nnz(j);
+        last_cost_ = (double)(fops_ - f0) + (double)factor_fill() + 4.0 * (double)nz + (double)m_;
+        return ok;
     }
+    double factor_cost() const override { return last_cost_; }
+    double last_cost_ = 0.0;
     size_t factor_fill() const {
         size_t n = lidx_.size();
         for (auto& c : ucol_) n += c.size();
