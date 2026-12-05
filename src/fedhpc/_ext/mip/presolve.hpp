@@ -2091,6 +2091,21 @@ private:
                 continue;
             }
             const int i = sub.rows[pk.r];
+            // the lifted literals change the row's activity: its other side
+            // holds no longer. It goes when the bounds already imply it (a
+            // packing row's 0 <= x_1 + x_2), else the row is not lifted
+            // (physiciansched6-2's RENS sub-MIP: 0 <= x_1 + x_2 <= 1 lifted
+            // twice by 1 - x_j read 0 <= x_1 + x_2 - x_3 - x_4 <= -1)
+            {
+                double& other = pk.sgn > 0 ? row_lo_[i] : row_hi_[i];
+                if (std::isfinite(other)) {
+                    int npos = 0, nneg = 0;
+                    for (int l : pk.lits) (l & 1 ? nneg : npos) += 1;   // in sgn a x: +x_k / -x_k entries
+                    // sgn a x >= -nneg at its least; the other side reads sgn a x >= sgn other
+                    if (!(pk.sgn * other <= -nneg + 1e-9)) continue;
+                    other = pk.sgn > 0 ? -INFINITY : INFINITY;
+                }
+            }
             for (int l : ext) {
                 const int j = sub.cols[l >> 1];
                 if (l & 1) {

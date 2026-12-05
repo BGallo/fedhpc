@@ -496,6 +496,26 @@ def test_presolve_keeps_the_optimum(seed, full):
     assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
 
 
+def test_clique_merge_keeps_a_ranged_rows_other_side_valid():
+    """0 <= x1 + x2 <= 1 with x1 <= x3, x2 <= x3: clique merging lifts
+    1 - x3 into the packing row (x1 + x2 - x3 <= 0). Its lower side 0 no
+    longer holds for the lifted row and must go: kept, it cut off the
+    optimum x3 = 1, x1 = x2 = x4 = 0 (and two such lifts crossed the
+    sides, physiciansched6-2's RENS sub-MIP). x3 + x4 <= 1 keeps dual
+    fixing off x3."""
+    from test_mip_components import brute_opt
+    A = sp.csr_matrix(np.array([[1.0, 1.0, 0.0, 0.0], [1.0, 0.0, -1.0, 0.0], [0.0, 1.0, -1.0, 0.0],
+                                [0.0, 0.0, 1.0, 1.0]]))
+    P = MipProblem(A, np.array([0.0, -INF, -INF, -INF]), np.array([1.0, 0.0, 0.0, 1.0]), np.zeros(4), np.ones(4),
+                   np.array([1.0, 1.0, -1.0, -0.5]), np.ones(4, dtype=bool))
+    assert brute_opt(P) == pytest.approx(-1.0)
+    Q, post, st = _cpp_presolve(P, clique_merge=True)
+    assert st["clique_lifted"] > 0
+    assert Q is not None
+    got = brute_opt(Q) if Q.n else Q.offset
+    assert got == pytest.approx(-1.0)
+
+
 # ------------------------------------------------------------- path cuts
 class _C:
     """A (cols, coef, rhs, ...) tuple as the object _check_mixed_cuts reads."""
