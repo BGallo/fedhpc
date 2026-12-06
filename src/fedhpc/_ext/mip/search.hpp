@@ -52,7 +52,7 @@ namespace fedmip {
 // SearchOptions' fields, for option dictionaries: X(type, name)
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
-    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(int, sb_highs_reliability)                              \
+    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(int, sb_highs_reliability) X(bool, branch_hybrid)                              \
     X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(double, obj_step) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
@@ -75,6 +75,7 @@ struct SearchOptions {
     double sb_degeneracy = 0.0;        // no strong branching at a node LP this degenerate (HiGHS's 10; 0: off)
     bool sb_highs = false;             // HiGHS's reliability branching (budget, sliding reliability, every candidate)
     int sb_highs_reliability = 8;      // its observations a direction (mip_pscost_minreliable)
+    bool branch_hybrid = false;        // HiGHS's hybrid branching score (Pseudocosts::hybrid_score)
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
@@ -234,6 +235,7 @@ public:
     // the root's own LP, shared (C++ solves: no rebuild)
     TreeSearch(MipModel model, Propagator prop, std::shared_ptr<LpRelaxation> lp, SearchOptions opt)
         : P_(std::move(model)), prop_(std::move(prop)), lpp_(std::move(lp)), opt_(opt), pc_(P_.n, opt.reliability) {
+        pc_.set_hybrid(opt.branch_hybrid);
         if (prop_.cols() != P_.n) throw std::invalid_argument("propagator and model sizes differ");
         if (lpp_) lp0_ = lpp_->iterations();
         P_.locks(down_locks_, up_locks_);
@@ -548,6 +550,11 @@ private:
                 return false;
             }
             stack_.push_back({chain[k], lev});
+            // HiGHS's inference observation: the bound changes the
+            // branching's propagation made
+            if (k + 1 == chain.size() && node.branch_j >= 0 && pc_.hybrid())
+                pc_.add_inference(node.branch_j, node.branch_up,
+                                  (double)std::max<long long>(0, (long long)(prop_.level() - lev) - (long long)chain[k]->changes.size()));
         }
         prop_holds_node_ = true;
         if (sym_ && opt_.symmetry && tb_.jobs() == 0 && !symmetry_fixing(node, chain)) return false;
@@ -788,6 +795,10 @@ private:
             if (!trial.empty() && infeasible_with(trial)) D.swap(trial);
             else ++k;
         }
+        if (pc_.hybrid()) {
+            for (const BoundChange& b : D) pc_.add_conflict(b.j, b.up);
+            pc_.conflict_done();
+        }
         if ((int)D.size() > opt_.conflict_max_size) return;
         std::vector<std::pair<int, int>> key;
         for (const BoundChange& b : D) key.push_back({b.j, b.up ? 1 : 0});
@@ -878,6 +889,19 @@ private:
             if (trace) std::printf("proof kind %d: not violated, %zu cols, max %g b %g\n", kind, cols.size(), lmax, b);
             ++stats_.proofs_rejected;
             return;
+        }
+        if (pc_.hybrid()) {
+            // HiGHS's conflict scores from the proof's reason: the integer
+            // columns whose node bound tightening the violation needs (a
+            // lowered upper bound: the down side; a raised lower one: up)
+            bool any = false;
+            for (size_t k = 0; k < cols.size(); ++k) {
+                if (!inS[k] || must[k] || !P_.integer[cols[k]]) continue;
+                const int j = cols[k];
+                pc_.add_conflict(j, !(vals[k] > 0)), any = true;   // a > 0: its ub came down
+                (void)j;
+            }
+            if (any) pc_.conflict_done();
         }
         std::vector<int> sc;
         std::vector<double> sv;
@@ -1082,6 +1106,7 @@ private:
             }
             ++nodes;
             if (!activate(node)) {
+                if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 ++stats_.infeasible_nodes;
                 if (dbg_on && dbg_in(prop_.lb(), prop_.ub()))
                     std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) infeasible on activation\n", nodes, node.depth);
@@ -1163,6 +1188,7 @@ private:
             if (dbg_here && (st == LP_CUTOFF || st == LP_INFEASIBLE))
                 std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) LP status %d, cutoff %.9g\n", nodes, node.depth, st, cutoff());
             if (st == LP_CUTOFF) {
+                if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 if (opt_.dual_proofs >= 2) learn_proof(1);
                 lp().set_objective_limit(INFINITY);
                 ++stats_.pruned_nodes, ++stats_.lp_cutoffs;
@@ -1188,6 +1214,7 @@ private:
             lp().set_objective_limit(INFINITY);
             if (st == LP_INFEASIBLE) {
                 ++stats_.infeasible_nodes;
+                if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 if (opt_.dual_proofs >= 1) learn_proof(0);
                 continue;
             }
@@ -1225,6 +1252,7 @@ private:
             if (node.branch_j >= 0 && std::isfinite(node.parent_obj))
                 pc_.update(node.branch_j, node.branch_up, lp_obj - node.parent_obj, node.branch_change);
             if (obj >= cutoff()) {
+                if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 ++stats_.pruned_nodes;
                 continue;
             }
@@ -1424,10 +1452,11 @@ private:
             // HiGHS: no strong branching at a dual degenerate node LP (its
             // children's values tie; Kramer arc-flow nodes spent 40 % of
             // their pivots there where HiGHS spends none)
-            if (sb_ok && opt_.sb_degeneracy > 0) {
+            if ((sb_ok && opt_.sb_degeneracy > 0) || pc_.hybrid()) {
                 const double fac = lp().degeneracy();
                 ++stats_.degeneracy_checks;
-                if (fac >= opt_.sb_degeneracy) sb_ok = false, ++stats_.degenerate_nodes;
+                if (pc_.hybrid()) pc_.set_degeneracy(fac);
+                if (sb_ok && opt_.sb_degeneracy > 0 && fac >= opt_.sb_degeneracy) sb_ok = false, ++stats_.degenerate_nodes;
             }
             BranchDecision dec;
             if (opt_.sb_highs) {

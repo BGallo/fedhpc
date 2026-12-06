@@ -64,7 +64,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill) X(bool, restart_cap_rounds) X(bool, recut_continue) X(bool, branch_hybrid)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -202,6 +202,12 @@ struct SolverOptions {
     bool tree_tableau_cuts = false; // tableau cuts in the tree's separation too (HiGHS; A/B pool1: cls70 49 -> 47 solved)
     bool sb_highs = false;        // HiGHS's reliability branching scheme (search.hpp)
     int sb_highs_reliability = 8;
+    // HiGHS's hybrid branching score: pseudocosts, then conflict, cutoff and
+    // inference scores weighted by the node LP's degeneracy (branching.hpp).
+    // neos-2978193-inde (proof only, cutoff = optimum): 15.6 k -> 25-29 k
+    // nodes in 90 s; that instance's gap is node separation (HiGHS with
+    // tableau + path off at nodes stalls at our -2.391033). Off
+    bool branch_hybrid = false;
     double sb_degeneracy = 0.0;   // no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off - treeq2 neutral-negative)
     bool sub_work_stop = true;  // a sub-MIP's tree stops at its work limit (its budget), not only the wall clock
     // the dual's cost perturbation in every LP of a schedule (-1: lp_options').
@@ -318,6 +324,19 @@ struct SolverOptions {
     // with it 955025 -> 798938. mb4: 140 vs 141 of 210, primal gap 0.223 ->
     // 0.214, bound gap 0.121 -> 0.125. Off
     bool rins_fill = false;
+    // a restart's root cut loop runs at most as many rounds as its parent's
+    // (HiGHS: maxSepaRounds = min(maxSepaRounds, nseparounds) before
+    // performRestart). h80x6320d: the root's ~51 rounds, the restart's 145
+    // (0.2 s each) took 6344 -> 6350 in 28 s; HiGHS's ends at 5.8 s.
+    // mb5 (cls70 + 2 permuted copies, 60 s): 145 vs 144 of 210 (neos-911970
+    // 2/3 -> 3/3, nw04; nubu, pg#p2 lost), mean gap 0.1173 vs 0.1175. On
+    bool restart_cap_rounds = true;
+    // root_recut's cut loop continues the first loop's progress test (its
+    // reference bound and round count) and round cap instead of starting
+    // afresh. h80x6320d: the recut ran 145 rounds of +0.04 each (6344 ->
+    // 6350, 28 s), each "progress" against its own small total. mb5: 145 vs
+    // 144 of 210 (nw04#p2 won, none lost), mean gap 0.1172 vs 0.1175. On
+    bool recut_continue = true;
     int restart_cut_filter = 0;   // kr_v57: 1 27 vs 26 solved (noise); MIPLIB v40/v41 1 loses air05, ex9, n2seq36q; 2 weaker
     bool branch_implied = false;   // the tree branches on implied integers too
     // (internal) the original's last cut_rows_tail rows are a restart's cut
@@ -628,7 +647,9 @@ public:
                     record_lurking();
                     {
                         Timed t(*this, "root_cuts");
+                        recut_now_ = true;
                         root_obj = root_cuts(root_obj);
+                        recut_now_ = false;
                     }
                     collect_root_cut_rows();
                     root_basis_ = std::make_shared<const LpState>(lp_->state());
@@ -1072,6 +1093,10 @@ private:
         so.restart_depth = opt_.restart_depth + 1;
         so.cutoff = inc_obj_;
         so.cut_rows_tail = tail;
+        if (opt_.restart_cap_rounds && root_rounds_done_ > 0) {
+            so.cut_rounds = std::min(so.cut_rounds, root_rounds_done_);
+            so.cut_rounds_expensive = std::min(so.cut_rounds_expensive, root_rounds_done_);
+        }
         so.rens_retry = opt_.rens_retry && !sched_;
         so.sched_hint = opt_.sched_hint || (bool)sched_;
         if (tab_dense_off_) so.tableau_dense = 1;   // dense tableau rows found unproductive stay off
@@ -1644,6 +1669,10 @@ private:
         return false;
     }
 
+    int root_rounds_done_ = 0;
+    bool recut_now_ = false;
+    int first_loop_rounds_ = 0;
+    double first_loop_z0_ = 0.0;
     double root_cuts(double root_obj) {
         // the cut loop's warm re-solves under the tree's perturbation: the
         // root's mode 2 (HiGHS's initialiseCost) is for the cold root LP; on
@@ -1690,6 +1719,15 @@ private:
         std::vector<double> x;
         lp.x(x);
         CutProgress ctl(lp.objective(), x, P, o);
+        // root_recut's loop continues the first one (HiGHS has one loop):
+        // the progress test against the first LP's bound and the rounds so
+        // far, and only the rounds left over
+        int rounds_used = 0;
+        if (recut_now_ && o.recut_continue && first_loop_rounds_ > 0) {
+            ctl.z0 = std::min(ctl.z0, first_loop_z0_);
+            ctl.rounds = first_loop_rounds_;
+            rounds_used = first_loop_rounds_;
+        }
         const auto t_cuts = Clock::now();
         const long long w_cuts = work();
         impl_ = Implications(P.n);
@@ -1729,7 +1767,9 @@ private:
         std::vector<int> age;   // LP cut rows' ages (cut_age_limit)
         std::vector<Cut> aged;
         long long age_epochs = 0;
-        for (int rnd = 0; rnd < (int)(ext * max_rounds); ++rnd) {
+        for (int rnd = 0; rnd < (int)(ext * max_rounds) - rounds_used; ++rnd) {
+            root_rounds_done_ = rnd + 1 + rounds_used;
+            if (!recut_now_) first_loop_rounds_ = rnd + 1, first_loop_z0_ = ctl.z0;
             const long long used = work() - w_cuts;
             const bool trace_stop = std::getenv("FEDMIP_CUT_ORIGINS") != nullptr;
             if (work_frac() > 0.5 || sep_deadline.over() || elapsed() > 0.9 * o.time_limit) {
@@ -2248,7 +2288,7 @@ private:
         so.time_limit = o.time_limit, so.elapsed0 = elapsed(), so.node_limit = o.node_limit;
         so.work_limit = work_limit_, so.work_rate = o.work_rate, so.work_wall_factor = o.work_wall_factor;
         so.stop_at_work_limit = o.sub_mip && o.sub_work_stop;
-        so.sb_degeneracy = o.sb_degeneracy, so.sb_highs = o.sb_highs, so.sb_highs_reliability = o.sb_highs_reliability;
+        so.sb_degeneracy = o.sb_degeneracy, so.sb_highs = o.sb_highs, so.sb_highs_reliability = o.sb_highs_reliability, so.branch_hybrid = o.branch_hybrid;
         so.node_cold_cap = o.node_lp_cold ? std::max(5000LL, 3 * root_lp_pivots_) : 0;
         so.gap_rel = o.gap_rel, so.gap_abs = o.gap_abs, so.int_tol = o.int_tol, so.feas_tol = o.feas_tol;
         so.int_obj = int_obj_, so.obj_step = obj_step_, so.heuristics = o.heuristics, so.dive_frequency = o.dive_frequency;

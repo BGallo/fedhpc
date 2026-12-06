@@ -28,7 +28,54 @@ namespace fedmip {
 class Pseudocosts {
 public:
     Pseudocosts(int n, int reliability) : reliability_(reliability) {
-        for (int d = 0; d < 2; ++d) sum_[d].assign(n, 0.0), cnt_[d].assign(n, 0);
+        for (int d = 0; d < 2; ++d) {
+            sum_[d].assign(n, 0.0), cnt_[d].assign(n, 0);
+            inf_[d].assign(n, 0.0), ninf_[d].assign(n, 0), ncut_[d].assign(n, 0), conf_[d].assign(n, 0.0);
+        }
+    }
+    // HiGHS's hybrid score (HighsPseudocost::getScore): the cost score
+    // first, then 1e-2 conflict and 1e-4 cutoff + inference scores, each
+    // against its average and mapped by s / (1 + s); the cost part divided
+    // and the rest multiplied by the node LP's degeneracy factor. Where
+    // branchings leave the LP value unchanged (neos-2978193-inde: 64
+    // binaries over 20 k continuous columns) the cost scores all tie and the
+    // others choose
+    void set_hybrid(bool on) { hybrid_ = on; }
+    bool hybrid() const { return hybrid_; }
+    void set_degeneracy(double f) { degeneracy_ = std::max(1.0, f); }
+    void add_inference(int j, bool up, double n) {
+        const int d = up ? 1 : 0;
+        ++ninf_tot_, inf_tot_ += (n - inf_tot_) / (double)ninf_tot_;
+        ++ninf_[d][j], inf_[d][j] += (n - inf_[d][j]) / (double)ninf_[d][j];
+    }
+    void add_cutoff(int j, bool up) { ++ncut_[up ? 1 : 0][j], ++ncut_tot_; }
+    void add_conflict(int j, bool up) {
+        conf_[up ? 1 : 0][j] += conf_w_, conf_avg_ += conf_w_;
+    }
+    void conflict_done() {
+        conf_w_ *= 1.02;
+        if (conf_w_ > 1000.0) {
+            const double sc = 1.0 / conf_w_;
+            conf_w_ = 1.0, conf_avg_ *= sc;
+            for (int d = 0; d < 2; ++d)
+                for (double& c : conf_[d]) c *= sc;
+        }
+    }
+    // the hybrid score of costs (gain estimates) down / up
+    double hybrid_score(int j, double down, double up) const {
+        constexpr double t = 1e-6;
+        auto map = [](double v) { return 1.0 - 1.0 / (1.0 + v); };
+        const long long nobs = tot_cnt_[0] + tot_cnt_[1];
+        const double ctot = nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0;
+        const double cost = std::max(up, t) * std::max(down, t) / std::max(t, ctot * ctot);
+        const double inf = std::max(inf_[1][j], t) * std::max(inf_[0][j], t) / std::max(t, inf_tot_ * inf_tot_);
+        const double cu = ncut_[1][j] / std::max(1.0, (double)(ncut_[1][j] + cnt_[1][j]));
+        const double cd = ncut_[0][j] / std::max(1.0, (double)(ncut_[0][j] + cnt_[0][j]));
+        const double cavg = ncut_tot_ / std::max(1.0, (double)(ncut_tot_ + nobs));
+        const double cut = std::max(cu, t) * std::max(cd, t) / std::max(t, cavg * cavg);
+        const double favg = conf_avg_ / (conf_w_ * (double)std::max<size_t>(1, conf_[0].size()));
+        const double conf = std::max(conf_[1][j] / conf_w_, t) * std::max(conf_[0][j] / conf_w_, t) / std::max(t, favg * favg);
+        return map(cost) / degeneracy_ + degeneracy_ * (1e-2 * map(conf) + 1e-4 * (map(cut) + map(inf)));
     }
     void update(int j, bool up, double gain, double change) {
         if (!(change > 1e-9) || !std::isfinite(gain)) return;
@@ -40,6 +87,7 @@ public:
     double mean(int d) const { return tot_cnt_[d] > 0 ? tot_sum_[d] / tot_cnt_[d] : 1.0; }
     double value(int d, int j) const { return cnt_[d][j] > 0 ? sum_[d][j] / cnt_[d][j] : mean(d); }
     double score(int j, double f, double eps = 1e-6) const {
+        if (hybrid_) return hybrid_score(j, f * value(0, j), (1 - f) * value(1, j));
         return std::max(f * value(0, j), eps) * std::max((1 - f) * value(1, j), eps);
     }
     bool unreliable(int j) const { return std::min(cnt_[0][j], cnt_[1][j]) < reliability_; }
@@ -52,6 +100,12 @@ private:
     double tot_sum_[2] = {0.0, 0.0};
     long long tot_cnt_[2] = {0, 0};
     int reliability_;
+    bool hybrid_ = false;
+    double degeneracy_ = 1.0;
+    std::vector<double> inf_[2], conf_[2];
+    std::vector<long long> ninf_[2], ncut_[2];
+    double inf_tot_ = 0.0, conf_w_ = 1.0, conf_avg_ = 0.0;
+    long long ninf_tot_ = 0, ncut_tot_ = 0;
 };
 
 struct BranchDecision {
@@ -90,6 +144,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         dec.var = cands[order[0]], dec.value = x[dec.var];
         return dec;
     }
+    auto tested_mark = [](int) {};
     const LpState basis = lp.state();
     // children stop once their value provably passes the cutoff (LP_CUTOFF:
     // a proven bound, so the child is empty); the limit goes on every return
@@ -138,16 +193,28 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         if (std::isfinite(gains[1])) pc.update(j, true, gains[1], 1 - fj);
         bool dead[2];
         for (int d = 0; d < 2; ++d) dead[d] = cut[d] || (exact[d] && (!std::isfinite(gains[d]) || obj + gains[d] >= cutoff));
+        if (pc.hybrid())
+            for (int d = 0; d < 2; ++d)
+                if (dead[d]) pc.add_cutoff(j, d == 1);
         if (dead[0] || dead[1]) {
             dec.var = j, dec.value = v, dec.fix_down = dead[0], dec.fix_up = dead[1];
             return dec;
         }
-        const double s = std::max(gains[0], 1e-6) * std::max(gains[1], 1e-6);
+        const double s = pc.hybrid() ? pc.hybrid_score(j, gains[0], gains[1]) : std::max(gains[0], 1e-6) * std::max(gains[1], 1e-6);
+        if (pc.hybrid()) score[k] = s, tested_mark(k);
         if (s > best_s) {
             best_s = s, best_k = k, no_better = 0;
         } else if (++no_better >= lookahead) {
             break;
         }
+    }
+    if (pc.hybrid()) {
+        // HiGHS: the strong-branched candidates' scores from their gains, the
+        // others' from their pseudocosts, one comparison over all
+        int b = order[0];
+        for (int k = 0; k < nc; ++k)
+            if (score[k] > score[b]) b = k;
+        best_k = b;
     }
     dec.var = cands[best_k], dec.value = x[dec.var];
     return dec;

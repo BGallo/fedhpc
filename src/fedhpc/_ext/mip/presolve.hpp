@@ -110,7 +110,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -151,6 +151,10 @@ struct PresolveOptions {
     // clique merging; ns1116954: 5875 rows dropped, FJ finds the zero-cost point)
     bool clique_merge = true;
     double clique_seconds = 2.0;        // its time (ns1760995, 506k rows: unbounded before)
+    // lifted entries at most this share of the nonzeros (< 0: no limit).
+    // puriri at 0.1: 100 k -> 69 k nonzeros, root LP 8.6 -> 2.8 s; mb5 144 =
+    // 144 of 210, ns1116954 lost on 2 of 3 copies (it needs the lifting). Off
+    double clique_lift_share = -1.0;
     // binaries dominated by another (covering rows): fixed to 0 (fast0507,
     // set covering: 36.7 k of 63 k columns; HiGHS keeps 26.1 k, Gurobi 22.7 k)
     bool dominated_cols = true;
@@ -2105,6 +2109,12 @@ private:
                 }
                 continue;
             }
+            // the nonzero budget: lifting stops growing the rows past
+            // clique_lift_share of the model's nonzeros (neos-3216931-puriri:
+            // probing's 1 M implication edges lifted 35.6 k entries into
+            // 62 k, root LP 1.5 -> 8.6 s for a 0.1 % stronger bound; HiGHS's
+            // model 65 k). Equations still fix, subsumption still drops
+            if (o_.clique_lift_share >= 0.0 && (double)(lifted + (long long)ext.size()) > o_.clique_lift_share * (double)sub.col.size()) continue;
             const int i = sub.rows[pk.r];
             // the lifted literals change the row's activity: its other side
             // holds no longer. It goes when the bounds already imply it (a

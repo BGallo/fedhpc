@@ -74,6 +74,7 @@ class MipOptions:
     tree_tableau_cuts: bool = False       # tableau cuts in the tree's separation too (HiGHS; A/B pool1: cls70 49 -> 47 solved, Kramer =)
     sb_highs: bool = False                # HiGHS's reliability branching: 8 observations, sliding budget, every unreliable candidate
     sb_highs_reliability: int = 8
+    branch_hybrid: bool = False         # HiGHS's hybrid branching score (pseudocost, conflict, cutoff, inference; degeneracy-weighted)
     sb_degeneracy: float = 0.0            # no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off, treeq2 neutral-negative)
     sub_work_stop: bool = True            # a sub-MIP's (RENS, RINS) tree stops at its work budget, not only the wall clock
     node_lp_cold: bool = True             # a warm node LP past 3x the cold root LP's pivots goes on cold (as cut re-solves)
@@ -226,6 +227,8 @@ class MipOptions:
     restart_keep_cuts_general: bool = False  # restart_keep_cuts off schedules too (mb4: on schedules only, 143 vs 141)
     objective_step: bool = False          # integral objectives round to their step (gcd of the costs, HiGHS objintscale), not 1
     rins_fill: bool = False               # RINS with too little LP/incumbent agreement fixes LP roundings (propagated) up to half the integers
+    restart_cap_rounds: bool = True    # a restart's root cut loop at most its parent's rounds (HiGHS; mb5 145 vs 144)
+    recut_continue: bool = True    # root_recut's loop continues the first loop's progress test and round cap (mb5 145 vs 144)
     gomory_min_frac: float = 0.01         # least fractionality of a Gomory row (HiGHS's 1e-3 lost MIPLIB v24)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s
     # against 56 s, mik-250-20-75-4 gap 1.1e-3 against 6.0e-3, but gen-ip002,
