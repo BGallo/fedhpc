@@ -206,8 +206,10 @@ struct SolverOptions {
     // inference scores weighted by the node LP's degeneracy (branching.hpp).
     // neos-2978193-inde (proof only, cutoff = optimum): 15.6 k -> 25-29 k
     // nodes in 90 s; that instance's gap is node separation (HiGHS with
-    // tableau + path off at nodes stalls at our -2.391033). Off
-    bool branch_hybrid = false;
+    // tableau + path off at nodes stalls at our -2.391033). mb6: 145 vs 144
+    // of 210 (ns1208400 2 copies won, mik 2 lost), mean gap 0.1100 vs
+    // 0.1172. On
+    bool branch_hybrid = true;
     double sb_degeneracy = 0.0;   // no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off - treeq2 neutral-negative)
     bool sub_work_stop = true;  // a sub-MIP's tree stops at its work limit (its budget), not only the wall clock
     // the dual's cost perturbation in every LP of a schedule (-1: lp_options').

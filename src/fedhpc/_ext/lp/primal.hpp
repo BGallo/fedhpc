@@ -302,7 +302,8 @@ struct Options {
     // touches (HiGHS's hyper-sparse CHUZR) once at least hyper_chuzr_min
     // rows are violated; hyper_chuzr_set rows per full scan
     // Instructions on the same path +1..4 %; snp 139 -> 107 G, splice1k1
-    // 272 -> 80 G, neos-1354092 solved (base timed out)
+    // 272 -> 80 G, neos-1354092 solved (base timed out). mb6: 144 = 144,
+    // shifted geomean 11.14 vs 10.82 s. Off
     bool hyper_chuzr = false;
     int hyper_chuzr_min = 1000;
     int hyper_chuzr_set = 64;
@@ -348,8 +349,9 @@ struct Options {
     // with the problem, not the size. Off
     bool dual_refactor_by_size = false;
     // the slack restart still dual infeasible: the dual on mode-2 shifted
-    // costs before the primal (see solve_impl)
-    bool dual_shift_after_slack = false;
+    // costs before the primal (see solve_impl). mb6 (cls70 + 2 permuted
+    // copies, 60 s): 145 vs 144 of 210, none lost. On
+    bool dual_shift_after_slack = true;
     // sparse L / L' solves in depth-first topological order, not a heap of
     // eta indices. Instructions -3..-12 % on most LPs (snp 139 -> 123 G),
     // but the DFS walks every structurally reached eta where the heap
