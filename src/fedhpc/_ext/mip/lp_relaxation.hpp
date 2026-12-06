@@ -238,6 +238,7 @@ public:
         ++solves_;
         iterations_ += S_.stats().iterations;
         work_ += S_.stats().work, add_work(S_.stats().work);
+        dse_inits_ += S_.stats().dse_inits;
         dual_iterations_ += S_.stats().dual_iterations;
         uncertified_ += S_.stats().uncertified_infeasible;
         phase1_ += S_.stats().phase1_iterations;
@@ -267,6 +268,8 @@ public:
     long long restores_updated() const { return restores_updated_; }
     long long restore_failures() const { return restore_failures_; }   // bases fedlp could not take (crashed)
     long long restores_refactored() const { return restores_refactored_; }
+    long long dse_inits() const { return dse_inits_; }
+    long long dse_ensured() const { return dse_ensured_; }
     double seconds() const { return seconds_; }
     long long solves() const { return solves_; }
     long long rebuilds() const { return rebuilds_; }
@@ -411,6 +414,15 @@ public:
     }
 
     const std::vector<long long>& cut_ids() const { return *cut_ids_; }
+    // (its BTRANs metered like a solve's: fedlp counts them in its stats)
+    bool ensure_dual_weights() {
+        const long long w0 = S_.stats().work, e0 = S_.stats().dse_ensured;
+        const bool ok = S_.ensure_dual_weights();
+        const long long w = S_.stats().work - w0;
+        work_ += w, add_work(w);
+        dse_ensured_ += S_.stats().dse_ensured - e0;
+        return ok;
+    }
     LpState state() const {
         LpState s;
         s.cut_ids = cut_ids_;
@@ -735,6 +747,7 @@ private:
     std::vector<int> ids_;
     std::vector<double> vals_;
     long long iterations_ = 0, solves_ = 0, rebuilds_ = 0, work_ = 0;
+    long long dse_inits_ = 0, dse_ensured_ = 0;
     long long restores_updated_ = 0, restores_refactored_ = 0, restore_failures_ = 0;
     long long dual_iterations_ = 0, cleanups_ = 0, uncertified_ = 0, phase1_ = 0, dual_gaveup_ = 0;
     int barrier_status_ = -1, barrier_iterations_ = 0;

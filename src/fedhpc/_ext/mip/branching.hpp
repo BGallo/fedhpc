@@ -41,6 +41,8 @@ public:
     // binaries over 20 k continuous columns) the cost scores all tie and the
     // others choose
     void set_hybrid(bool on) { hybrid_ = on; }
+    void set_sb_weights(bool on) { sb_weights_ = on; }
+    bool sb_weights() const { return sb_weights_; }
     bool hybrid() const { return hybrid_; }
     void set_degeneracy(double f) { degeneracy_ = std::max(1.0, f); }
     void add_inference(int j, bool up, double n) {
@@ -101,6 +103,7 @@ private:
     long long tot_cnt_[2] = {0, 0};
     int reliability_;
     bool hybrid_ = false;
+    bool sb_weights_ = false;
     double degeneracy_ = 1.0;
     std::vector<double> inf_[2], conf_[2];
     std::vector<long long> ninf_[2], ncut_[2];
@@ -145,6 +148,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         return dec;
     }
     auto tested_mark = [](int) {};
+    if (pc.sb_weights()) lp.ensure_dual_weights();
     const LpState basis = lp.state();
     // children stop once their value provably passes the cutoff (LP_CUTOFF:
     // a proven bound, so the child is empty); the limit goes on every return

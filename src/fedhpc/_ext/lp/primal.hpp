@@ -359,6 +359,13 @@ struct Options {
     // put dano3_3 on a path with 426 stability refactors (45 heap): 222 ->
     // 446 G. Off
     bool lu_l_dfs = false;
+    // DSE weights go stale instead of void: after primal pivots (a
+    // cleanup) and after a warm start onto another basis (weights carried
+    // by column, new basic columns at 1), the next dual phase starts from
+    // them (dse_approx_) instead of an exact initialisation, a BTRAN per
+    // row. HiGHS keeps its weights across both. supportcase42's RENS
+    // sub-MIP spent 53 % of its time in those initialisations
+    bool dse_keep_stale = false;
     // shortest-path-tree crash on network LPs (network_crash())
     bool network_crash = true;
     int dual_refactor_min = 50, dual_refactor_interval_max = 2000;
@@ -429,6 +436,8 @@ struct Stats {
     // 4 noise pivots only
     int dual_exit = 0;
     long long dse_resets = 0;
+    long long dse_inits = 0;     // exact DSE initialisations at a dual solve's start
+    long long dse_ensured = 0;   // ensure_dual_weights computations
     long long hyper_chuzr = 0, hyper_rebuilds = 0;   // hyper-sparse CHUZR choices, full scans among them
     long long dual_stall_switches = 0;   // dual phases restarted under dual_stall_mode
     long long taboo_pivots = 0;   // entering columns refused after a noise pivot on a fresh factor
@@ -585,6 +594,7 @@ private:
     // at 1e12 / 1e100 took its recording from 43 k pivots to 113 k / 73 k.
     static constexpr double kDseMin = 1e-6, kDseMax = 1e300;
     std::vector<double> wcol_;        // the weights by column, across a refactorisation
+    std::vector<double> wstale_;      // dse_keep_stale: the old basis's weights by column across a warm start
     bool dse_exact_ = false;          // dse_ = ||e_i' B^-1||^2, kept by dual pivots only
     // unit weights set for this basis because exact ones would cost O(m^2)
     // (above dse_exact_max_rows), updated by dual pivots since: without the
@@ -1074,7 +1084,15 @@ public:
         if (warm_by_updates(want)) {
             dse_exact_ = exact && stats_.warm_update_pivots == pivots_before_;
             dse_approx_ = approx && stats_.warm_update_pivots == pivots_before_;
+            if (opt.dse_keep_stale && (exact || approx) && !dse_exact_ && (int)dse_.size() == m) dse_approx_ = true;
             return true;
+        }
+        // stale weights by column for the new basis (dse_keep_stale)
+        const bool carry = opt.dse_keep_stale && (exact || approx) && (int)dse_.size() == m && (int)head_.size() == m;
+        if (carry) {
+            if ((int)wstale_.size() < n) wstale_.resize(n);
+            std::fill(wstale_.begin(), wstale_.begin() + n, 0.0);
+            for (int i = 0; i < m; ++i) wstale_[head_[i]] = dse_[i];
         }
         head_.clear();
         for (int j = 0; j < n; ++j) {
@@ -1104,6 +1122,14 @@ public:
             crash();
             return false;
         }
+        if (carry && (int)dse_.size() == m && !dse_exact_) {
+            for (int i = 0; i < m; ++i) {
+                const double w = wstale_[head_[i]];
+                dse_[i] = w > 0.0 ? w : 1.0;
+            }
+            hyp_valid_ = false;
+            dse_approx_ = true;
+        }
         return true;
     }
     bool has_basis() const { return basis_valid_; }
@@ -1118,6 +1144,20 @@ public:
         std::vector<double> w(M_.cols(), 0.0);
         for (int i = 0; i < m; ++i) w[head_[i]] = dse_[i];
         return w;
+    }
+    // Exact DSE weights for the current basis when it has none (a primal
+    // pivot, a restore without saved weights): branch and bound calls this
+    // before strong branching, so the parent's saved state carries them to
+    // every child (HiGHS freezes the basis with its dual edge weights);
+    // otherwise each child's dual solve computes them again, a BTRAN per row
+    // (supportcase42's RENS sub-MIP: 60 % of its time)
+    bool ensure_dual_weights() {
+        if (!basis_valid_ || dse_exact_ || opt.dual_pricing != 1 || !opt.dse_exact) return dse_exact_;
+        if (M_.rows() > opt.dse_exact_max_rows) return false;
+        ++stats_.dse_ensured;
+        dse_exact_ = exact_dse_weights();
+        dse_approx_ = !dse_exact_;
+        return dse_exact_;
     }
     // weights saved by dual_weights() for this same basis; false (nothing
     // changes) when the sizes differ or a basic variable has none
@@ -1938,7 +1978,9 @@ private:
     // through the row-wise pivot row (phase 2); otherwise they are
     // recomputed later (phase 1). Returns false on numerical failure.
     bool pivot(int q, int r, double dir, double theta, bool maintain, bool to_upper) {
-        dse_exact_ = false, dse_approx_ = false;   // a basis change the DSE weights do not follow
+        // a basis change the DSE weights do not follow (stale, kept: dse_keep_stale)
+        if (opt.dse_keep_stale && (dse_exact_ || dse_approx_) && (int)dse_.size() == M_.rows()) dse_exact_ = false, dse_approx_ = true;
+        else dse_exact_ = false, dse_approx_ = false;
         const bool partial = maintain && partial_;
         const bool multi = maintain && multi_;
         const int m = M_.rows();
@@ -2868,6 +2910,7 @@ private:
                 dse_.assign(m, 1.0);
                 if (opt.dse_exact) {
                     FEDLP_TIME(t_dseinit);
+                    ++stats_.dse_inits;
                     dse_exact_ = exact_dse_weights();
                     dse_approx_ = !dse_exact_;
                 } else {

@@ -52,7 +52,7 @@ namespace fedmip {
 // SearchOptions' fields, for option dictionaries: X(type, name)
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
-    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(int, sb_highs_reliability) X(bool, branch_hybrid)                              \
+    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(bool, sb_dual_weights) X(int, sb_highs_reliability) X(bool, branch_hybrid)                              \
     X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(double, obj_step) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
@@ -76,6 +76,7 @@ struct SearchOptions {
     bool sb_highs = false;             // HiGHS's reliability branching (budget, sliding reliability, every candidate)
     int sb_highs_reliability = 8;      // its observations a direction (mip_pscost_minreliable)
     bool branch_hybrid = false;        // HiGHS's hybrid branching score (Pseudocosts::hybrid_score)
+    bool sb_dual_weights = false;      // exact DSE weights at the parent before strong branching (LpRelaxation::ensure_dual_weights)
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
@@ -236,6 +237,7 @@ public:
     TreeSearch(MipModel model, Propagator prop, std::shared_ptr<LpRelaxation> lp, SearchOptions opt)
         : P_(std::move(model)), prop_(std::move(prop)), lpp_(std::move(lp)), opt_(opt), pc_(P_.n, opt.reliability) {
         pc_.set_hybrid(opt.branch_hybrid);
+        pc_.set_sb_weights(opt.sb_dual_weights);
         if (prop_.cols() != P_.n) throw std::invalid_argument("propagator and model sizes differ");
         if (lpp_) lp0_ = lpp_->iterations();
         P_.locks(down_locks_, up_locks_);
