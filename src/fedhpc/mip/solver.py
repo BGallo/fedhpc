@@ -232,8 +232,11 @@ class MipOptions:
     gomory_min_frac: float = 0.01         # least fractionality of a Gomory row (HiGHS's 1e-3 lost MIPLIB v24)
     # reduced-cost fixing from every node LP for its subtree. Off: mixed A/B (general_v9, k50_v14): mas76 optimal in 36 s
     # against 56 s, mik-250-20-75-4 gap 1.1e-3 against 6.0e-3, but gen-ip002,
-    # gen-ip054 and mas74 end with larger gaps; Kramer N = 50 neutral
-    node_rc_fixing: bool = False
+    # gen-ip054 and mas74 end with larger gaps; Kramer N = 50 neutral.
+    # mb8 (cls70 + 2 permuted copies, 60 s, with branch_hybrid): 151 vs 146
+    # of 210, none lost (mik-250-20-75-4 3 copies, beasleyC3, nu25-pr12#p2
+    # won), shifted geomean 10.44 vs 10.62 s. On
+    node_rc_fixing: bool = True
     # Root restart: when reduced-cost fixing (with the root's propagation)
     # has fixed at least restart_min_fixed of the integer columns, the
     # problem restricted to the root domain is presolved again (the fixed

@@ -175,7 +175,7 @@ struct SolverOptions {
     int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
     bool verbose = true;
     double log_interval = 5.0;
-    bool sub_mip = false, rc_fixing = true, node_rc_fixing = false, restart = true;
+    bool sub_mip = false, rc_fixing = true, node_rc_fixing = true, restart = true;  // node_rc_fixing: mb8 151 vs 146
     bool lurking_bounds = true;   // reduced-cost fixing from every root LP (record_lurking)
     // node LPs stop once their value provably passes the cutoff (fedlp's
     // objective_limit, HiGHS's objective bound) instead of solving to optimality
