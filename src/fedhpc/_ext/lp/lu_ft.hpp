@@ -257,6 +257,7 @@ public:
     double mk_utol_ = 0.01;  // and >= mk_utol_ x the column's largest U entry
     std::vector<double> mk_umax_;
     void set_markowitz(bool on) { markowitz_ = on; }
+    void set_l_dfs(bool on) { l_dfs_ = on; }
     void set_dense(double d) { mk_dense_ = d; }
     void set_lu_auto(bool on) { lu_auto_ = on; }
     struct Buckets {   // items 0..n-1 in doubly linked lists by count
@@ -944,6 +945,10 @@ public:
     // order, a pivot row's value is final (its contributors are rows
     // pivoted later), and it is pushed into the etas it is an entry of
     void apply_Lt_sparse(double* z) {
+        if (l_dfs_) {
+            apply_Lt_dfs(z);
+            return;
+        }
         std::vector<int>& heap = lheap_;   // a max-heap of eta indices
         heap.clear();
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
@@ -1132,6 +1137,101 @@ private:
     std::vector<std::pair<int, int>> stk_;
     std::vector<char> mark_;
     mutable std::vector<int> lheap_;
+    // the sparse L solves in a depth-first topological order (reverse
+    // postorder over the etas they reach; Gilbert & Peierls, as reach()
+    // does for U) instead of a heap of eta indices: no log factor, no heap
+    // operations (snp-02-004-104's root LP: heaps 11 % of the dual)
+    bool l_dfs_ = false;
+    mutable std::vector<char> ldmark_;
+    mutable std::vector<std::pair<int, int>> ldstk_;
+    mutable std::vector<int> ldtopo_;
+    // L: eta k -> the etas of the rows it writes that pivot after it
+    void apply_L_dfs(double* v, std::vector<int>& nz, std::vector<char>& seen) const {
+        if (ldmark_.size() < lpiv_.size()) ldmark_.assign(lpiv_.size(), 0);
+        std::vector<int>& topo = ldtopo_;
+        topo.clear();
+        const size_t n0 = nz.size();
+        for (size_t t = 0; t < n0; ++t) {
+            const int s0 = eta_of_row_[nz[t]];
+            if (s0 < 0 || ldmark_[s0]) continue;
+            ldmark_[s0] = 1;
+            ldstk_.push_back({s0, lstart_[s0]});
+            while (!ldstk_.empty()) {
+                const int k = ldstk_.back().first;
+                int& e = ldstk_.back().second;
+                int nxt = -1;
+                for (const int f = lstart_[k + 1]; e < f;) {
+                    const int k2 = eta_of_row_[lidx_[e++]];
+                    if (k2 > k && !ldmark_[k2]) {
+                        nxt = k2;
+                        break;
+                    }
+                }
+                if (nxt >= 0) {
+                    ldmark_[nxt] = 1;
+                    ldstk_.push_back({nxt, lstart_[nxt]});
+                } else {
+                    topo.push_back(k);
+                    ldstk_.pop_back();
+                }
+            }
+        }
+        for (int t = (int)topo.size() - 1; t >= 0; --t) {
+            const int k = topo[t];
+            ldmark_[k] = 0;
+            const double vp = v[lpiv_[k]];
+            if (vp == 0.0) continue;
+            fops_ += lstart_[k + 1] - lstart_[k];
+            for (int e = lstart_[k], f = lstart_[k + 1]; e < f; ++e) {
+                const int i = lidx_[e];
+                v[i] -= lval_[e] * vp;
+                if (!seen[i]) seen[i] = 1, nz.push_back(i);
+            }
+        }
+        fops_ += 4 * (long long)topo.size();
+    }
+    // L': eta k (row p = lpiv_[k] final) -> the etas its row p is an entry of
+    void apply_Lt_dfs(double* z) {
+        if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
+        if (ldmark_.size() < lpiv_.size()) ldmark_.assign(lpiv_.size(), 0);
+        std::vector<int>& topo = ldtopo_;
+        topo.clear();
+        const size_t n0 = nzb_.size();
+        for (size_t t = 0; t < n0; ++t) {
+            const int s0 = eta_of_row_[nzb_[t]];
+            if (s0 < 0 || ldmark_[s0]) continue;
+            ldmark_[s0] = 1;
+            ldstk_.push_back({s0, lrstart_[lpiv_[s0]]});
+            while (!ldstk_.empty()) {
+                const int k = ldstk_.back().first;
+                int& e = ldstk_.back().second;
+                int nxt = -1;
+                for (const int f = lrstart_[lpiv_[k] + 1]; e < f;) {
+                    const int k2 = lrk_[e++];
+                    if (!ldmark_[k2]) {
+                        nxt = k2;
+                        break;
+                    }
+                }
+                if (nxt >= 0) {
+                    ldmark_[nxt] = 1;
+                    ldstk_.push_back({nxt, lrstart_[lpiv_[nxt]]});
+                } else {
+                    topo.push_back(k);
+                    ldstk_.pop_back();
+                }
+            }
+        }
+        for (int t = (int)topo.size() - 1; t >= 0; --t) {
+            const int k = topo[t];
+            ldmark_[k] = 0;
+            const int p = lpiv_[k];
+            const double zp = z[p];
+            if (!seenf_[p]) seenf_[p] = 1, nzb_.push_back(p);
+            if (zp == 0.0) continue;
+            for (int e = lrstart_[p], f = lrstart_[p + 1]; e < f; ++e) z[lpiv_[lrk_[e]]] -= lrval_[e] * zp;
+        }
+    }
     std::vector<std::pair<int, int>> singular_;   // (basis position, free row) of the last failed factorize
     std::vector<int> wnz_;
     bool inplace_valid_ = false, row_valid_ = false, startb_given_ = false;
@@ -1158,6 +1258,10 @@ private:
     // etas of the touched pivot rows, in eta order (a fill row is always
     // pivoted later than the eta that fills it, so a min-heap keeps order).
     void apply_L_sparse(double* v, std::vector<int>& nz, std::vector<char>& seen) const {
+        if (l_dfs_) {
+            apply_L_dfs(v, nz, seen);
+            return;
+        }
         // a min-heap of eta indices in a reused buffer (no allocation)
         std::vector<int>& heap = lheap_;
         heap.clear();

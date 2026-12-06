@@ -298,6 +298,14 @@ struct Options {
     // Gurobi-only before, solved), root LP AF_N100_M2_R0_1 35.8 -> 12.0 s
     bool crossover_push = true;
     bool crossover_push_dual = false;
+    // the dual's row choice from a candidate set kept by the rows each pivot
+    // touches (HiGHS's hyper-sparse CHUZR) once at least hyper_chuzr_min
+    // rows are violated; hyper_chuzr_set rows per full scan
+    // Instructions on the same path +1..4 %; snp 139 -> 107 G, splice1k1
+    // 272 -> 80 G, neos-1354092 solved (base timed out)
+    bool hyper_chuzr = false;
+    int hyper_chuzr_min = 1000;
+    int hyper_chuzr_set = 64;
     bool crossover_flip = false;  // Solver::barrier uses force_flip_start after restoring the face's bounds (AF_N100_M2_R0: 363 k pivots vs 45 k without)
     int flip_min_rows() const { return dual_flip_min_rows < 0 ? 3000 : dual_flip_min_rows; }
     // the dual ratio test passes breakpoints of boxed columns by flipping them
@@ -333,6 +341,22 @@ struct Options {
     // seymour1 lost, nu25-pr12 gained), Kramer 44 -> 43 - the tree's short
     // warm solves (a base from the first 8 pivots) went on stale factors
     int dual_refactor_adaptive = 0;
+    // the fixed interval at least min(100 + m/100, 1000) (HiGHS's update
+    // limit): the same below 10 k rows, longer on big LPs only. snp 139 ->
+    // 106 G instructions, but ns1116954 (127 k rows) 36 -> 47 G,
+    // supportcase22 85 -> 106, toguru 88 -> 103: the update cost grows
+    // with the problem, not the size. Off
+    bool dual_refactor_by_size = false;
+    // the slack restart still dual infeasible: the dual on mode-2 shifted
+    // costs before the primal (see solve_impl)
+    bool dual_shift_after_slack = false;
+    // sparse L / L' solves in depth-first topological order, not a heap of
+    // eta indices. Instructions -3..-12 % on most LPs (snp 139 -> 123 G),
+    // but the DFS walks every structurally reached eta where the heap
+    // expands only nonzero values, and the other order of independent etas
+    // put dano3_3 on a path with 426 stability refactors (45 heap): 222 ->
+    // 446 G. Off
+    bool lu_l_dfs = false;
     // shortest-path-tree crash on network LPs (network_crash())
     bool network_crash = true;
     int dual_refactor_min = 50, dual_refactor_interval_max = 2000;
@@ -403,6 +427,7 @@ struct Stats {
     // 4 noise pivots only
     int dual_exit = 0;
     long long dse_resets = 0;
+    long long hyper_chuzr = 0, hyper_rebuilds = 0;   // hyper-sparse CHUZR choices, full scans among them
     long long dual_stall_switches = 0;   // dual phases restarted under dual_stall_mode
     long long taboo_pivots = 0;   // entering columns refused after a noise pivot on a fresh factor
     long long basis_repairs = 0;   // singular bases repaired with logicals
@@ -719,6 +744,7 @@ private:
                 if (alpha_[i] != 0.0) anz_.push_back(i);
         }
     }
+    std::vector<uint64_t> rbits_;
     void rho_pattern() {
         rnz_.clear();
         const std::vector<int>* nz = fac_->row_nz();
@@ -726,8 +752,23 @@ private:
             for (int k : *nz)
                 if (std::fabs(rho_[k]) >= 1e-14) rnz_.push_back(k);
             // ascending, as a scan gives: pivot rows then sum in a fixed
-            // order and break ties the same way whatever the factor did
-            std::sort(rnz_.begin(), rnz_.end());
+            // order and break ties the same way whatever the factor did.
+            // Large patterns through a bitset (m/64 words + one pass), not a
+            // comparison sort (snp-02-004-104: the sort was 10 % of the dual)
+            if (rnz_.size() < 128) {
+                std::sort(rnz_.begin(), rnz_.end());
+            } else {
+                const size_t W = ((size_t)M_.rows() + 63) / 64;
+                if (rbits_.size() != W) rbits_.assign(W, 0);
+                for (int k : rnz_) rbits_[(size_t)k >> 6] |= 1ull << (k & 63);
+                rnz_.clear();
+                for (size_t w = 0; w < W; ++w) {
+                    uint64_t b = rbits_[w];
+                    if (!b) continue;
+                    rbits_[w] = 0;
+                    while (b) rnz_.push_back((int)(w * 64 + __builtin_ctzll(b))), b &= b - 1;
+                }
+            }
             return;
         }
         for (int k = 0, m = M_.rows(); k < m; ++k)
@@ -1000,6 +1041,7 @@ private:
             lu->set_markowitz(opt.lu_markowitz);
             lu->set_dense(opt.lu_dense);
             lu->set_lu_auto(opt.lu_auto && !opt.lu_markowitz);   // an explicit choice wins
+            lu->set_l_dfs(opt.lu_l_dfs);
             fac_ = std::move(lu);
         }
         else if (opt.factor == 2) fac_ = std::make_unique<SparsePFI>();
@@ -1078,6 +1120,7 @@ public:
     // weights saved by dual_weights() for this same basis; false (nothing
     // changes) when the sizes differ or a basic variable has none
     bool set_dual_weights(const std::vector<double>& w) {
+        hyp_valid_ = false;
         const int m = M_.rows();
         if (!basis_valid_ || (int)w.size() != M_.cols()) return false;
         std::vector<double> d(m);
@@ -1096,7 +1139,9 @@ public:
     // else one BTRAN per row, the time limit checked every 64 rows. Returns
     // whether the weights are exact.
     bool exact_dse_weights() {
+        hyp_valid_ = false;
         const int m = M_.rows();
+        hyp_valid_ = false;
         dse_.assign(m, 1.0);
         bool logical = true;
         for (int i = 0; i < m && logical; ++i) logical = head_[i] < m;
@@ -1105,6 +1150,7 @@ public:
         for (int i = 0; i < m; ++i) {
             if ((i & 63) == 63 && opt.time_limit < 1e99 &&
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - solve_start_).count() > opt.time_limit) {
+                hyp_valid_ = false;
                 std::fill(dse_.begin(), dse_.end(), 1.0);
                 return false;
             }
@@ -1511,6 +1557,7 @@ private:
     // re-prices the frozen ones before they are considered)
     bool refactor(bool all_d = true) {
         FEDLP_TIME(t_refactor);
+        hyp_valid_ = false;
         ++stats_.refactors;
         since_refactor_ = 0;
         rf_base_ = 0.0, rf_excess_ = 0.0, rf_base_n_ = 0;
@@ -1553,6 +1600,7 @@ private:
         if (keep_w)
             for (int i = 0; i < m; ++i) dse_[i] = wcol_[head_[i]];
         if (repaired) {   // the repaired positions' weights are not theirs
+            hyp_valid_ = false;
             if (keep_w) std::fill(dse_.begin(), dse_.end(), 1.0);
             dse_exact_ = false, dse_approx_ = false;
         }
@@ -2519,6 +2567,7 @@ private:
         infeas_.resize(m);
         inf_at_.assign(m, -1);
         inf_list_.clear();
+        hyp_valid_ = false;
         for (int i = 0; i < m; ++i) set_inf(i, infeas_of(i));
     }
     // infeas_[i] = v, keeping inf_list_ (the rows with a violation; inf_at_
@@ -2528,6 +2577,7 @@ private:
     std::vector<int> inf_list_, inf_at_;
     void set_inf(int i, double v) {
         infeas_[i] = v;
+        if (hyp_valid_) hyp_touch(i);
         int& at = inf_at_[i];
         if (v != 0.0) {
             if (at < 0) at = (int)inf_list_.size(), inf_list_.push_back(i);
@@ -2537,6 +2587,62 @@ private:
             inf_list_.pop_back();
             at = -1;
         }
+    }
+
+    // hyper-sparse CHUZR state: hyp_set_ holds positions (hyp_in_ marks
+    // them); every violated row outside scored <= hyp_theta_ at the last
+    // rebuild and has not been touched since (or was, and stayed below)
+    std::vector<int> hyp_set_;
+    std::vector<char> hyp_in_;
+    double hyp_theta_ = 0.0;
+    bool hyp_valid_ = false, hyp_dse_ = false;
+    double hyp_score(int i, bool dse) const {
+        const double v = infeas_[i];
+        return dse ? v * v / dse_[i] : std::fabs(v);
+    }
+    void hyp_touch(int i) {
+        if (hyp_in_[i] || infeas_[i] == 0.0) return;
+        if (hyp_score(i, hyp_dse_) > hyp_theta_) hyp_in_[i] = 1, hyp_set_.push_back(i);
+    }
+    void hyp_rebuild(bool dse) {
+        const int m = M_.rows();
+        if ((int)hyp_in_.size() != m) hyp_in_.assign(m, 0);
+        for (int i : hyp_set_) hyp_in_[i] = 0;
+        hyp_set_.clear();
+        hyp_dse_ = dse;
+        const size_t K = (size_t)std::max(1, opt.hyper_chuzr_set);
+        std::vector<std::pair<double, int>> sc;
+        sc.reserve(inf_list_.size());
+        for (int i : inf_list_) {
+            const double s = hyp_score(i, dse);
+            if (s == s) sc.push_back({s, i});   // NaN scores: the full scan's fallback
+        }
+        if (sc.size() > K) {
+            std::nth_element(sc.begin(), sc.begin() + (K - 1), sc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            hyp_theta_ = sc[K - 1].first;
+            sc.resize(K);
+        } else {
+            hyp_theta_ = 0.0;
+        }
+        for (const auto& [s, i] : sc) hyp_in_[i] = 1, hyp_set_.push_back(i);
+        hyp_valid_ = true;
+        ++stats_.hyper_rebuilds;
+    }
+    // the set's best (ties: lowest index); rows no longer violated leave it
+    void hyp_pick(bool dse, int& r, double& best, double& worst, bool& below) {
+        size_t w = 0;
+        for (size_t t = 0; t < hyp_set_.size(); ++t) {
+            const int i = hyp_set_[t];
+            const double v = infeas_[i];
+            if (v == 0.0) {
+                hyp_in_[i] = 0;
+                continue;
+            }
+            hyp_set_[w++] = i;
+            const double s = dse ? v * v / dse_[i] : std::fabs(v);
+            if (s > best || (s == best && s > 0.0 && i < r)) best = s, worst = std::fabs(v), r = i, below = v < 0;
+        }
+        hyp_set_.resize(w);
     }
 
     bool dual_ws() const { return opt.dual_sift && opt.sifting; }
@@ -2756,6 +2862,7 @@ private:
                 // exact weights (one BTRAN per row) for a basis the dual did
                 // not build: unit weights are right only for a slack basis,
                 // and wrong ones pick rows with dense e_r' B^-1
+                hyp_valid_ = false;
                 dse_.assign(m, 1.0);
                 if (opt.dse_exact) {
                     FEDLP_TIME(t_dseinit);
@@ -2769,7 +2876,22 @@ private:
             double worst = 0.0, best = 0.0;
             bool below = false;
             bool any = false;
-            {
+            if (opt.hyper_chuzr && (int)inf_list_.size() >= opt.hyper_chuzr_min) {
+                // hyper-sparse CHUZR (HiGHS's hyperChooseRow): the best rows
+                // of the last full scan and every row touched since that
+                // passed its threshold; a row outside was at most the
+                // threshold and has not changed, so the set's best is the
+                // best while it reaches the threshold
+                if (!hyp_valid_ || hyp_dse_ != dse) hyp_rebuild(dse);
+                hyp_pick(dse, r, best, worst, below);
+                if (r < 0 || best < hyp_theta_) {
+                    hyp_rebuild(dse);
+                    r = -1, best = 0.0;
+                    hyp_pick(dse, r, best, worst, below);
+                }
+                any = !inf_list_.empty();
+                ++stats_.hyper_chuzr;
+            } else {
                 const double* inf = infeas_.data();
                 const double* w = dse_.data();
                 // the violated rows only; ties go to the lowest index, as a
@@ -2788,6 +2910,7 @@ private:
                 if (dse && opt.dse_exact) {
                     exact_dse_weights();
                 } else {
+                    hyp_valid_ = false;
                     std::fill(dse_.begin(), dse_.end(), 1.0);
                 }
                 const double* inf = infeas_.data();
@@ -3305,10 +3428,12 @@ private:
                     double b = dse_[i] - 2.0 * ratio * tau_[i] + ratio * ratio * br;
                     b = std::max(b, kDseMin);
                     dse_[i] = std::isfinite(b) ? std::min(b, kDseMax) : kDseMax;
+                    if (hyp_valid_) hyp_touch(i);
                 }
                 {
                     const double b = std::max(br / (arq * arq), kDseMin);
                     dse_[r] = std::isfinite(b) ? std::min(b, kDseMax) : kDseMax;
+                    if (hyp_valid_) hyp_touch(r);
                 }
             }
             const int l = head_[r];
@@ -3369,7 +3494,8 @@ private:
             set_inf(r, infeas_of(r));
             ++stats_.iterations, ++stats_.dual_iterations;
             const bool lu = fac_->name()[0] == 'l';
-            const int interval = lu ? opt.dual_refactor_interval : refactor_interval();
+            int interval = lu ? opt.dual_refactor_interval : refactor_interval();
+            if (lu && opt.dual_refactor_by_size) interval = std::max(interval, std::min(100 + M_.rows() / 100, 1000));
             if (!stable || !ok) ++stats_.stability_refactors;
             bool due;
             ++since_refactor_;
@@ -3466,6 +3592,38 @@ private:
                 compute_y(), compute_d();
                 df = dual_feasible() || flip_to_dual_feasible();
                 ++stats_.slack_restarts;
+                // still dual infeasible from the slack basis (one-sided
+                // columns with costs of the wrong sign; HiGHS's presolved
+                // snp-02-004-104: 6.3 k of them, the primal took 64 s): the
+                // dual on shifted costs, then the primal cleans up
+                if (!df && opt.dual_shift_after_slack && infeasible_start && opt.dual_perturb) {
+                    long long k = 0;
+                    for (int j = 0, n = M_.cols(); j < n; ++j) k += eligible(j);
+                    if (k <= opt.dual_shift_start * M_.rows()) {
+                        const int keep = opt.dual_perturb_mode;
+                        opt.dual_perturb_mode = 2;
+                        ++stats_.dual_shift_starts;
+                        Status s = dual_phase();
+                        opt.dual_perturb_mode = keep;
+                        if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
+                        if (!basis_valid_) return Status::Numerical;
+                        df = false;   // the primal below finishes on the true costs
+                        dual_done = s == Status::Optimal;
+                    }
+                }
+            }
+            if (std::getenv("FEDLP_ROUTE_TRACE")) {
+                long long nfree = 0, nonesided = 0, ninf = 0;
+                for (int j = 0, n = M_.cols(); j < n; ++j) {
+                    if (st_[j] == BASIC || st_[j] == DEAD) continue;
+                    const double l = lbw(j), u = ubw(j), dj = d_[j];
+                    const bool bad = (st_[j] == AT_LB && dj < -opt.dual_tol) || (st_[j] == AT_UB && dj > opt.dual_tol) || (st_[j] != AT_LB && st_[j] != AT_UB && std::fabs(dj) > opt.dual_tol);
+                    if (!bad) continue;
+                    ++ninf;
+                    if (!std::isfinite(l) && !std::isfinite(u)) ++nfree;
+                    else if (!std::isfinite(l) || !std::isfinite(u)) ++nonesided;
+                }
+                std::fprintf(stderr, "ROUTE rows %d infeasible_start %d try_flip %d crashed %d df %d dual_infeas %lld free %lld one_sided %lld pinf %.3g\n", M_.rows(), (int)infeasible_start, (int)try_flip, (int)crashed_here, (int)df, ninf, nfree, nonesided, infeasibility());
             }
             if (df && infeasibility() > opt.primal_tol) {
                 Status s = dual_phase();
