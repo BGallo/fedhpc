@@ -81,6 +81,7 @@ class MipOptions:
     pool_aging: bool = True              # learned propagator rows (dual proofs, conflicts) age out as in HiGHS's cut/conflict pools
     eq_probe: bool = True                # presolve: simple probing on single equations (HiGHS, Achterberg et al. 3.6)
     near_parallel: bool = True           # presolve: rows parallel but for singleton columns, an equation added to the other (HiGHS)
+    clique_subsume: bool = True          # presolve: clique merging as HiGHS's (subsumed rows dropped at once, shuffled greedy)
     sb_degeneracy: float = 0.0            # no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off, treeq2 neutral-negative)
     sub_work_stop: bool = True            # a sub-MIP's (RENS, RINS) tree stops at its work budget, not only the wall clock
     node_lp_cold: bool = True             # a warm node LP past 3x the cold root LP's pivots goes on cold (as cut re-solves)

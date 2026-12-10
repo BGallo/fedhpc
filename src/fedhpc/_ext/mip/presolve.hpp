@@ -22,6 +22,7 @@
 #pragma once
 
 #include <algorithm>
+#include <random>
 #include <cstring>
 #include <functional>
 #include <chrono>
@@ -110,7 +111,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(int, clique_subsume_min_packs)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -156,6 +157,11 @@ struct PresolveOptions {
     // rows, HPresolveParallelRowsAndCols): an equation's multiple added to
     // the other row cancels their shared columns, leaving its singletons
     bool near_parallel = false;
+    // clique merging as HiGHS's: candidates not cut to 200 by index before
+    // the members' neighbourhoods, a shuffled greedy order, and the rows a
+    // lifted clique subsumes dropped at once (not extended themselves)
+    bool clique_subsume = true;
+    int clique_subsume_min_packs = 1000;   // ... on at least this many packing rows, nine in ten pairs
     double sparsify_seconds = 1.0;      // its work over all calls
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
@@ -2232,12 +2238,27 @@ private:
             }
         }
         if (packs.empty()) return 0;
+        // HiGHS's merging (subsumed rows dropped at once, shuffled greedy,
+        // more candidates) where the packing rows are a conflict graph's
+        // edges: at least 1000, nine in ten of two literals (sorrell3 0.99,
+        // neos-631710 0.92: 54.7 k -> 2.6 k and 159 k -> 4.6 k rows). On
+        // longer rows it lifted less (ns1116954 0.09: 62.8 k -> 15.2 k
+        // lifted entries, unsolved) or spent the larger budget for nothing
+        // (chromaticindex512-7, nursesched-medium-hint03); v81
+        bool subsume = false;
+        if (o_.clique_subsume && packs.size() >= (size_t)std::max(0, o_.clique_subsume_min_packs)) {
+            size_t two = 0;
+            for (const Pack& q : packs) two += q.lits.size() == 2;
+            subsume = 10 * two >= 9 * packs.size();
+        }
         // a literal pair is adjacent when a clique holds both; neighbourhoods
         // of a literal are cached (the table only grows by the extended cliques)
         std::vector<int> nb, ext, tmp;
         std::vector<char> inrow(sub.n, 0);
         long long work = 0, lifted = 0, fixed = 0;
-        const long long budget = 50LL * std::max<long long>(1, (long long)sub.col.size()) + 10000000;
+        // (with subsumption the rows a lifted clique covers cost nothing
+        // after: sorrell3 stopped at 1 k of 169 k rows with 157 k dropped)
+        const long long budget = (subsume ? 4 : 1) * (50LL * std::max<long long>(1, (long long)sub.col.size()) + 10000000);
         std::vector<double> fix_lb(sub.lb), fix_ub(sub.ub);
         // the literals of a clique, counted with repeats: a neighbourhood's cost
         auto nb_cost = [&](int l) {
@@ -2245,24 +2266,39 @@ private:
             for (int k : T.lit_cliques(l)) c += T.clique(k).size();
             return c;
         };
-        const size_t max_nb = 20000, max_ext = 200;
+        const size_t max_nb = 20000, max_ext = 200, max_cand = 2000;
+        long long tr_budget = 0, tr_nbskip = 0, tr_empty = 0, tr_lift = 0, tr_other = 0, tr_dead = 0, tr_extsum = 0;
+        // packs by literal (their literals as found): the rows a lifted
+        // clique subsumes are dropped at once and not extended themselves
+        // (HiGHS's cliqueSubsumption inside runCliqueMerging; sorrell3's 169 k
+        // edge rows: 54.7 k left without it, HiGHS 2.7 k)
+        std::vector<std::vector<int>> by_lit(2 * (size_t)sub.n);
+        for (size_t p = 0; p < packs.size(); ++p)
+            for (int l : packs[p].lits) by_lit[l].push_back((int)p);
+        std::vector<char> dead(packs.size(), 0);
+        long long removed = 0;
+        std::vector<char> inK(2 * (size_t)sub.n, 0);
+        std::mt19937 rng(12345);
+        std::vector<int> order, cand;
         size_t npk = 0;
-        for (Pack& pk : packs) {
-            if (work > budget) break;
+        for (size_t pi = 0; pi < packs.size(); ++pi) {
+            Pack& pk = packs[pi];
+            if (dead[pi]) { ++tr_dead; continue; }
+            if (work > budget) { tr_budget = (long long)(packs.size() - pi); break; }
             if ((++npk & 63) == 0 && wsecs(work) > o_.clique_seconds) break;
             int s = -1;
             size_t best = SIZE_MAX;
             for (int l : pk.lits)
                 if (T.lit_cliques(l).size() < best) best = T.lit_cliques(l).size(), s = l;
             if (s < 0 || best == 0) continue;
-            if (nb_cost(s) > max_nb) continue;
+            if (nb_cost(s) > max_nb) { ++tr_nbskip; continue; }
             for (int l : pk.lits) inrow[l >> 1] = 1;
             T.neighbours(s, ext);
             work += (long long)ext.size();
             ext.erase(std::remove_if(ext.begin(), ext.end(),
                                      [&](int l) { return inrow[l >> 1] || fix_lb[l >> 1] == fix_ub[l >> 1]; }),
                       ext.end());
-            if (ext.size() > max_ext) ext.resize(max_ext);
+            if (!subsume && ext.size() > max_ext) ext.resize(max_ext);
             bool skip = false;
             for (int u : pk.lits) {
                 if (ext.empty()) break;
@@ -2278,8 +2314,31 @@ private:
                 ext.swap(tmp);
             }
             if (skip) ext.clear();
+            if (subsume && !ext.empty()) {
+                // pairwise adjacent extensions, greedily in a shuffled order
+                // (HiGHS shuffles; by index, every clique grew over the same
+                // low literals)
+                if (ext.size() > max_cand) ext.resize(max_cand);
+                order = ext;
+                std::shuffle(order.begin(), order.end(), rng);
+                cand = ext;
+                std::vector<int> chosen;
+                for (int l : order) {
+                    if (cand.empty()) break;
+                    if (!std::binary_search(cand.begin(), cand.end(), l)) continue;
+                    if (nb_cost(l) > 10 * max_nb) continue;
+                    chosen.push_back(l);
+                    T.neighbours(l, nb);
+                    work += (long long)nb.size() + (long long)cand.size();
+                    tmp.clear();
+                    std::set_intersection(cand.begin(), cand.end(), nb.begin(), nb.end(), std::back_inserter(tmp));
+                    cand.swap(tmp);
+                }
+                std::sort(chosen.begin(), chosen.end());
+                ext.swap(chosen);
+            }
             // pairwise adjacent extensions, greedily in order
-            for (size_t i = 0; i < ext.size(); ++i) {
+            for (size_t i = 0; i < ext.size() && !subsume; ++i) {
                 if (nb_cost(ext[i]) > 10 * max_nb) {   // (kept only if it would be cheap to check)
                     ext.resize(i);
                     break;
@@ -2293,7 +2352,8 @@ private:
                 ext.swap(tmp);
             }
             for (int l : pk.lits) inrow[l >> 1] = 0;
-            if (ext.empty()) continue;
+            if (ext.empty()) { ++tr_empty; continue; }
+            tr_extsum += (long long)ext.size();
             if (pk.eq) {
                 // exactly one member is active and each extension conflicts with all
                 for (int l : ext) {
@@ -2322,7 +2382,7 @@ private:
                     int npos = 0, nneg = 0;
                     for (int l : pk.lits) (l & 1 ? nneg : npos) += 1;   // in sgn a x: +x_k / -x_k entries
                     // sgn a x >= -nneg at its least; the other side reads sgn a x >= sgn other
-                    if (!(pk.sgn * other <= -nneg + 1e-9)) continue;
+                    if (!(pk.sgn * other <= -nneg + 1e-9)) { ++tr_other; continue; }
                     other = pk.sgn > 0 ? -INFINITY : INFINITY;
                 }
             }
@@ -2338,19 +2398,37 @@ private:
             }
             std::sort(R_[i].begin(), R_[i].end());
             lifted += (long long)ext.size();
+            ++tr_lift;
             std::vector<int> K(pk.lits);
             K.insert(K.end(), ext.begin(), ext.end());
             std::sort(K.begin(), K.end());
             pk.lits = K;
+            if (subsume) {
+                for (int l : K) inK[l] = 1;
+                for (int l : K)
+                    for (int q : by_lit[l]) {
+                        if ((size_t)q == pi || dead[q] || packs[q].eq || packs[q].lits.size() > K.size()) continue;
+                        const std::vector<int>& ql = packs[q].lits;
+                        work += (long long)ql.size();
+                        bool sub_ = true;
+                        for (int x : ql) if (!inK[x]) { sub_ = false; break; }
+                        if (sub_) dead[q] = 1, row_alive_[sub.rows[packs[q].r]] = 0, ++removed;
+                    }
+                for (int l : K) inK[l] = 0;
+            }
             T.add(std::move(K), true);
         }
+        if (std::getenv("FEDMIP_CLIQUE_TRACE"))
+            std::fprintf(stderr, "clique_merge: packs %zu dead %lld budget-left %lld nbskip %lld empty %lld other %lld lifted %lld (ext mean %.1f) removed %lld work %lld/%lld\n",
+                         packs.size(), tr_dead, tr_budget, tr_nbskip, tr_empty, tr_other, tr_lift, tr_lift ? (double)tr_extsum / tr_lift : 0.0, removed, work, budget);
         // subsumed packing rows (not partitioning ones) dropped
-        std::vector<std::vector<int>> by_lit(2 * (size_t)sub.n);
-        for (size_t p = 0; p < packs.size(); ++p)
-            for (int l : packs[p].lits) by_lit[l].push_back((int)p);
-        long long removed = 0;
-        std::vector<char> dead(packs.size(), 0);
+        if (!subsume) {
+            for (auto& v : by_lit) v.clear();
+            for (size_t p = 0; p < packs.size(); ++p)
+                for (int l : packs[p].lits) by_lit[l].push_back((int)p);
+        }
         for (size_t p = 0; p < packs.size(); ++p) {
+            if (dead[p]) continue;
             if ((p & 255) == 0 && wsecs(work + 4 * (long long)p) > 2 * o_.clique_seconds) break;
             const Pack& a = packs[p];
             if (a.eq) continue;

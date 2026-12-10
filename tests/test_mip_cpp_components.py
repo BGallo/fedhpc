@@ -604,6 +604,44 @@ def test_near_parallel_rows_keep_the_optimum(seed):
     assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
 
 
+@pytest.mark.parametrize("subsume", [False, True])
+@pytest.mark.parametrize("seed", range(30))
+def test_clique_merge_on_graph_packings_keeps_the_optimum(seed, subsume):
+    """Edge rows x_i + x_j <= 1 of a random dense graph (plus a few other
+    rows): clique merging lifts them into larger cliques and drops the rows
+    they subsume (clique_subsume: at once, in a shuffled greedy order)."""
+    from test_mip_components import brute_opt
+    rng = random.Random(1700 + seed)
+    n = rng.randint(5, 8)
+    edges = [(i, j) for i in range(n) for j in range(i + 1, n) if rng.random() < 0.6]
+    if not edges:
+        return
+    rows, lo, hi = [], [], []
+    for i, j in edges:
+        r = np.zeros(n); r[i] = r[j] = 1.0
+        rows.append(r); lo.append(-INF); hi.append(1.0)
+    if rng.random() < 0.5:   # a complemented literal: x_i - x_k <= 0
+        i, k = rng.sample(range(n), 2)
+        r = np.zeros(n); r[i], r[k] = 1.0, -1.0
+        rows.append(r); lo.append(-INF); hi.append(0.0)
+    if rng.random() < 0.5:   # a cover row
+        r = np.zeros(n); r[rng.sample(range(n), 3)] = 1.0
+        rows.append(r); lo.append(1.0); hi.append(INF)
+    P = MipProblem(sp.csr_matrix(np.array(rows)), np.array(lo), np.array(hi), np.zeros(n), np.ones(n),
+                   np.array([float(-rng.randint(1, 6)) for _ in range(n)]), np.ones(n, dtype=bool))
+    want = brute_opt(P)
+    Q, post, st = _cpp_presolve(P, clique_merge=True, clique_subsume=subsume, clique_subsume_min_packs=0, probing=True)
+    if want is None:
+        assert Q is None or brute_opt(Q) is None
+        return
+    assert Q is not None
+    got = brute_opt(Q) if Q.n else Q.offset
+    assert got == pytest.approx(want)
+    xq = min(integer_points(Q), key=Q.objective) if Q.n else np.zeros(0)
+    x = post.expand(xq)
+    assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
+
+
 def test_clique_merge_keeps_a_ranged_rows_other_side_valid():
     """0 <= x1 + x2 <= 1 with x1 <= x3, x2 <= x3: clique merging lifts
     1 - x3 into the packing row (x1 + x2 - x3 <= 0). Its lower side 0 no
