@@ -36,6 +36,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "branching.hpp"
@@ -62,7 +63,7 @@ namespace fedmip {
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
     X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
-    X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, symmetry)
+    X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, pool_aging) X(int, pool_age_limit) X(int, pool_soft_limit) X(bool, symmetry)
 
 struct SearchOptions {
     double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
@@ -141,6 +142,13 @@ struct SearchOptions {
     int dual_proofs = 2;
     double proof_max_share = 0.1;
     long long proof_max_rows = 20000;
+    // learned rows (dual proofs, conflicts) age out of the propagator as in
+    // HiGHS's pools (Propagator::age_pool): proofs at pool_age_limit nodes
+    // from the queue without a deduction, conflicts at 5x that once more than
+    // pool_soft_limit live. Without, every proof stayed (markshare_4_0: 2.4 k
+    // proof rows over 4 model rows cut its nodes per second 3.4x)
+    bool pool_aging = false;
+    int pool_age_limit = 30, pool_soft_limit = 10000;
     // symmetry handling (with set_symmetries): orbitopal and orbital fixing
     // at every node (HiGHS's)
     bool symmetry = true;
@@ -532,6 +540,31 @@ private:
     }
     // the node's domain: the root's (a propagation fixed point) with the
     // path's bounds, propagated from their rows; false when empty
+    // FEDMIP_LEAF_TRACE: leaf depths by what closed them (0 queue bound,
+    // 1 activation infeasible, 2 LP cutoff, 3 LP infeasible, 4 LP bound)
+    std::vector<std::vector<long long>> leaf_hist_ = std::vector<std::vector<long long>>(5);
+    void leaf(int why, int depth) {
+        static const bool on = std::getenv("FEDMIP_LEAF_TRACE") != nullptr;
+        if (!on) return;
+        auto& h = leaf_hist_[why];
+        if ((int)h.size() <= depth) h.resize(depth + 1, 0);
+        ++h[depth];
+    }
+public:
+    ~TreeSearch() { print_leaves(); }
+private:
+    void print_leaves() const {
+        if (!std::getenv("FEDMIP_LEAF_TRACE")) return;
+        const char* nm[5] = {"queue", "activate", "lp_cutoff", "lp_infeas", "lp_bound"};
+        for (int w = 0; w < 5; ++w) {
+            std::fprintf(stderr, "LEAF %-9s", nm[w]);
+            long long tot = 0; double sd = 0;
+            for (size_t d = 0; d < leaf_hist_[w].size(); ++d) tot += leaf_hist_[w][d], sd += (double)d * leaf_hist_[w][d];
+            std::fprintf(stderr, " n %lld mean depth %.1f |", tot, tot ? sd / tot : 0.0);
+            for (size_t d = 0; d < leaf_hist_[w].size(); ++d) if (leaf_hist_[w][d]) std::fprintf(stderr, " %zu:%lld", d, leaf_hist_[w][d]);
+            std::fprintf(stderr, "\n");
+        }
+    }
     bool activate(const Node& node) {
         std::vector<SegPtr> chain;
         for (SegPtr s = node.path; s; s = s->parent) chain.push_back(s);
@@ -816,7 +849,8 @@ private:
     // dropped), tiny coefficients folded into its sides through the root
     // bounds and the sides relaxed by rounding; installed in batches
     void learn_proof(int kind) {
-        if (stats_.proofs >= opt_.proof_max_rows) return;
+        if (opt_.pool_aging ? prop_.pool_live(1) + (long long)proof_lo_.size() >= opt_.proof_max_rows
+                            : stats_.proofs >= opt_.proof_max_rows) return;
         const double limit = kind == 1 ? cutoff() : 0.0;
         if (kind == 1 && !std::isfinite(limit)) return;
         std::vector<int> cols;
@@ -928,7 +962,7 @@ private:
     void install_proofs() {
         if (proof_lo_.empty()) return;
         prop_.add_rows((int)proof_lo_.size(), proof_start_.data(), proof_col_.data(), proof_val_.data(),
-                       proof_lo_.data(), proof_hi_.data());
+                       proof_lo_.data(), proof_hi_.data(), opt_.pool_aging ? 1 : 0);
         proof_start_.assign(1, 0), proof_col_.clear(), proof_val_.clear(), proof_lo_.clear(), proof_hi_.clear();
     }
 
@@ -945,7 +979,7 @@ private:
             start.push_back((int)col.size());
             lo.push_back(1.0 - n1), hi.push_back(INFINITY);
         }
-        prop_.add_rows((int)lo.size(), start.data(), col.data(), val.data(), lo.data(), hi.data());
+        prop_.add_rows((int)lo.size(), start.data(), col.data(), val.data(), lo.data(), hi.data(), opt_.pool_aging ? 2 : 0);
         stats_.conflict_rows += (long long)lo.size();
         conflicts_pending_.clear();
     }
@@ -1090,6 +1124,13 @@ private:
                 heap.pop_back();
                 warm = false;
                 ++stats_.queue_nodes;
+                // the learned rows age at each node from the queue (HiGHS
+                // ages its cut pool, where dual proofs go as conflict cuts,
+                // there; its conflict pool only past the soft limit)
+                if (opt_.pool_aging) {
+                    prop_.age_pool(1, opt_.pool_age_limit, opt_.pool_soft_limit);
+                    if (prop_.pool_live(2) > opt_.pool_soft_limit) prop_.age_pool(2, 5 * opt_.pool_age_limit, opt_.pool_soft_limit);
+                }
             }
             if (node.basis) --stored;
             bool dbg_path = false;
@@ -1104,10 +1145,12 @@ private:
             }
             if (node.bound >= cutoff()) {
                 ++stats_.pruned_nodes;
+                leaf(0, node.depth);
                 continue;
             }
             ++nodes;
             if (!activate(node)) {
+                leaf(1, node.depth);
                 if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 ++stats_.infeasible_nodes;
                 if (dbg_on && dbg_in(prop_.lb(), prop_.ub()))
@@ -1190,6 +1233,7 @@ private:
             if (dbg_here && (st == LP_CUTOFF || st == LP_INFEASIBLE))
                 std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) LP status %d, cutoff %.9g\n", nodes, node.depth, st, cutoff());
             if (st == LP_CUTOFF) {
+                leaf(2, node.depth);
                 if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 if (opt_.dual_proofs >= 2) learn_proof(1);
                 lp().set_objective_limit(INFINITY);
@@ -1215,6 +1259,7 @@ private:
             }
             lp().set_objective_limit(INFINITY);
             if (st == LP_INFEASIBLE) {
+                leaf(3, node.depth);
                 ++stats_.infeasible_nodes;
                 if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 if (opt_.dual_proofs >= 1) learn_proof(0);
@@ -1254,6 +1299,7 @@ private:
             if (node.branch_j >= 0 && std::isfinite(node.parent_obj))
                 pc_.update(node.branch_j, node.branch_up, lp_obj - node.parent_obj, node.branch_change);
             if (obj >= cutoff()) {
+                leaf(4, node.depth);
                 if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);
                 ++stats_.pruned_nodes;
                 continue;
@@ -1301,6 +1347,13 @@ private:
                                 else ++b;
                             }
                         };
+                        // every open node's basis (the default): the counts kept by
+                        // store_basis, no walk over the open list
+                        if ((size_t)std::max(0, opt_.cut_age_pin_nodes) >= heap.size()) {
+                            for (size_t b = 0; b < ids.size(); ++b)
+                                if (pin_cnt_->count(ids[b])) pinned[b] = 1;
+                            if (nxt) pin(*nxt);
+                        } else {
                         // only the nodes next in line (best bound): with many open
                         // nodes almost every row is tight in some basis, nothing
                         // aged out and the cap stopped new cuts (mik)
@@ -1312,6 +1365,7 @@ private:
                                           [](const Node* a, const Node* b) { return a->bound < b->bound; });
                         for (size_t t = 0; t < k; ++t) pin(*best[t]);
                         if (nxt) pin(*nxt);
+                        }
                     }
                     std::vector<LpRow> gone = lp().remove_aged(opt_.cut_age_limit, opt_.cut_age_pin ? &pinned : nullptr);
                     stats_.cuts_aged += (long long)gone.size();
@@ -1424,7 +1478,7 @@ private:
             if (tb_.jobs() > 0 && time_branch(x, lb, ub, tb_late_, tb_early_, tb_mass_)) {
                 // branch on a job's start time: each child forbids one side
                 std::shared_ptr<const LpState> basis;
-                if (stored < opt_.max_stored_bases) basis = std::make_shared<const LpState>(lp().state()), stored += 2;
+                if (stored < opt_.max_stored_bases) basis = store_basis(), stored += 2;
                 Node kids[2];
                 for (int side = 0; side < 2; ++side) {
                     auto seg = std::make_shared<PathSeg>();
@@ -1510,7 +1564,7 @@ private:
                 continue;
             }
             std::shared_ptr<const LpState> basis;
-            if (stored < opt_.max_stored_bases) basis = std::make_shared<const LpState>(lp().state()), stored += 2;
+            if (stored < opt_.max_stored_bases) basis = store_basis(), stored += 2;
             const double fj = v - std::floor(v);
             auto dseg = std::make_shared<PathSeg>();
             dseg->parent = parent_seg;
@@ -1585,6 +1639,29 @@ private:
 
     const DiveOptions dive_opt_{};
     std::shared_ptr<const LpState> root_basis_;
+    // Cut rows nonbasic in a stored node basis, counted by cut id while the
+    // basis lives (its shared_ptr's deleter takes them off): aging keeps
+    // those rows (cut_age_pin) by a lookup, where it used to walk every open
+    // node's basis and sort the open list at each aging (O(open x cuts):
+    // 55 % of markshare_4_0's time with ~10^5 open nodes)
+    std::shared_ptr<std::unordered_map<long long, int>> pin_cnt_ = std::make_shared<std::unordered_map<long long, int>>();
+    std::shared_ptr<const LpState> store_basis() {
+        auto* st = new LpState(lp().state());
+        std::vector<long long> ids;
+        const size_t m0 = (size_t)lp().base_rows();
+        if (st->cut_ids && m0 + st->cut_ids->size() <= st->status.size())
+            for (size_t a = 0; a < st->cut_ids->size(); ++a)
+                if (st->status[m0 + a] != 0) ids.push_back((*st->cut_ids)[a]);
+        for (long long id : ids) ++(*pin_cnt_)[id];
+        std::shared_ptr<std::unordered_map<long long, int>> cnt = pin_cnt_;
+        return std::shared_ptr<const LpState>(st, [cnt, ids = std::move(ids)](const LpState* q) {
+            for (long long id : ids) {
+                auto it = cnt->find(id);
+                if (it != cnt->end() && --it->second <= 0) cnt->erase(it);
+            }
+            delete q;
+        });
+    }
     bool perturb_switched_ = false;
     std::vector<int> tb_late_, tb_early_;
     double tb_mass_ = 0.0;

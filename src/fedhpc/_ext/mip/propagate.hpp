@@ -61,6 +61,7 @@ public:
         build_columns();
         lb_.assign(n_, 0.0), ub_.assign(n_, 0.0);
         inq_.assign(m_, 0);
+        kind_.assign(m_, 0), age_.assign(m_, 0), dead_.assign(m_, 0);
         tmark_.assign(n_, 0);
     }
 
@@ -68,8 +69,15 @@ public:
     // domain and its trail are kept; the new rows are examined from the
     // next change() or propagate_all() that reaches them (their span at the
     // base domain is unknown: they are scanned whenever woken).
-    void add_rows(int k, const int* start, const int* col, const double* val, const double* lo, const double* hi) {
+    // kind: 0 a model row (kept for good), 1 a dual proof, 2 a conflict
+    // (learned rows: aged by age_pool, removed when stale)
+    void add_rows(int k, const int* start, const int* col, const double* val, const double* lo, const double* hi,
+                  int kind = 0) {
         const int m0 = m_;
+        for (int r = 0; r < k; ++r) {
+            kind_.push_back((char)kind), age_.push_back(0), dead_.push_back(0);
+            if (kind) ++live_[kind], live_nnz_ += start[r + 1] - start[r];
+        }
         for (int r = 0; r < k; ++r) {
             for (int e = start[r]; e < start[r + 1]; ++e) {
                 if (col[e] < 0 || col[e] >= n_) throw std::out_of_range("column");
@@ -89,6 +97,38 @@ public:
     }
 
     int rows() const { return m_; }
+    // learned rows alive of a kind (1 proofs, 2 conflicts)
+    int pool_live(int kind) const { return live_[kind]; }
+    long long pool_removed() const { return pool_removed_; }
+
+    // HiGHS's pool aging (HighsCutPool / HighsConflictPool::performAging):
+    // each live learned row of the kind gets a year older; past agelim it
+    // goes. While more than soft_limit rows of the kind live, the limit is
+    // lowered (not below 5) until the survivors fit. A row's age goes back
+    // to 0 whenever it tightens a bound or proves infeasibility (examine).
+    // Dead rows are skipped at once and compacted away once their entries
+    // outweigh the live learned ones. Call between propagations.
+    void age_pool(int kind, int agelim, int soft_limit) {
+        if (live_[kind] == 0) return;
+        int lim = agelim;
+        if (live_[kind] > soft_limit) {
+            std::vector<int> dist(agelim + 2, 0);
+            for (int i = 0; i < m_; ++i)
+                if (kind_[i] == kind && !dead_[i]) ++dist[std::min(age_[i] + 1, agelim + 1)];
+            int live = live_[kind];
+            for (int a = agelim + 1; a > lim; --a) live -= dist[a];
+            while (lim > 5 && live > soft_limit) live -= dist[lim], --lim;
+        }
+        for (int i = 0; i < m_; ++i) {
+            if (kind_[i] != kind || dead_[i]) continue;
+            if (++age_[i] > lim) {
+                dead_[i] = 1, --live_[kind], ++pool_removed_;
+                const int len = rstart_[i + 1] - rstart_[i];
+                live_nnz_ -= len, dead_nnz_ += len;
+            }
+        }
+        if (dead_nnz_ > std::max<long long>(4096, live_nnz_)) compact();
+    }
     int cols() const { return n_; }
     const std::vector<double>& lb() const { return lb_; }
     const std::vector<double>& ub() const { return ub_; }
@@ -287,6 +327,37 @@ private:
         }
     }
     int bad_row_ = -1, rounds_ = 0;
+    std::vector<char> kind_, dead_;
+    std::vector<int> age_;
+    int live_[3] = {0, 0, 0};
+    long long live_nnz_ = 0, dead_nnz_ = 0, pool_removed_ = 0;
+    // drop the dead rows (renumbers the rows after the first dead one)
+    void compact() {
+        clear_queue();
+        std::vector<int> rs{0}, cl;
+        std::vector<double> vl, lo, hi;
+        std::vector<char> kd, dd;
+        std::vector<int> ag;
+        std::vector<Act> act;
+        std::vector<double> span;
+        const bool keep_act = (int)act_.size() == m_;
+        for (int i = 0; i < m_; ++i) {
+            if (dead_[i]) continue;
+            for (int e = rstart_[i]; e < rstart_[i + 1]; ++e) cl.push_back(col_[e]), vl.push_back(val_[e]);
+            rs.push_back((int)cl.size());
+            lo.push_back(lo_[i]), hi.push_back(hi_[i]);
+            kd.push_back(kind_[i]), dd.push_back(0), ag.push_back(age_[i]);
+            if (keep_act) act.push_back(act_[i]), span.push_back(span_[i]);
+        }
+        m_ = (int)lo.size();
+        rstart_.swap(rs), col_.swap(cl), val_.swap(vl), lo_.swap(lo), hi_.swap(hi);
+        kind_.swap(kd), dead_.swap(dd), age_.swap(ag);
+        if (keep_act) act_.swap(act), span_.swap(span);
+        inq_.assign(m_, 0);
+        dead_nnz_ = 0;
+        bad_row_ = -1;
+        build_columns();
+    }
     long long tightened_ = 0, work_ = 0;
 
     void set_bound(int j, bool upper, double v) {
@@ -367,6 +438,13 @@ private:
             work_ += 1;
             if (!inf_hi && !inf_lo && !may_hi && !may_lo) return true;
         }
+        if (dead_[i]) return true;
+        const long long tight0 = tightened_;
+        const bool ok = examine_rows(i, s, f, hi, lo);
+        if (kind_[i] && (!ok || tightened_ > tight0)) age_[i] = 0;
+        return ok;
+    }
+    bool examine_rows(int i, int s, int f, double hi, double lo) {
         work_ += f - s;
         const Act a = activity(i);
         if ((int)act_.size() == m_) act_[i].fmin = a.fmin, act_[i].fmax = a.fmax, act_[i].nmin = a.nmin, act_[i].nmax = a.nmax;
