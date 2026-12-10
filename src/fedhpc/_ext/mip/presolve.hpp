@@ -115,7 +115,10 @@ struct PresolveStats {
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
-    int max_rounds = 200;   // rounds are cheap; doubletons chain over many (physiciansched6-2: 52)
+    // rounds are cheap; doubletons and singletons chain over many, one link
+    // a round (physiciansched6-2: 52; irish-electricity stopped at 200 with
+    // ~10 rows going a round: 84 k rows left, 44.6 k by 1000, HiGHS 44.5 k)
+    int max_rounds = 1000;
     double feas_tol = 1e-9;
     bool tighten_coefficients = true, parallel_rows = true, doubletons = true, free_singletons = true;
     bool singleton_slack = true;   // continuous column singletons of equalities leave, the row ranged
