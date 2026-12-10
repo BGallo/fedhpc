@@ -76,6 +76,7 @@ class MipOptions:
     sb_highs_reliability: int = 8
     branch_hybrid: bool = True          # HiGHS's hybrid branching score (pseudocost, conflict, cutoff, inference; degeneracy-weighted; mb6 gap 0.110 vs 0.117)
     sb_dual_weights: bool = False       # exact DSE weights at the parent before strong branching: children skip their O(m^2) init
+    sub_mip_cuts: bool = False          # RENS/RINS sub-MIPs include the LP's cut rows (HiGHS: heurlp.getLp())
     sb_degeneracy: float = 0.0            # no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off, treeq2 neutral-negative)
     sub_work_stop: bool = True            # a sub-MIP's (RENS, RINS) tree stops at its work budget, not only the wall clock
     node_lp_cold: bool = True             # a warm node LP past 3x the cold root LP's pivots goes on cold (as cut re-solves)
