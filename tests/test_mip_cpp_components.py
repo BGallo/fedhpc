@@ -482,7 +482,7 @@ def _cpp_presolve(P, **opts):
     from fedhpc.mip.presolve import Postsolve
     # the basic reductions only, so a test sees the one it switches on
     for k in ("aggregate", "probe_substitute", "parallel_cols", "enumerate", "clique_merge", "dominated_cols",
-              "dual_fix_probing", "dominated_general", "singleton_slack", "dual_bounds", "sparsify", "dominated_parallel"):
+              "dual_fix_probing", "dominated_general", "singleton_slack", "dual_bounds", "sparsify", "dominated_parallel", "dual_worst"):
         opts.setdefault(k, False)
     opts.setdefault("max_rounds", 20)
     opts.setdefault("probe_budget", 2_000_000)
@@ -672,6 +672,30 @@ def test_dominated_parallel_columns_keep_the_optimum(seed):
     P = MipProblem(sp.csr_matrix(A), lo, hi, lb, ub, c, np.ones(n0 + len(dup), dtype=bool))
     want = brute_opt(P)
     Q, post, st = _cpp_presolve(P, parallel_cols=True, dominated_parallel=True)
+    if want is None:
+        assert Q is None or brute_opt(Q) is None
+        return
+    assert Q is not None
+    got = brute_opt(Q) if Q.n else Q.offset
+    assert got == pytest.approx(want)
+    xq = min(integer_points(Q), key=Q.objective) if Q.n else np.zeros(0)
+    x = post.expand(xq)
+    assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_worst_case_dual_bounds_keep_the_optimum(seed):
+    """Columns pushed toward their cost as far as their locking rows hold for
+    any values of the others (dual_worst): fixed at a bound, or an integer
+    bound tightened; the optimum and the postsolved point stay right."""
+    from test_mip_components import brute_opt
+    rng = random.Random(3300 + seed)
+    P, x0 = random_ip(rng, rng.randint(1, 4), rng.randint(2, 5), box=3)
+    # loose rows, costs of every sign, some zero
+    P = MipProblem(P.A, P.row_lo - rng.randint(0, 6), P.row_hi + rng.randint(0, 6), P.lb, P.ub,
+                   np.array([float(rng.choice([-2, -1, 0, 0, 1, 3])) for _ in range(P.n)]), P.integer)
+    want = brute_opt(P)
+    Q, post, st = _cpp_presolve(P, dual_worst=True)
     if want is None:
         assert Q is None or brute_opt(Q) is None
         return

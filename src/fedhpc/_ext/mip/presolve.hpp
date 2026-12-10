@@ -98,7 +98,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz) X(eq_probe_rows) X(eq_probe_subs) X(near_parallel_rows) X(dominated_parallel)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz) X(eq_probe_rows) X(eq_probe_subs) X(near_parallel_rows) X(dominated_parallel) X(dual_worst)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -111,7 +111,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(int, clique_subsume_min_packs) X(bool, dominated_parallel)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(int, clique_subsume_min_packs) X(bool, dominated_parallel) X(bool, dual_worst)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -165,6 +165,7 @@ struct PresolveOptions {
     // lifted clique subsumes dropped at once (not extended themselves)
     bool clique_subsume = true;
     int clique_subsume_min_packs = 1000;
+    bool dual_worst = true;   // worst-case dual bounds (dual_worst_bounds)
     bool dominated_parallel = true;   // identical columns of different cost: the dearer fixed where the cheaper absorbs it   // ... on at least this many packing rows, nine in ten pairs
     double sparsify_seconds = 1.0;      // its work over all calls
     bool enumerate = true;              // enumeration of short binary rows
@@ -540,6 +541,11 @@ public:
             if (o_.dominated_parallel && !changed) {
                 const long long k = dominated_parallel_cols();
                 if (k) st_.dominated_parallel += k, changed = true;
+            }
+            // --- 7d. worst-case dual bounds (HiGHS's dual fixing, bounds)
+            if (o_.dual_worst && !changed) {
+                const long long k = dual_worst_bounds();
+                if (k) st_.dual_worst += k, changed = true;
             }
             // --- 8. doubleton equations
             if (o_.doubletons && !changed) {
@@ -1547,6 +1553,85 @@ private:
             g = e;
         }
         return fixed;
+    }
+
+    // Worst-case dual bounds (Achterberg et al. 4.4; HiGHS's dualFixing,
+    // hasTighterBound): a column whose cost does not ask for it to grow
+    // (c >= 0) is bounded below only by the rows locking it downwards; L,
+    // the largest value one of them needs with the other columns anywhere
+    // in their bounds, keeps them all satisfied, and going down to L only
+    // eases the other rows and costs no more. So x > L moves to max(L, lb):
+    // fixed at lb when L <= lb, else (integers) ub = ceil(L). Mirrored for
+    // c <= 0. Each argument moves one column and holds whatever the others
+    // take in their boxes, so all apply at once. supportcase12: HiGHS
+    // without the rule leaves exactly our 26.9 k x 138 k; with it 14 k x 75 k.
+    long long dual_worst_bounds() {
+        std::vector<double> amn(m_, 0.0), amx(m_, 0.0);
+        std::vector<int> nmn(m_, 0), nmx(m_, 0);
+        long long work = 0;
+        for (int i = 0; i < m_; ++i) {
+            for (const Entry& e : cur_[i]) {
+                const double a = e.second, l = lb_[e.first], u = ub_[e.first];
+                const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
+                if (std::isfinite(bmin)) amn[i] += a * bmin; else ++nmn[i];
+                if (std::isfinite(bmax)) amx[i] += a * bmax; else ++nmx[i];
+            }
+            work += (long long)cur_[i].size();
+        }
+        std::vector<std::vector<Entry>> C(n_);
+        for (int i = 0; i < m_; ++i)
+            for (const Entry& e : cur_[i]) C[e.first].push_back({i, e.second});
+        long long changes = 0;
+        for (int j = 0; j < n_; ++j) {
+            if (!col_alive_[j] || lb_[j] == ub_[j] || C[j].empty()) continue;
+            work += 2 * (long long)C[j].size();
+            for (int dir = 1; dir >= -1; dir -= 2) {   // 1: downwards (new ub), -1: upwards (new lb)
+                if (dir * c_[j] < 0) continue;
+                // the bound the locking rows need, robustly: dir 1: max of
+                // lower bounds, dir -1: min of upper bounds (as -max of -x)
+                double need = -INFINITY, tol = 1e-9;
+                for (const Entry& en : C[j]) {
+                    const int i = en.first;
+                    const double a = en.second * dir;   // as a column y = dir x
+                    // y's lower bounds come from rows with a > 0 and lo, a < 0 and hi
+                    double side, rest;
+                    if (a > 0 && std::isfinite(row_lo_[i])) {
+                        // a y + others >= lo for any others: others at their minimum
+                        const double ownmin = en.second > 0 ? en.second * lb_[j] : en.second * ub_[j];
+                        const int inf = nmn[i] - (std::isfinite(ownmin) ? 0 : 1);
+                        if (inf > 0) { need = INFINITY; break; }
+                        rest = amn[i] - (std::isfinite(ownmin) ? ownmin : 0.0);
+                        side = row_lo_[i];
+                    } else if (a < 0 && std::isfinite(row_hi_[i])) {
+                        const double ownmax = en.second > 0 ? en.second * ub_[j] : en.second * lb_[j];
+                        const int inf = nmx[i] - (std::isfinite(ownmax) ? 0 : 1);
+                        if (inf > 0) { need = INFINITY; break; }
+                        rest = amx[i] - (std::isfinite(ownmax) ? ownmax : 0.0);
+                        side = row_hi_[i];
+                    } else continue;
+                    // a y >= side - rest (a > 0) or a y <= side - rest (a < 0): y >= (side - rest) / a
+                    need = std::max(need, (side - rest) / a);
+                    tol = std::min(tol, 1e-9 / std::max(1.0, std::fabs(a)));
+                }
+                if (!(need < INFINITY)) continue;
+                const double lj = dir > 0 ? lb_[j] : -ub_[j], uj = dir > 0 ? ub_[j] : -lb_[j];
+                if (std::isfinite(lj) && need <= lj + tol) {
+                    if (dir > 0) ub_[j] = lb_[j]; else lb_[j] = ub_[j];
+                    ++changes;
+                    break;
+                }
+                if (int_[j]) {
+                    const double nb = std::ceil(need - tol);
+                    if (nb < uj - 0.5 && std::fabs(nb) < 1e9) {
+                        if (dir > 0) ub_[j] = std::max(nb, lb_[j]); else lb_[j] = std::min(-nb, ub_[j]);
+                        ++changes;
+                        break;
+                    }
+                }
+            }
+        }
+        add_work(work);
+        return changes;
     }
 
     long long parallel_cols() {
