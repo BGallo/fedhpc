@@ -653,8 +653,12 @@ private:
         cur_.assign(m_, {});
         for (int i = 0; i < m_; ++i) {
             if (!row_alive_[i]) continue;
+            // explicit zeros (coefficient tightening leaves them) are not
+            // entries: kept, a row looked longer than it is and rows parallel
+            // but for a zero were missed (neos8: 14 k parallel rows left,
+            // found only by presolving the output again)
             for (const Entry& e : R_[i])
-                if (col_alive_[e.first]) cur_[i].push_back(e);
+                if (col_alive_[e.first] && e.second != 0.0) cur_[i].push_back(e);
         }
     }
 
@@ -868,7 +872,24 @@ private:
         }
         std::vector<int> order(rows.size());
         std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return key[a] < key[b]; });
+        // rows of one key ordered by their content (columns, then normalised
+        // coefficients): the key is a sum over the entries, rows with other
+        // columns collide (time-indexed (5, 10) and (6, 9)) and, between two
+        // parallel rows in the order, hid the pair (neos8: 14 k parallel
+        // rows left, turama 17 k)
+        auto content_less = [&](int a, int b) {
+            const Row &A = cur_[rows[a]], &B = cur_[rows[b]];
+            if (A.size() != B.size()) return A.size() < B.size();
+            for (size_t k = 0; k < A.size(); ++k)
+                if (A[k].first != B[k].first) return A[k].first < B[k].first;
+            for (size_t k = 0; k < A.size(); ++k) {
+                const int64_t qa = (int64_t)std::nearbyint(A[k].second / A[0].second * 1e6);
+                const int64_t qb = (int64_t)std::nearbyint(B[k].second / B[0].second * 1e6);
+                if (qa != qb) return qa < qb;
+            }
+            return rows[a] < rows[b];
+        };
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return key[a] != key[b] ? key[a] < key[b] : content_less(a, b); });
         long long removed = 0;
         std::unordered_map<int, int> keep_of;
         for (size_t t = 0; t + 1 < order.size(); ++t) {
