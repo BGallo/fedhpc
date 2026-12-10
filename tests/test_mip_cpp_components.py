@@ -530,6 +530,80 @@ def test_presolve_keeps_the_optimum(seed, full):
     assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
 
 
+@pytest.mark.parametrize("seed", range(30))
+def test_equation_probing_keeps_the_optimum(seed):
+    """A planted equation sum_j a_j x_j + a_y y = b, its rhs midway between
+    its activity bounds and |a_y| half their range: y pins every x_j to a
+    bound, each substituted as an affine function of y (eq_probe)."""
+    from test_mip_components import brute_opt
+    rng = random.Random(900 + seed)
+    P0, x0 = random_ip(rng, rng.randint(1, 3), rng.randint(2, 4), box=3)
+    n0 = P0.n
+    cols = rng.sample(range(n0), rng.randint(2, n0))
+    a = np.zeros(n0 + 1)
+    for j in cols:
+        a[j] = rng.choice([-3, -2, -1, 1, 2, 3])
+    width = sum(abs(a[j]) * (P0.ub[j] - P0.lb[j]) for j in cols)
+    a[n0] = width * rng.choice([-1, 1])
+    L = sum(min(a[j] * P0.lb[j], a[j] * P0.ub[j]) for j in range(n0 + 1) if j != n0) + min(0.0, a[n0])
+    b = L + width
+    A = sp.vstack([sp.hstack([P0.A, sp.csr_matrix((P0.m, 1))]), sp.csr_matrix(a.reshape(1, -1))]).tocsr()
+    P = MipProblem(A, np.append(P0.row_lo, b), np.append(P0.row_hi, b), np.append(P0.lb, 0.0), np.append(P0.ub, 1.0),
+                   np.append(P0.c, rng.randint(-5, 5)), np.ones(n0 + 1, dtype=bool))
+    want = brute_opt(P)
+    Q, post, st = _cpp_presolve(P, eq_probe=True)
+    assert st["eq_probe_subs"] > 0 or Q is None or want is None or st["fixed_cols"] > 0
+    if want is None:
+        assert Q is None or brute_opt(Q) is None
+        return
+    assert Q is not None
+    got = brute_opt(Q) if Q.n else Q.offset
+    assert got == pytest.approx(want)
+    xq = min(integer_points(Q), key=Q.objective) if Q.n else np.zeros(0)
+    x = post.expand(xq)
+    assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_near_parallel_rows_keep_the_optimum(seed):
+    """Row k = lam * row e on their shared columns, each with singleton
+    columns of its own, e an equation: e's multiple added to k cancels the
+    shared part (near_parallel)."""
+    from test_mip_components import brute_opt
+    rng = random.Random(1300 + seed)
+    P0, x0 = random_ip(rng, rng.randint(1, 2), rng.randint(2, 3), box=2)
+    n0 = P0.n
+    shared = rng.sample(range(n0), rng.randint(1, n0))
+    e = np.zeros(n0 + 2)
+    for j in shared:
+        e[j] = rng.choice([-2, -1, 1, 2, 3])
+    lam = rng.choice([-2.0, -1.0, 1.0, 2.0, 0.5])
+    k = lam * e
+    e[n0] = rng.choice([-1, 1, 2]) if rng.random() < 0.7 else 0.0   # e's singleton (or none)
+    k[n0 + 1] = rng.choice([-1, 1, 3])                               # k's singleton
+    be = float(e[:n0] @ x0 + e[n0] * 1)
+    kk = float(k[:n0] @ x0 + k[n0 + 1] * 1)
+    if rng.random() < 0.5:
+        klo, khi = kk - rng.randint(0, 2), INF
+    else:
+        klo, khi = kk, kk
+    A = sp.vstack([sp.hstack([P0.A, sp.csr_matrix((P0.m, 2))]), sp.csr_matrix(np.vstack([e, k]))]).tocsr()
+    P = MipProblem(A, np.append(P0.row_lo, [be, klo]), np.append(P0.row_hi, [be, khi]), np.append(P0.lb, [0.0, 0.0]),
+                   np.append(P0.ub, [2.0, 2.0]), np.append(P0.c, [rng.randint(-3, 3), rng.randint(-3, 3)]),
+                   np.ones(n0 + 2, dtype=bool))
+    want = brute_opt(P)
+    Q, post, st = _cpp_presolve(P, near_parallel=True)
+    if want is None:
+        assert Q is None or brute_opt(Q) is None
+        return
+    assert Q is not None
+    got = brute_opt(Q) if Q.n else Q.offset
+    assert got == pytest.approx(want)
+    xq = min(integer_points(Q), key=Q.objective) if Q.n else np.zeros(0)
+    x = post.expand(xq)
+    assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
+
+
 def test_clique_merge_keeps_a_ranged_rows_other_side_valid():
     """0 <= x1 + x2 <= 1 with x1 <= x3, x2 <= x3: clique merging lifts
     1 - x3 into the packing row (x1 + x2 - x3 <= 0). Its lower side 0 no

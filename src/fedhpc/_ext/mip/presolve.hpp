@@ -97,7 +97,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz) X(eq_probe_rows) X(eq_probe_subs) X(near_parallel_rows)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -110,7 +110,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -145,6 +145,17 @@ struct PresolveOptions {
     // HiGHS's sparsify: multiples of equations added to rows they cancel
     // nonzeros of (sparsify()); before probing and after each probing call
     bool sparsify = true;
+    // simple probing on single equations (Achterberg et al. 2020, sec. 3.6;
+    // HiGHS rowPresolve): an equation whose rhs is midway between its
+    // activity bounds, with a binary of coefficient half that range, pins
+    // every other column to a bound at either value of the binary; they are
+    // substituted as affine functions of it (highschool1-aigio: rows
+    // x1 + .. + x5 - 5 y = 0 over binaries, 262 k columns)
+    bool eq_probe = false;
+    // rows parallel but for singleton columns (HiGHS's "nearly parallel"
+    // rows, HPresolveParallelRowsAndCols): an equation's multiple added to
+    // the other row cancels their shared columns, leaving its singletons
+    bool near_parallel = false;
     double sparsify_seconds = 1.0;      // its work over all calls
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
@@ -503,6 +514,11 @@ public:
                 }
                 if (k) st_.parallel_rows += k, changed = true;
             }
+            // --- 7a. nearly parallel rows (but for singleton columns)
+            if (o_.near_parallel && !changed) {
+                const long long k = near_parallel_rows();
+                if (k) st_.near_parallel_rows += k, changed = true;
+            }
             // --- 7b. parallel columns (identical, of equal cost and type):
             //         merged into one with the bounds summed (HiGHS's
             //         parallel columns; krka: 6435, physiciansched6-2: 30191)
@@ -518,6 +534,11 @@ public:
                     break;
                 }
                 if (k) st_.doubletons += k, changed = true;
+            }
+            // --- 8b. simple probing on single equations
+            if (o_.eq_probe && !changed) {
+                const long long k = equation_probing();
+                if (k) changed = true;
             }
             // --- 9. implied-free continuous column singletons in equalities
             if (o_.free_singletons && !changed) {
@@ -706,6 +727,117 @@ private:
             }
         }
         return count;
+    }
+
+    // Rows i, k with the same columns and proportional coefficients but for
+    // their singleton columns (columns in no other row), one an equation e:
+    // the other row r gets -lam e added (lam = r's coefficient over e's on a
+    // shared column), the shared columns cancel and r keeps its singletons
+    // plus e's scaled ones (then a singleton row, a doubleton, or rows of
+    // singletons only). As HiGHS: at most one singleton in each row unless
+    // the equation has none (then nothing is filled in); with one singleton
+    // in each, one of the two must be the equation. Each row takes part in
+    // one addition a call. Only multiples of equations are added: the
+    // feasible set is the same and the postsolve has nothing to undo.
+    long long near_parallel_rows() {
+        std::vector<int> cnt(n_, 0);
+        long long work = 0;
+        for (int i = 0; i < m_; ++i)
+            for (const Entry& e : cur_[i]) ++cnt[e.first];
+        std::vector<int> rows, nsing(m_, 0), nshared(m_, 0);
+        std::vector<int64_t> key;
+        const uint64_t mask = (1ULL << 40) - 1;
+        for (int i = 0; i < m_; ++i) {
+            if (!row_alive_[i] || cur_[i].size() < 2) continue;
+            work += (long long)cur_[i].size();
+            double scale = 0.0;
+            uint64_t h = 0;
+            int ns = 0, nn = 0;
+            for (const Entry& e : cur_[i]) {
+                if (cnt[e.first] == 1) {
+                    ++ns;
+                    continue;
+                }
+                if (scale == 0.0) scale = e.second;
+                const int64_t q = (int64_t)std::nearbyint(e.second / scale * 1e6);
+                h += ((uint64_t)(int64_t)e.first * 1000003ULL + (uint64_t)q * 7919ULL) & mask;
+                ++nn;
+            }
+            if (nn == 0) continue;
+            nsing[i] = ns, nshared[i] = nn;
+            rows.push_back(i);
+            key.push_back((int64_t)(h * 131ULL + (uint64_t)nn));
+        }
+        add_work(4 * work);
+        std::vector<int> order(rows.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return key[a] < key[b] || (key[a] == key[b] && rows[a] < rows[b]); });
+        auto is_eq = [&](int i) { return row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i]); };
+        // the non-singleton parts parallel: lam with r = lam e on them
+        auto parallel = [&](int e, int r, double& lam) {
+            const Row &A = cur_[e], &B = cur_[r];
+            size_t a = 0, b = 0;
+            lam = 0.0;
+            while (true) {
+                while (a < A.size() && cnt[A[a].first] == 1) ++a;
+                while (b < B.size() && cnt[B[b].first] == 1) ++b;
+                if (a == A.size() || b == B.size()) return a == A.size() && b == B.size() && lam != 0.0;
+                if (A[a].first != B[b].first) return false;
+                if (lam == 0.0) lam = B[b].second / A[a].second;
+                else if (std::fabs(B[b].second - lam * A[a].second) > 1e-9 * std::max(1.0, std::fabs(B[b].second))) return false;
+                ++a, ++b;
+            }
+        };
+        std::vector<char> busy(m_, 0);
+        long long done = 0;
+        for (size_t g = 0; g < order.size();) {
+            size_t h = g;
+            while (h < order.size() && key[order[h]] == key[order[g]]) ++h;
+            for (size_t p = g; p < h; ++p)
+                for (size_t q = p + 1; q < h; ++q) {
+                    const int i = rows[order[p]], k = rows[order[q]];
+                    if (busy[i] || busy[k]) continue;
+                    const int si = nsing[i], sk = nsing[k];
+                    if (si == 0 && sk == 0) continue;   // parallel rows proper (parallel_rows)
+                    int e = -1;
+                    if (si > 1 || sk > 1) {
+                        if (si == 0 && is_eq(i)) e = i;
+                        else if (sk == 0 && is_eq(k)) e = k;
+                    } else {
+                        if (is_eq(i)) e = i;
+                        else if (is_eq(k)) e = k;
+                    }
+                    if (e < 0) continue;
+                    const int r = e == i ? k : i;
+                    // only when r gets shorter (e's singletons fewer than the
+                    // shared columns): two doubleton equations sharing a column,
+                    // each with a singleton, went back and forth for every
+                    // round (physiciansched3-3: 200 rounds, probing never ran)
+                    if (nsing[e] >= nshared[e]) continue;
+                    double lam;
+                    if (!parallel(e, r, lam) || !(1e-3 <= std::fabs(lam) && std::fabs(lam) <= 1e3)) continue;
+                    // r -= lam e over R_ (entries of dead columns kept as they are)
+                    std::vector<char> shared(n_, 0);
+                    for (const Entry& x : cur_[e]) shared[x.first] = 1;
+                    Row nr;
+                    for (const Entry& x : R_[r]) {
+                        if (!col_alive_[x.first]) nr.push_back(x);
+                        else if (!shared[x.first]) nr.push_back(x);
+                        else if (cnt[x.first] == 1) nr.push_back(x);   // cannot be: e's and r's columns differ there
+                    }
+                    for (const Entry& x : cur_[e])
+                        if (cnt[x.first] == 1) nr.push_back({x.first, -lam * x.second});
+                    std::sort(nr.begin(), nr.end(), [](const Entry& a, const Entry& b) { return a.first < b.first; });
+                    const double b = row_hi_[e];
+                    row_lo_[r] -= lam * b, row_hi_[r] -= lam * b;
+                    R_[r].swap(nr);
+                    busy[e] = busy[r] = 1;
+                    ++done;
+                }
+            g = h;
+        }
+        if (done) build_cur();
+        return done;
     }
 
     // --------------------------------------------------------- parallel rows
@@ -1015,6 +1147,69 @@ private:
         substitute(subs);
         for (const auto& s : subs) col_alive_[s.j] = 0, stack_.push_back(s);
         for (int i : drop) row_alive_[i] = 0;
+        return (long long)subs.size();
+    }
+
+    // An equation sum_j a_j x_j = b with finite bounds on every column, its
+    // activity range [L, U] centred on b (L + U = 2 b), and a binary y
+    // (integer, ub - lb = 1) with |a_y| = U - b: y at one end puts the rest
+    // of the row at its minimum activity, at the other at its maximum, so
+    // each other column sits at the bound giving that: x = ub - (ub - lb)
+    // (y - y_lb) when a_x has a_y's sign, x = lb + (ub - lb)(y - y_lb) when
+    // not. Each is substituted out (its bounds hold for either y) and the
+    // row, now an identity, dropped. One batch: no column in two
+    // substitutions, no substituted column as another's y.
+    long long equation_probing() {
+        std::vector<char> used(n_, 0);
+        std::vector<Postsolve::Sub> subs;
+        std::vector<int> drop;
+        long long scanned = 0;
+        for (int i = 0; i < m_; ++i) {
+            if (!(row_alive_[i] && cur_[i].size() >= 3 && row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i]))) continue;
+            const Row& r = cur_[i];
+            scanned += (long long)r.size();
+            double L = 0.0, U = 0.0, amax = 0.0;
+            bool ok = true;
+            for (const Entry& e : r) {
+                const double l = lb_[e.first], u = ub_[e.first];
+                if (!std::isfinite(l) || !std::isfinite(u) || l == u || used[e.first]) {
+                    ok = false;
+                    break;
+                }
+                L += e.second > 0 ? e.second * l : e.second * u;
+                U += e.second > 0 ? e.second * u : e.second * l;
+                amax = std::max(amax, std::fabs(e.second));
+            }
+            if (!ok) continue;
+            const double b = row_hi_[i], half = U - b;
+            const double tol = 1e-9 * std::max({1.0, std::fabs(L), std::fabs(U), amax});
+            if (!(half > tol) || std::fabs(L + U - 2.0 * b) > tol) continue;
+            int y = -1;
+            double ay = 0.0;
+            for (const Entry& e : r)
+                if (int_[e.first] && std::fabs(ub_[e.first] - lb_[e.first] - 1.0) < 1e-12 &&
+                    std::fabs(std::fabs(e.second) - half) <= tol) {
+                    y = e.first, ay = e.second;
+                    break;
+                }
+            if (y < 0) continue;
+            const double yl = lb_[y];
+            for (const Entry& e : r) {
+                if (e.first == y) continue;
+                const double l = lb_[e.first], u = ub_[e.first], w = u - l;
+                if ((e.second > 0) == (ay > 0)) subs.push_back({e.first, {y}, {-w}, u + w * yl});
+                else subs.push_back({e.first, {y}, {w}, l - w * yl});
+            }
+            for (const Entry& e : r) used[e.first] = 1;
+            drop.push_back(i);
+        }
+        add_work(2 * scanned);
+        if (subs.empty()) return 0;
+        substitute(subs);
+        for (const auto& s : subs) col_alive_[s.j] = 0, stack_.push_back(s);
+        for (int i : drop) row_alive_[i] = 0;
+        st_.eq_probe_rows += (long long)drop.size();
+        st_.eq_probe_subs += (long long)subs.size();
         return (long long)subs.size();
     }
 
