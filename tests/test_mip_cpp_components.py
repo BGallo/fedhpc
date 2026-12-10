@@ -482,7 +482,7 @@ def _cpp_presolve(P, **opts):
     from fedhpc.mip.presolve import Postsolve
     # the basic reductions only, so a test sees the one it switches on
     for k in ("aggregate", "probe_substitute", "parallel_cols", "enumerate", "clique_merge", "dominated_cols",
-              "dual_fix_probing", "dominated_general", "singleton_slack", "dual_bounds", "sparsify"):
+              "dual_fix_probing", "dominated_general", "singleton_slack", "dual_bounds", "sparsify", "dominated_parallel"):
         opts.setdefault(k, False)
     opts.setdefault("max_rounds", 20)
     opts.setdefault("probe_budget", 2_000_000)
@@ -631,6 +631,47 @@ def test_clique_merge_on_graph_packings_keeps_the_optimum(seed, subsume):
                    np.array([float(-rng.randint(1, 6)) for _ in range(n)]), np.ones(n, dtype=bool))
     want = brute_opt(P)
     Q, post, st = _cpp_presolve(P, clique_merge=True, clique_subsume=subsume, clique_subsume_min_packs=0, probing=True)
+    if want is None:
+        assert Q is None or brute_opt(Q) is None
+        return
+    assert Q is not None
+    got = brute_opt(Q) if Q.n else Q.offset
+    assert got == pytest.approx(want)
+    xq = min(integer_points(Q), key=Q.objective) if Q.n else np.zeros(0)
+    x = post.expand(xq)
+    assert P.is_feasible(x) and P.objective(x) == pytest.approx(want)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_dominated_parallel_columns_keep_the_optimum(seed):
+    """Copies of columns with other costs (and bounds): the dearer copy is
+    fixed at its lower bound where the rows' bound on the pair's sum lets
+    the cheaper one take it all (dominated_parallel)."""
+    from test_mip_components import brute_opt
+    rng = random.Random(2100 + seed)
+    P0, x0 = random_ip(rng, rng.randint(1, 3), rng.randint(2, 3), box=2)
+    n0 = P0.n
+    dup = rng.sample(range(n0), rng.randint(1, n0))
+    A0 = P0.A.toarray()
+    A = np.hstack([A0, A0[:, dup]])
+    lb = np.append(P0.lb, [float(rng.randint(0, 1)) for _ in dup])
+    ub = np.append(P0.ub, [lb[n0 + t] + rng.randint(0, 2) for t in range(len(dup))])
+    c = np.append(P0.c, [P0.c[j] + rng.choice([-2, -1, 1, 2, 3]) for j in dup])
+    lo, hi = P0.row_lo.copy(), P0.row_hi.copy()
+    # mostly a row holding a pair's sum to the original's box (both columns
+    # 1 there, so still identical): the cheaper one can take it all
+    extra = []
+    for t, j in enumerate(dup):
+        if rng.random() < 0.7:
+            r = np.zeros(n0 + len(dup)); r[j] = r[n0 + t] = 1.0
+            extra.append(r)
+    if extra:
+        A = np.vstack([A, np.array(extra)])
+        lo = np.append(lo, [-INF] * len(extra))
+        hi = np.append(hi, [float(r[:n0] @ P0.ub) for r in extra])   # the original's upper bound
+    P = MipProblem(sp.csr_matrix(A), lo, hi, lb, ub, c, np.ones(n0 + len(dup), dtype=bool))
+    want = brute_opt(P)
+    Q, post, st = _cpp_presolve(P, parallel_cols=True, dominated_parallel=True)
     if want is None:
         assert Q is None or brute_opt(Q) is None
         return

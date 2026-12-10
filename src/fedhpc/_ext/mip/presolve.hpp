@@ -98,7 +98,7 @@ struct Postsolve {
 #define FEDMIP_PRESOLVE_STAT_FIELDS(X)                                                                  \
     X(rounds) X(fixed_cols) X(removed_rows) X(singleton_rows) X(dual_fixed) X(coef_tightened)           \
     X(bounds_tightened) X(parallel_rows) X(doubletons) X(free_singletons) X(singleton_slacks) X(aggregated) X(probed) X(probe_fixed)      \
-    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz) X(eq_probe_rows) X(eq_probe_subs) X(near_parallel_rows)
+    X(probe_tightened) X(probe_substituted) X(parallel_cols) X(enumerated) X(enum_tightened) X(enum_substituted) X(clique_lifted) X(clique_rows_removed) X(clique_fixed) X(dominated_cols) X(dominated_general) X(probe_cliques) X(probe_imp_fixed) X(dual_bounds) X(sparsify_rows) X(sparsify_nz) X(eq_probe_rows) X(eq_probe_subs) X(near_parallel_rows) X(dominated_parallel)
 
 struct PresolveStats {
 #define FEDMIP_FIELD(f) long long f = 0;
@@ -111,7 +111,7 @@ struct PresolveStats {
 
 #define FEDMIP_PRESOLVE_OPTION_FIELDS(X)                                                                \
     X(int, max_rounds) X(double, feas_tol) X(bool, tighten_coefficients) X(bool, parallel_rows)         \
-    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(int, clique_subsume_min_packs)            \
+    X(bool, doubletons) X(bool, free_singletons) X(bool, singleton_slack) X(bool, aggregate) X(bool, probing) X(bool, probe_substitute) X(bool, parallel_cols) X(bool, enumerate) X(bool, clique_merge) X(double, clique_seconds) X(double, clique_lift_share) X(bool, dominated_cols) X(bool, dominated_general) X(double, aggregate_seconds) X(double, max_seconds) X(bool, dual_fix_probing) X(bool, dual_fix_meter) X(double, dual_fix_seconds) X(int, enum_max_rows) X(int, enum_max_fails) X(long long, enum_budget) X(double, enum_seconds) X(long long, probe_budget) X(int, probe_max_calls) X(int, probe_rounds) X(bool, probe_cliques) X(bool, probe_implications) X(bool, probe_after_merge) X(bool, dual_bounds) X(bool, wind_down) X(bool, sparsify) X(double, sparsify_seconds) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(int, clique_subsume_min_packs) X(bool, dominated_parallel)            \
     X(double, max_ratio) X(double, work_rate) X(double, hard_seconds)
 
 struct PresolveOptions {
@@ -164,7 +164,8 @@ struct PresolveOptions {
     // the members' neighbourhoods, a shuffled greedy order, and the rows a
     // lifted clique subsumes dropped at once (not extended themselves)
     bool clique_subsume = true;
-    int clique_subsume_min_packs = 1000;   // ... on at least this many packing rows, nine in ten pairs
+    int clique_subsume_min_packs = 1000;
+    bool dominated_parallel = true;   // identical columns of different cost: the dearer fixed where the cheaper absorbs it   // ... on at least this many packing rows, nine in ten pairs
     double sparsify_seconds = 1.0;      // its work over all calls
     bool enumerate = true;              // enumeration of short binary rows
     // set-packing rows extended by the clique table, subsumed ones dropped (HiGHS's
@@ -534,6 +535,11 @@ public:
             if (o_.parallel_cols && !changed) {
                 const long long k = parallel_cols();
                 if (k) st_.parallel_cols += k, changed = true;
+            }
+            // --- 7c. dominated parallel columns (identical, costs differ)
+            if (o_.dominated_parallel && !changed) {
+                const long long k = dominated_parallel_cols();
+                if (k) st_.dominated_parallel += k, changed = true;
             }
             // --- 8. doubleton equations
             if (o_.doubletons && !changed) {
@@ -1451,6 +1457,96 @@ private:
         st_.singleton_slacks += (long long)ranged.size();
         if (!ranged.empty()) build_cur();
         return (long long)subs.size();
+    }
+
+    // Columns a, b with the same entries and type, c_a < c_b (minimised):
+    // with U the bound the rows imply on x_a + x_b (the other columns at
+    // their bounds), x_b > lb_b moves into x_a (rows unchanged, the cost no
+    // higher) whenever U - lb_b <= ub_a, so x_b is fixed at lb_b (HiGHS's
+    // dominated parallel columns). nw04 (set partitioning): 31.7 k
+    // duplicate columns of higher cost left, 77.9 k columns vs HiGHS 46.2 k.
+    long long dominated_parallel_cols() {
+        std::vector<std::vector<Entry>> C(n_);
+        for (int i = 0; i < m_; ++i)
+            for (const Entry& e : cur_[i]) C[e.first].push_back({i, e.second});
+        std::vector<std::pair<uint64_t, int>> h;
+        for (int j = 0; j < n_; ++j) {
+            if (!col_alive_[j] || C[j].empty() || lb_[j] == ub_[j] || !std::isfinite(lb_[j])) continue;
+            uint64_t x = 1469598103934665603ULL ^ (uint64_t)int_[j];
+            auto mix = [&](uint64_t v) { x = (x ^ v) * 1099511628211ULL; };
+            for (const Entry& e : C[j]) {
+                uint64_t vb;
+                double v = e.second;
+                std::memcpy(&vb, &v, 8);
+                mix((uint64_t)e.first), mix(vb);
+            }
+            h.push_back({x, j});
+        }
+        std::sort(h.begin(), h.end());
+        add_work(4 * (long long)h.size());
+        // row activity bounds: finite part and count of infinite terms
+        std::vector<double> amn, amx;
+        std::vector<int> nmn, nmx;
+        auto activity = [&] {
+            amn.assign(m_, 0.0), amx.assign(m_, 0.0), nmn.assign(m_, 0), nmx.assign(m_, 0);
+            for (int i = 0; i < m_; ++i)
+                for (const Entry& e : cur_[i]) {
+                    const double a = e.second, l = lb_[e.first], u = ub_[e.first];
+                    const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
+                    if (std::isfinite(bmin)) amn[i] += a * bmin; else ++nmn[i];
+                    if (std::isfinite(bmax)) amx[i] += a * bmax; else ++nmx[i];
+                }
+        };
+        bool have_act = false;
+        long long fixed = 0;
+        for (size_t g = 0; g < h.size();) {
+            size_t e = g;
+            while (e < h.size() && h[e].first == h[g].first) ++e;
+            if (e - g >= 2) {
+                std::vector<int> grp;
+                for (size_t t = g; t < e; ++t) grp.push_back(h[t].second);
+                std::sort(grp.begin(), grp.end(), [&](int a, int b) { return c_[a] < c_[b] || (c_[a] == c_[b] && a < b); });
+                for (size_t p = 0; p < grp.size(); ++p) {
+                    const int a = grp[p];
+                    if (ub_[a] == lb_[a]) continue;
+                    for (size_t q = p + 1; q < grp.size(); ++q) {
+                        const int b = grp[q];
+                        if (!(c_[b] > c_[a]) || ub_[b] == lb_[b] || C[b] != C[a]) continue;
+                        if (int_[a] && lb_[b] != std::floor(lb_[b])) continue;
+                        if (!have_act) activity(), have_act = true;
+                        // U: the rows' bound on z = x_a + x_b
+                        double U = INFINITY;
+                        for (const Entry& en : C[a]) {
+                            const int i = en.first;
+                            const double v = en.second;
+                            const double la = lb_[a], ua = ub_[a], lbb = lb_[b], ubb = ub_[b];
+                            // the others' least / greatest v-weighted activity
+                            auto own_min = [&](double l, double u) { return v > 0 ? v * l : v * u; };
+                            auto own_max = [&](double l, double u) { return v > 0 ? v * u : v * l; };
+                            if (v > 0 && std::isfinite(row_hi_[i])) {
+                                int inf = nmn[i] - (std::isfinite(own_min(la, ua)) ? 0 : 1) - (std::isfinite(own_min(lbb, ubb)) ? 0 : 1);
+                                if (inf > 0) continue;
+                                const double rest = amn[i] - (std::isfinite(own_min(la, ua)) ? own_min(la, ua) : 0.0) -
+                                                    (std::isfinite(own_min(lbb, ubb)) ? own_min(lbb, ubb) : 0.0);
+                                U = std::min(U, (row_hi_[i] - rest) / v);
+                            } else if (v < 0 && std::isfinite(row_lo_[i])) {
+                                int inf = nmx[i] - (std::isfinite(own_max(la, ua)) ? 0 : 1) - (std::isfinite(own_max(lbb, ubb)) ? 0 : 1);
+                                if (inf > 0) continue;
+                                const double rest = amx[i] - (std::isfinite(own_max(la, ua)) ? own_max(la, ua) : 0.0) -
+                                                    (std::isfinite(own_max(lbb, ubb)) ? own_max(lbb, ubb) : 0.0);
+                                U = std::min(U, (row_lo_[i] - rest) / v);
+                            }
+                        }
+                        add_work((long long)C[a].size());
+                        if (!(U - lb_[b] <= ub_[a] + 1e-9 * (1.0 + std::fabs(ub_[a])))) continue;
+                        ub_[b] = lb_[b];   // fixed (step 1 removes it)
+                        ++fixed;
+                    }
+                }
+            }
+            g = e;
+        }
+        return fixed;
     }
 
     long long parallel_cols() {
