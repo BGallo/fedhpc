@@ -427,7 +427,8 @@ public:
         }
         return mx;
     }
-    int factor(const std::vector<double>& d, double reg_diag, double tiny) {
+    // extra (optional): a diagonal added per row (original index)
+    int factor(const std::vector<double>& d, double reg_diag, double tiny, const std::vector<double>* extra = nullptr) {
         const auto& cstart = *cstart_;
         const auto& cpos = *cpos_;
         const auto& cval = *cval_;
@@ -449,6 +450,7 @@ public:
                 const int q = f + c;
                 double* Fc = &F[(size_t)c * r];
                 Fc[c] += reg_diag;
+                if (extra) Fc[c] += (*extra)[perm_[q]];
                 for (int t = arstart_[q]; t < arstart_[q + 1]; ++t) {
                     const int k = arcol_[t];
                     const double dk = d[k];

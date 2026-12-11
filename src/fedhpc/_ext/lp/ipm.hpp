@@ -53,7 +53,15 @@ struct IpmOptions {
     // (the old value) is ~0.1 absolute once D spans 1e12: rows whose columns
     // all sit at bounds got no primal direction and the primal infeasibility
     // stalled (lotfi, greenbea, maros, pilot4, vtpbase ...: 14 Netlib LPs)
-    double reg = 0.0;   // a row of the normal matrix with this many times the median degree is dense
+    double reg = 0.0;
+    // dense columns (more than max(30, dense_col_mult sqrt(m)) entries, at
+    // most max(50, n / 100) of them, a block the direct factor would pay
+    // over max_flops / 10 for) stay out of the factor: it holds the sparse
+    // part (regularised 1e-10; the dense diagonal on rows it leaves
+    // uncovered) and the normal equations are solved by conjugate gradients
+    // preconditioned with it. fit2p (23 columns of 3000, refused at 4.5e9
+    // flops) runs now but does not converge: CG stalls near the end
+    double dense_col_mult = 10.0;   // a row of the normal matrix with this many times the median degree is dense
     // work units (0: none): an iteration costs kIpmWorkPerFlop x its
     // factorisation's flops (symbolic, so the cap is deterministic); a budget
     // for fewer than min_budget_iter iterations refuses after the analysis
@@ -74,6 +82,8 @@ struct IpmResult {
     int dense_rows = 0;
     bool supernodal = false;
     int correctors = 0;   // centrality correctors accepted
+    int dense_cols = 0;   // columns kept out of the factor (conjugate gradients)
+    long long cg_iterations = 0;
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
 
@@ -187,12 +197,30 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         const int* ix = M.col_idx(j);
         for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) rowcols[ix[t]].push_back(k);
     }
+    std::vector<char> dcol(n, 0);
+    int ndcol = 0;
+    if (o.dense_col_mult > 0) {
+        const double thr = std::max(30.0, o.dense_col_mult * std::sqrt((double)m));
+        for (int k = 0; k < n; ++k)
+            if (M.col_nnz(act[k]) > thr) dcol[k] = 1, ++ndcol;
+        // only when the dense block would cost the direct factor more than
+        // a tenth of max_flops (fit1p's 627-row block: the direct factor,
+        // 14 iterations; through CG 5.7 k CG steps)
+        int maxnz = 0;
+        for (int k = 0; k < n; ++k)
+            if (dcol[k]) maxnz = std::max(maxnz, M.col_nnz(act[k]));
+        const double dense_flops = (double)maxnz * maxnz * maxnz / 6.0;
+        if (ndcol > std::max(50, n / 100) || dense_flops <= 0.1 * o.max_flops)
+            std::fill(dcol.begin(), dcol.end(), 0), ndcol = 0;
+    }
+    res.dense_cols = ndcol;
     std::vector<std::vector<int>> adj(m);
     {
         std::vector<int> mark(m, -1);
         double work = 0.0;
         for (int i = 0; i < m; ++i) {
             for (int k : rowcols[i]) {
+                if (dcol[k]) continue;
                 const int j = act[k];
                 const int* ix = M.col_idx(j);
                 const int nz = M.col_nnz(j);
@@ -344,17 +372,90 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     if (use_sn) sn.set_columns(n, cstart, cpos, cval);
     // A D A' + reg (1 + max diag) I factorised; pivots under tiny (1 +
     // max diag) replaced (their count returned)
+    std::vector<double> dsp, edia;   // dinv without the dense columns; their diagonal by row
+    const std::vector<double>* cur_dinv = nullptr;
     auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny) {
-        if (use_sn) {
-            maxdiag = sn.max_diag(dinv);
-            return sn.factor(dinv, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag));
+        cur_dinv = &dinv;
+        const std::vector<double>* d = &dinv;
+        const std::vector<double>* ed = nullptr;
+        if (ndcol) {
+            dsp = dinv;
+            edia.assign(m, 0.0);
+            std::vector<double> sdia(m, 0.0);
+            for (int k = 0; k < n; ++k) {
+                const bool dk = dcol[k];
+                if (dk) dsp[k] = 0.0;
+                for (int t = cstart[k]; t < cstart[k + 1]; ++t)
+                    (dk ? edia : sdia)[ROW(cpos[t])] += dinv[k] * cval[t] * cval[t];
+            }
+            // the preconditioner is the sparse part itself (then M^-1 N is
+            // the identity plus rank <= dense columns: that many CG steps);
+            // the dense diagonal only on rows the sparse part leaves
+            // (nearly) uncovered (all of it there broke that structure:
+            // fit2p 38 k CG steps, no convergence)
+            for (int i = 0; i < m; ++i)
+                if (sdia[i] > 1e-8 * edia[i]) edia[i] = 0.0;
+            d = &dsp, ed = &edia;
+            // a preconditioner may be regularised (CG corrects it): the
+            // sparse part alone is often singular (a transportation block
+            // once per component), and a replaced tiny pivot zeroes a
+            // direction CG then cannot reach
+            reg = std::max(reg, 1e-10);
         }
-        assemble(dinv, reg);
+        if (use_sn) {
+            maxdiag = sn.max_diag(*d);
+            if (ed) for (double v : *ed) maxdiag = std::max(maxdiag, v);
+            return sn.factor(*d, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag), ed);
+        }
+        assemble(*d, reg);
+        if (ed)
+            for (int p = 0; p < m; ++p) ch.at(p, p) += (*ed)[ROW(p)], maxdiag = std::max(maxdiag, ch.at(p, p));
         return ch.factor(tiny * (1.0 + maxdiag));
     };
-    auto SOLVE = [&](std::vector<double>& v) {
+    auto SOLVE0 = [&](std::vector<double>& v) {
         if (use_sn) sn.solve(v);
         else ch.solve(v);
+    };
+    // A D A' v = r: the factor's solve, or (dense columns) conjugate
+    // gradients on the whole matrix preconditioned with it
+    std::vector<double> cg_r, cg_z, cg_p, cg_q, cg_t, cg_x;
+    auto SOLVE = [&](std::vector<double>& v) {
+        if (!ndcol || !cur_dinv) {
+            SOLVE0(v);
+            return;
+        }
+        const std::vector<double>& dv = *cur_dinv;
+        cg_r = v;
+        cg_x.assign(m, 0.0);
+        double rn0 = 0.0;
+        for (double a : cg_r) rn0 = std::max(rn0, std::fabs(a));
+        if (rn0 == 0.0) return;
+        cg_z = cg_r;
+        SOLVE0(cg_z);
+        cg_p = cg_z;
+        double rz = 0.0;
+        for (int i = 0; i < m; ++i) rz += cg_r[i] * cg_z[i];
+        for (int it = 0; it < 10 * ndcol + 50; ++it) {
+            ATy(cg_p, cg_t);
+            for (int k = 0; k < n; ++k) cg_t[k] *= dv[k];
+            Ax(cg_t, cg_q);
+            double pq = 0.0;
+            for (int i = 0; i < m; ++i) pq += cg_p[i] * cg_q[i];
+            if (!(pq > 0.0)) break;
+            const double al = rz / pq;
+            double rn = 0.0;
+            for (int i = 0; i < m; ++i) cg_x[i] += al * cg_p[i], cg_r[i] -= al * cg_q[i], rn = std::max(rn, std::fabs(cg_r[i]));
+            ++res.cg_iterations;
+            if (rn <= 1e-12 * rn0) break;
+            cg_z = cg_r;
+            SOLVE0(cg_z);
+            double rz2 = 0.0;
+            for (int i = 0; i < m; ++i) rz2 += cg_r[i] * cg_z[i];
+            const double be = rz2 / rz;
+            rz = rz2;
+            for (int i = 0; i < m; ++i) cg_p[i] = cg_z[i] + be * cg_p[i];
+        }
+        v = cg_x;
     };
     // ---- starting point (Mehrotra's: least squares, shifted inside)
     std::vector<double> x(n, 0.0), y(m, 0.0), zl(n, 0.0), zu(n, 0.0);
