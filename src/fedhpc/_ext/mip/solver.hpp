@@ -2145,7 +2145,11 @@ private:
             dop.round_binaries_up = false;
             if (root_dive(dop, phase(0.05).min(end), y)) try_solution(y, "dive_nearest");
         }
-        if (!have_inc_) {
+        // HiGHS's rule: the pump only while no upper limit is known (a
+        // restart's or a sub-MIP's cutoff is a known solution's value: the
+        // pump, which looks for any point, found none better on
+        // AF_N50_M5_R4's restart in 1.3 of its 3.8 s), and not in sub-MIPs
+        if (!have_inc_ && !std::isfinite(inc_obj_) && !o.sub_mip) {
             Timed t(*this, "feasibility_pump");
             if (feasibility_pump(P, lp, x, root_lb_, root_ub_, end, prop_.get(), y)) try_solution(y, "feasibility_pump");
         }
