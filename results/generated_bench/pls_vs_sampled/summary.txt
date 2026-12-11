@@ -1,0 +1,23 @@
+18 non-trivial instances
+algo                   n   t(s)    IGD+    eps+     HVR   dom% exact
+NSGA-II+PLS           18   11.1  0.0713  0.0920  0.9026   83.1     0
+NSGA-III-SGS+PLS      18   21.1  0.0768  0.0854  0.8980   82.7     0
+NSGA-III-SGS-eqtime   18   15.4  0.1028  0.1066  0.8489   89.3     0
+PLS                   18   10.5  0.1190  0.2329  0.8044   87.0     0
+NSGA-III-SGS-long     18   11.3  0.1205  0.1244  0.8178   94.9     0
+NSGA-II-eqtime        18   11.1  0.1312  0.1445  0.7979   96.1     0
+NSGA-III-SGS          18   10.4  0.1321  0.1352  0.7982   96.9     0
+NSGA-II-long          18    5.0  0.1486  0.1630  0.7706   96.9     0
+NSGA-II               18    0.7  0.1753  0.2073  0.7201   98.8     0
+NSGA-II+PLS vs NSGA-II-long on igd_plus: 16 wins / 2 losses / 0 ties
+NSGA-II+PLS vs NSGA-II-long on hvr: 16 wins / 2 losses / 0 ties
+NSGA-II+PLS vs NSGA-II-long on eps_plus: 16 wins / 2 losses / 0 ties
+NSGA-II+PLS vs NSGA-II-eqtime on igd_plus: 16 wins / 2 losses / 0 ties
+NSGA-II+PLS vs NSGA-II-eqtime on hvr: 16 wins / 2 losses / 0 ties
+NSGA-II+PLS vs NSGA-II-eqtime on eps_plus: 16 wins / 2 losses / 0 ties
+NSGA-III-SGS+PLS vs NSGA-III-SGS-long on igd_plus: 18 wins / 0 losses / 0 ties
+NSGA-III-SGS+PLS vs NSGA-III-SGS-long on hvr: 18 wins / 0 losses / 0 ties
+NSGA-III-SGS+PLS vs NSGA-III-SGS-long on eps_plus: 18 wins / 0 losses / 0 ties
+NSGA-III-SGS+PLS vs NSGA-III-SGS-eqtime on igd_plus: 18 wins / 0 losses / 0 ties
+NSGA-III-SGS+PLS vs NSGA-III-SGS-eqtime on hvr: 18 wins / 0 losses / 0 ties
+NSGA-III-SGS+PLS vs NSGA-III-SGS-eqtime on eps_plus: 18 wins / 0 losses / 0 ties
