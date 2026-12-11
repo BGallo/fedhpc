@@ -171,6 +171,7 @@ public:
         return true;
     }
     const char* name() const override { return "dense"; }
+    const std::vector<std::pair<int, int>>* singular() const override { return &inv_.singular(); }
 
 private:
     DenseInverse inv_;

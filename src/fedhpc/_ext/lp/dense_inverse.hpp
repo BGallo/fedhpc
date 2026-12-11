@@ -41,6 +41,7 @@ public:
         inv_.assign((size_t)m * m, 0.0);
     }
     int size() const { return m_; }
+    std::vector<std::pair<int, int>> singular_;
 
     // B^-1 of the basis whose position i holds column head[i]. Gauss-Jordan
     // on [B | I] with partial pivoting; zero multipliers are skipped, so the
@@ -48,6 +49,7 @@ public:
     // false when B is numerically singular.
     bool factorize(const Model& M, const std::vector<int>& head) {
         const int m = m_;
+        singular_.clear();
         std::vector<double> B((size_t)m * m, 0.0);
         for (int i = 0; i < m; ++i) {
             const int j = head[i];
@@ -66,7 +68,10 @@ public:
                 const double a = std::fabs(B[(size_t)r * m + c]);
                 if (a > best) best = a, p = r;
             }
-            if (best < 1e-11) return false;
+            if (best < 1e-11) {
+                diagnose(M, head);
+                return false;
+            }
             if (p != c) {
                 std::swap_ranges(B.begin() + (size_t)p * m, B.begin() + (size_t)(p + 1) * m,
                                  B.begin() + (size_t)c * m);
@@ -94,6 +99,14 @@ public:
         return true;
     }
 
+    // after a failed factorize: (position, row) pairs, each position's
+    // column dependent on the columns before it and each row covered by no
+    // pivot (BasisFactor::singular), from a rank-revealing elimination with
+    // row pivoting; the basis repair swaps in those rows' logicals. Without
+    // it a singular basis of a small LP (m <= dense_max_rows) could not be
+    // repaired: the crossover's warm start failed on 31 Netlib LPs
+    const std::vector<std::pair<int, int>>& singular() const { return singular_; }
+
     // out = B^-1 a_j
     void ftran(const Model& M, int j, double* out) const {
         std::fill(out, out + m_, 0.0);
@@ -105,6 +118,48 @@ public:
             const double* col = inv_.data() + c;
             for (int i = 0; i < m_; ++i) out[i] += col[(size_t)i * m_] * a;
         }
+    }
+
+    void diagnose(const Model& M, const std::vector<int>& head) {
+        const int m = m_;
+        singular_.clear();
+        std::vector<double> B((size_t)m * m, 0.0);
+        for (int i = 0; i < m; ++i) {
+            const int j = head[i];
+            const int* ix = M.col_idx(j);
+            const double* v = M.col_val(j);
+            for (int k = 0, n = M.col_nnz(j); k < n; ++k) B[(size_t)ix[k] * m + i] += v[k];
+        }
+        std::vector<int> perm(m);
+        for (int i = 0; i < m; ++i) perm[i] = i;
+        std::vector<int> sing;
+        int slot = 0;
+        for (int c = 0; c < m; ++c) {
+            int p = -1;
+            double best = 1e-11;
+            for (int r = slot; r < m; ++r) {
+                const double a = std::fabs(B[(size_t)r * m + c]);
+                if (a > best) best = a, p = r;
+            }
+            if (p < 0) {
+                sing.push_back(c);
+                continue;
+            }
+            if (p != slot) {
+                std::swap_ranges(B.begin() + (size_t)p * m, B.begin() + (size_t)(p + 1) * m, B.begin() + (size_t)slot * m);
+                std::swap(perm[p], perm[slot]);
+            }
+            const double* bs = &B[(size_t)slot * m];
+            const double piv = bs[c];
+            for (int r = slot + 1; r < m; ++r) {
+                const double f = B[(size_t)r * m + c] / piv;
+                if (f == 0.0) continue;
+                double* br = &B[(size_t)r * m];
+                for (int k = c; k < m; ++k) br[k] -= f * bs[k];
+            }
+            ++slot;
+        }
+        for (size_t t = 0; t < sing.size() && slot + (int)t < m; ++t) singular_.push_back({sing[t], perm[slot + t]});
     }
 
     // row r of B^-1 (e_r' B^-1)
