@@ -563,7 +563,10 @@ inline std::vector<std::vector<int>> schedule_orders(const ScheduleStructure& S,
 // the best order until no move improves, max_evals schedules or the deadline
 inline bool best_schedule(const MipModel& P, const ScheduleStructure& S, const std::vector<std::vector<int>>& orders,
                           const Budget& deadline, bool improve, int max_evals, std::vector<double>& best_x,
-                          double& best_v) {
+                          double& best_v, double stop_at = -INFINITY) {
+    // stop_at: a value (objective with offset) at which the schedule is
+    // proven optimal (the root bound within the gap): no improvement past it
+    auto done = [&] { return best_v + P.offset <= stop_at; };
     std::vector<double> x;
     std::vector<int> best_o;
     best_v = INFINITY;
@@ -573,8 +576,9 @@ inline bool best_schedule(const MipModel& P, const ScheduleStructure& S, const s
         if (!run_schedule(P, S, o, x) || !P.feasible(x.data(), 1e-6, 1e-6)) continue;
         const double v = value(x);
         if (v < best_v) best_x = x, best_v = v, best_o = o, found = true;
+        if (found && done()) break;
     }
-    if (!found || !improve) return found;
+    if (!found || !improve || done()) return found;
     const int n = (int)best_o.size();
     bool improved = true;
     int evals = 0;
@@ -598,6 +602,10 @@ inline bool best_schedule(const MipModel& P, const ScheduleStructure& S, const s
                     best_x = x, best_v = v, best_o = std::move(o), improved = true;
                     break;
                 }
+            }
+            if (done()) {
+                improved = false;
+                break;
             }
         }
     }

@@ -624,6 +624,7 @@ public:
         if (st == LP_UNBOUNDED) return result("unbounded", false, -INFINITY);
         if (st != LP_OPTIMAL) return result("error", have_inc_, -INFINITY);   // numerical: keep what was found
         double root_obj = round_bound(lp_->objective());
+        sched_lb_ = std::max(sched_lb_, root_obj);
         root_lp_pivots_ = lp_->iterations();
         stats_.reals["root_bound_no_cuts"] = P.reported(root_obj);
         record_lurking();
@@ -1278,6 +1279,14 @@ private:
     }
 
     // MipSolver._schedule: list scheduling in the space the structure was found in
+    // a proven lower bound (the root LP's, after cuts once known): list
+    // scheduling stops improving at it (AF_N100_M2_R9 reached it at 4.1 s
+    // and went on to 5.5 s)
+    double sched_lb_ = -INFINITY;
+    double sched_stop() const {
+        if (!std::isfinite(sched_lb_)) return -INFINITY;
+        return sched_lb_ + std::max(opt_.gap_abs, opt_.gap_rel * std::max(1.0, std::fabs(sched_lb_)));
+    }
     bool schedule(const std::vector<double>* x, const Budget& deadline, bool improve, int max_evals, int n_orders,
                   std::vector<double>& out) {
         std::vector<double> xs;
@@ -1287,13 +1296,13 @@ private:
             if (x) x0 = post_.expand(*x);
             auto orders = schedule_orders(sched_, x ? x0.data() : nullptr);
             if (n_orders > 0 && (int)orders.size() > n_orders) orders.resize(n_orders);
-            if (!best_schedule(P0_, sched_, orders, deadline, improve, max_evals, xs, v)) return false;
+            if (!best_schedule(P0_, sched_, orders, deadline, improve, max_evals, xs, v, sched_stop())) return false;
             out = post_.restrict_(xs);
             return true;
         }
         auto orders = schedule_orders(sched_, x ? x->data() : nullptr);
         if (n_orders > 0 && (int)orders.size() > n_orders) orders.resize(n_orders);
-        if (!best_schedule(P_, sched_, orders, deadline, improve, max_evals, xs, v)) return false;
+        if (!best_schedule(P_, sched_, orders, deadline, improve, max_evals, xs, v, sched_stop())) return false;
         out = std::move(xs);
         return true;
     }
@@ -2118,6 +2127,7 @@ private:
 
     // -------------------------------------------------- root heuristics
     void root_heuristics(double root_obj) {
+        sched_lb_ = std::max(sched_lb_, root_obj);
         if (past_deadline()) return;
         const MipModel& P = P_;
         LpRelaxation& lp = *lp_;
