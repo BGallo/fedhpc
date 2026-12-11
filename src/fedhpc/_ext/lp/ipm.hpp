@@ -105,9 +105,39 @@ public:
         }
         off_.assign(m + 1, 0);
         for (int p = 0; p < m; ++p) off_[p + 1] = off_[p] + (long long)(p - first_[p] + 1);
-        flops_ = 0.0;
-        for (int p = 0; p < m; ++p)
-            for (int q = first_[p]; q < p; ++q) flops_ += (double)(q - std::max(first_[p], first_[q]));
+        // flops = sum_p sum_{q in [f_p, p)} (q - max(f_p, f_q))
+        //       = sum_p L(L-1)/2  -  sum_p sum_{q in [f_p, p), f_q > f_p} (f_q - f_p)
+        // (L = p - f_p); the second sum offline in O(m log m): queries by
+        // f_p descending, points q (f_q > f_p) in a Fenwick tree by q
+        // holding (count, sum f_q). The direct double loop is O(profile):
+        // most of ex10's 15 s analysis (8e8 envelope entries, per ordering)
+        long long tot = 0;
+        for (int p = 0; p < m; ++p) {
+            const long long L = p - first_[p];
+            tot += L * (L - 1) / 2;
+        }
+        std::vector<int> qs(m), pts(m);
+        std::iota(qs.begin(), qs.end(), 0);
+        std::iota(pts.begin(), pts.end(), 0);
+        std::sort(qs.begin(), qs.end(), [&](int a, int b) { return first_[a] > first_[b]; });
+        std::vector<long long> bc(m + 1, 0), bs(m + 1, 0);
+        auto add = [&](int i, long long v) {
+            for (++i; i <= m; i += i & -i) ++bc[i], bs[i] += v;
+        };
+        auto pre = [&](int i, long long& c, long long& sm) {   // over [0, i)
+            c = sm = 0;
+            for (; i > 0; i -= i & -i) c += bc[i], sm += bs[i];
+        };
+        std::sort(pts.begin(), pts.end(), [&](int a, int b) { return first_[a] > first_[b]; });
+        size_t ip = 0;
+        for (int p : qs) {
+            const int f = first_[p];
+            while (ip < pts.size() && first_[pts[ip]] > f) add(pts[ip], first_[pts[ip]]), ++ip;
+            long long c1, s1, c0, s0;
+            pre(p, c1, s1), pre(f, c0, s0);
+            tot -= (s1 - s0) - (long long)f * (c1 - c0);
+        }
+        flops_ = (double)tot;
     }
     double profile() const { return (double)off_[m_]; }
     double flops() const { return flops_; }
@@ -274,10 +304,23 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int i = 0; i < m; ++i)
             if (dense[i]) order.push_back(i);
     };
+    // the supernodal (AMD) analysis first: the profile orderings' analyses
+    // stop once they took twice its time (ex10: 15 s of analysis, half of
+    // it profile orderings that lost by orders of magnitude). The profile
+    // factor only wins on small banded matrices, where all of it is cheap
+    SupernodalCholesky sn;
+    double sn_secs = 0.0;
+    if (o.chol != 1) {
+        const double t_sn = secs();
+        sn.analyse(m, adj, amd_order(m, adj));
+        sn_secs = secs() - t_sn;
+    }
     ProfileCholesky ch;
     std::vector<int> order, best_order;
     int ndense = 0;
-    {
+    bool ch_done = false;
+    if (o.chol != 2) {
+        const double t_ch = secs();
         double best = INFINITY;
         std::vector<int> thrs = {m + 1};
         for (double q : {0.99, 0.97, 0.94, 0.9, 0.8}) {
@@ -292,15 +335,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             ch.analyse(m, adj, order);
             if (ch.flops() < best) best = ch.flops(), best_order = order, ndense = nd;
             if (secs() > 0.25 * o.time_limit) break;
+            if (o.chol == 0 && secs() - t_ch > 2.0 * sn_secs + 0.01) break;
         }
         ch.analyse(m, adj, best_order);
+        ch_done = true;
     }
-    SupernodalCholesky sn;
-    bool use_sn = false;
-    if (o.chol != 1) {
-        sn.analyse(m, adj, amd_order(m, adj));
-        use_sn = o.chol == 2 || sn.flops() < ch.flops();
-    }
+    const bool use_sn = o.chol == 2 || (o.chol == 0 && (!ch_done || sn.flops() < ch.flops()));
     const double cflops = use_sn ? sn.flops() : ch.flops(), cprofile = use_sn ? sn.nnz() : ch.profile();
     res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
