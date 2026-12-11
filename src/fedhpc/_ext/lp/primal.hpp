@@ -470,7 +470,10 @@ struct Stats {
 
 class PrimalSimplex {
 public:
-    enum : char { BASIC = 0, AT_LB = 1, AT_UB = 2, DEAD = 3 };
+    // FREE: a nonbasic free column, at 0 (HiGHS's nonbasicMove 0): it may
+    // enter in either direction, never flips, and once basic never leaves.
+    // Reported as AT_LB outside (var_status)
+    enum : char { BASIC = 0, AT_LB = 1, AT_UB = 2, DEAD = 3, FREE = 4 };
 
     explicit PrimalSimplex(Model& M) : M_(M) { sync_columns(); }
 
@@ -504,7 +507,7 @@ public:
         cand_valid_ = false;
         if (st_[j] == DEAD || st_[j] == BASIC) return;   // a basic one is fixed by phase 1
         const double nx = rest_value(j, st_[j]);
-        st_[j] = std::isfinite(M_.lb(j)) && nx == M_.lb(j) ? AT_LB : AT_UB;
+        st_[j] = is_free(j) ? FREE : std::isfinite(M_.lb(j)) && nx == M_.lb(j) ? AT_LB : AT_UB;
         if (basis_valid_ && nx != x_[j]) shift_basics(j, nx - x_[j]);
         x_[j] = nx;
     }
@@ -552,7 +555,7 @@ public:
         return true;
     }
     double reduced_cost(int j) const { return st_[j] == BASIC || st_[j] == DEAD ? 0.0 : d_[j]; }
-    char var_status(int j) const { return st_[j]; }
+    char var_status(int j) const { return st_[j] == FREE ? AT_LB : st_[j]; }
     const Stats& stats() const { return stats_; }
     void reset_stats() { stats_ = Stats(); }
     void invalidate_basis() { basis_valid_ = false; }
@@ -716,7 +719,21 @@ private:
     double rest_value(int j, char s) const {
         const double l = M_.lb(j), u = M_.ub(j);
         if (s == AT_UB && std::isfinite(u)) return u;
-        return std::isfinite(l) ? l : u;
+        return std::isfinite(l) ? l : std::isfinite(u) ? u : 0.0;
+    }
+    bool is_free(int j) const { return !std::isfinite(M_.lb(j)) && !std::isfinite(M_.ub(j)); }
+    // a nonbasic column's status by its bounds: at the lower if finite
+    char default_status(int j) const {
+        return std::isfinite(M_.lb(j)) ? AT_LB : std::isfinite(M_.ub(j)) ? AT_UB : FREE;
+    }
+    // the status asked for (AT_LB / AT_UB), moved to a finite bound
+    char status_for(int j, char want) const {
+        const bool fl = std::isfinite(M_.lb(j)), fu = std::isfinite(M_.ub(j));
+        if (!fl && !fu) return FREE;
+        char s = want == AT_UB ? AT_UB : AT_LB;
+        if (s == AT_UB && !fu) s = AT_LB;
+        if (s == AT_LB && !fl) s = AT_UB;
+        return s;
     }
 
     void add_var(int j) {
@@ -726,7 +743,7 @@ private:
         acc_.push_back(0.0), in_touched_.push_back(0), in_work_.push_back(0), in_cand_.push_back(0);
         if (!M_.alive(j)) return;
         admit(j);   // a new column is a candidate
-        const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+        const char s = default_status(j);
         st_[j] = s;
         x_[j] = rest_value(j, s);
         if (basis_valid_) {
@@ -924,7 +941,7 @@ private:
         const int m = M_.rows(), n = M_.cols();
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
-            const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+            const char s = default_status(j);
             st_[j] = s, x_[j] = rest_value(j, s), pos_[j] = -1, w_[j] = 1.0;
             pl_[j] = pu_[j] = 0.0;
         }
@@ -946,7 +963,7 @@ private:
             // not dual feasible (or singular): the default crash
             for (int j = 0; j < n; ++j) {
                 if (st_[j] == DEAD) continue;
-                const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+                const char s = default_status(j);
                 st_[j] = s, x_[j] = rest_value(j, s), pos_[j] = -1;
             }
             head_.assign(m, -1);
@@ -1035,9 +1052,7 @@ private:
             if (st_[j] == DEAD) continue;
             pos_[j] = -1, w_[j] = 1.0, pl_[j] = pu_[j] = 0.0;
             if (want[j] == BASIC) continue;
-            char s = want[j] == AT_UB ? AT_UB : AT_LB;
-            if (s == AT_UB && !std::isfinite(M_.ub(j))) s = AT_LB;
-            if (s == AT_LB && !std::isfinite(M_.lb(j))) s = AT_UB;
+            const char s = status_for(j, want[j]);
             st_[j] = s, x_[j] = rest_value(j, s);
         }
         for (int i = 0; i < m; ++i) st_[head_[i]] = BASIC, pos_[head_[i]] = i;
@@ -1114,9 +1129,7 @@ public:
                 head_.push_back(j);
                 continue;
             }
-            char s = want[j] == AT_UB ? AT_UB : AT_LB;
-            if (s == AT_UB && !std::isfinite(M_.ub(j))) s = AT_LB;
-            if (s == AT_LB && !std::isfinite(M_.lb(j))) s = AT_UB;
+            const char s = status_for(j, want[j]);
             st_[j] = s, x_[j] = rest_value(j, s);
         }
         if ((int)head_.size() != m) {
@@ -1256,9 +1269,9 @@ public:
         long long kd = 0;
         for (int j : cols) {
             const char sj = st_[j];
-            if (sj != AT_LB && sj != AT_UB) continue;
+            if (sj != AT_LB && sj != AT_UB && sj != FREE) continue;
             const double d = M_.obj(j) - M_.dot(y_.data(), j);
-            const bool bad = (sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j));
+            const bool bad = (sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j)) || (sj == FREE && std::fabs(d) > dtol(j));
             if (!bad) continue;
             ++kd;
             const double delta = sj == AT_LB ? ubw(j) - lbw(j) : lbw(j) - ubw(j);
@@ -1565,9 +1578,9 @@ public:
             }
             for (int j = 0; j < n; ++j) {
                 const char sj = st_[j];
-                if (sj != AT_LB && sj != AT_UB || M_.lb(j) == M_.ub(j)) continue;
+                if ((sj != AT_LB && sj != AT_UB && sj != FREE) || M_.lb(j) == M_.ub(j)) continue;
                 const double d = d_[j];
-                if ((sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j))) {
+                if ((sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j)) || (sj == FREE && std::fabs(d) > dtol(j))) {
                     ++dinf;
                     const double e = std::fabs(d) / (1.0 + std::fabs(M_.obj(j)));
                     dmax = std::max(dmax, e);
@@ -1638,7 +1651,7 @@ private:
             if (!fine) break;
             for (auto [c, r] : *sg) {
                 const int j = head_[c];
-                const char sj = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+                const char sj = default_status(j);
                 st_[j] = sj, x_[j] = rest_value(j, sj), pos_[j] = -1;
                 head_[c] = r, st_[r] = BASIC;
             }
@@ -1852,6 +1865,8 @@ private:
             if (d >= 0.0) return false;
         } else if (s == AT_UB) {
             if (d <= 0.0) return false;
+        } else if (s == FREE) {
+            return std::fabs(d) > dtol(j);
         } else {
             return false;   // basic or removed
         }
@@ -2238,7 +2253,7 @@ private:
         for (int j : work_) {
             if (st_[j] == DEAD) { in_work_[j] = 0; continue; }
             if (j >= m && st_[j] != BASIC && !eligible(j))
-                cand.push_back({st_[j] == AT_LB ? d_[j] : -d_[j], j});
+                cand.push_back({st_[j] == AT_LB ? d_[j] : st_[j] == AT_UB ? -d_[j] : 0.0, j});
             work_[w++] = j;
         }
         work_.resize(w);
@@ -2426,7 +2441,7 @@ private:
                     const char s = st_[jj];
                     if (s == BASIC || s == DEAD || lbw(jj) == ubw(jj)) continue;
                     const double d = -M_.dot(y1.data(), jj);
-                    if ((s == AT_LB && d < -1e-12) || (s == AT_UB && d > 1e-12)) {
+                    if ((s == AT_LB && d < -1e-12) || (s == AT_UB && d > 1e-12) || (s == FREE && std::fabs(d) > 1e-12)) {
                         const double sc = d * d / w_[jj];
                         if (sc > best) best = sc, q = jj, dq = d;
                     }
@@ -2606,7 +2621,7 @@ private:
                 const char sj = st_[j];
                 if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
                 const double dj = d_[j];
-                const bool bad = (sj == AT_LB && dj < -dtol(j)) || (sj == AT_UB && dj > dtol(j));
+                const bool bad = (sj == AT_LB && dj < -dtol(j)) || (sj == AT_UB && dj > dtol(j)) || (sj == FREE && std::fabs(dj) > dtol(j));
                 if (!bad) continue;
                 // a boxed column goes to its other bound, as HiGHS's
                 // correctDual flips it, keeping its perturbation (a shift
@@ -2629,7 +2644,7 @@ private:
         // was mixed: binkar10_1 +19 % nodes, mc11 -13 %, timtab1 -46 %)
         for (int j = M_.rows(); j < n; ++j) {   // structurals (slacks have no cost)
             const char sj = st_[j];
-            if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
+            if (sj == BASIC || sj == DEAD || sj == FREE || lbw(j) == ubw(j)) continue;
             h ^= h << 13, h ^= h >> 7, h ^= h << 17;
             const double r = rlo + (double)(h >> 11) * (1.0 / 9007199254740992.0);
             const double c = M_.obj(j), dl = base * (1.0 + std::fabs(c)) * r;
@@ -3264,7 +3279,9 @@ private:
                         ar[j] = a;
                         oz[cnt++] = j;
                         const double as = sg * a, fa = std::fabs(a);
-                        const bool lo = sj == AT_LB, ok = (fa >= pv) & !fxc[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        // (a free column: as at its lower bound for a < 0, its upper for a > 0)
+                        const bool fr = sj == FREE, lo = (sj == AT_LB) | (fr & (as < 0));
+                        const bool ok = (fa >= pv) & !fxc[j] & ((lo & (as < 0)) | (((sj == AT_UB) | fr) & (as > 0)));
                         const double dd = lo ? dv[j] : -dv[j];
                         oj[K] = j, od[K] = dd, oa[K] = fa, ot[K] = dd > 0.0 ? dd : 0.0;
                         K += ok;
@@ -3329,7 +3346,8 @@ private:
                         const int j = zj[t];
                         const double a = ar[j], as = sgn * a, fa = std::fabs(a);
                         const char sj = st[j];
-                        const bool lo = sj == AT_LB, ok = (fa >= piv) & !fx[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        const bool fr = sj == FREE, lo = (sj == AT_LB) | (fr & (as < 0));
+                        const bool ok = (fa >= piv) & !fx[j] & ((lo & (as < 0)) | (((sj == AT_UB) | fr) & (as > 0)));
                         oj[kb + k] = j, od[kb + k] = lo ? dv[j] : -dv[j], oa[kb + k] = fa;
                         k += ok;
                     }
@@ -3774,9 +3792,8 @@ private:
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD || st_[j] == BASIC) continue;
             const bool fl = std::isfinite(M_.lb(j)), fu = std::isfinite(M_.ub(j));
-            char want = d_[j] < 0.0 ? AT_UB : AT_LB;
-            if (want == AT_UB && !fu) want = AT_LB;
-            if (want == AT_LB && !fl) want = AT_UB;
+            (void)fl, (void)fu;
+            const char want = status_for(j, d_[j] < 0.0 ? AT_UB : AT_LB);
             st_[j] = want, x_[j] = rest_value(j, want);
         }
         compute_xb();

@@ -340,3 +340,68 @@ def test_large_boxed_master_hyper_sparse_dual(seed, factor):
         M.check()
     st = M.lp.stats()
     assert st["dual_flips"] > 0 and st["dual_iterations"] > 0
+
+
+@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("dual", [True, False])
+def test_free_columns_match_gurobi(seed, dual):
+    """Free columns (nonbasic at 0, entering either way): cold solves, then
+    warm re-solves as columns are freed, bounded again and added."""
+    rng = random.Random(900 + seed)
+    m = rng.randint(4, 25)
+    sense = [rng.choice("<>=") for _ in range(m)]
+    # a feasible point x0 fixes the right-hand sides
+    x0, cols = [], []
+    for _ in range(rng.randint(m, 3 * m)):
+        k = rng.sample(range(m), rng.randint(1, min(m, 5)))
+        cols.append((k, [rng.uniform(-3, 3) for _ in k]))
+        x0.append(rng.uniform(-2, 2))
+    act = [0.0] * m
+    for (idx, val), v in zip(cols, x0):
+        for i, a in zip(idx, val):
+            act[i] += a * v
+    rhs = [a + (rng.uniform(0, 2) if s == "<" else -rng.uniform(0, 2) if s == ">" else 0.0) for a, s in zip(act, sense)]
+    M = Mirror(sense, rhs)
+    M.lp.options.dual = dual
+    # costs from a dual-feasible y (minimisation: y <= 0 on <, >= 0 on >):
+    # a free column's reduced cost 0, a lower-bounded one's >= 0, an
+    # upper-bounded one's <= 0, so most LPs are bounded
+    y = [-rng.uniform(0, 2) if t == "<" else rng.uniform(0, 2) if t == ">" else rng.uniform(-2, 2) for t in sense]
+
+    def cost(idx, val, lb, ub):
+        ay = sum(y[i] * a for i, a in zip(idx, val))
+        if lb == -INF and ub == INF:
+            return ay
+        if ub == INF:
+            return ay + rng.uniform(0, 2)
+        if lb == -INF:
+            return ay - rng.uniform(0, 2)
+        return ay + rng.uniform(-2, 2)
+    for (idx, val), v in zip(cols, x0):
+        kind = rng.random()
+        if kind < 0.3:
+            lb, ub = -INF, INF
+        elif kind < 0.5:
+            lb, ub = v - rng.uniform(0, 3), INF
+        elif kind < 0.65:
+            lb, ub = -INF, v + rng.uniform(0, 3)
+        else:
+            lb, ub = v - rng.uniform(0, 3), v + rng.uniform(0, 3)
+        M.add(cost(idx, val, lb, ub), lb, ub, idx, val)
+    # (unbounded LPs are fine: both sides must agree on the status)
+    M.check()
+    for _step in range(10):
+        k = rng.randrange(len(M.cols))
+        if M.vars[k] is None:
+            continue
+        r = rng.random()
+        if r < 0.4:   # (freeing a column with d != 0 may unbound the LP)
+            M.bounds(k, -INF, INF)
+        elif r < 0.7:
+            v = M.lp.x()[k]
+            M.bounds(k, v - rng.uniform(0, 1), v + rng.uniform(0, 1))
+        else:
+            idx = rng.sample(range(m), rng.randint(1, min(m, 4)))
+            val = [rng.uniform(-3, 3) for _ in idx]
+            M.add(cost(idx, val, -INF, INF), -INF, INF, idx, val)
+        M.check()
