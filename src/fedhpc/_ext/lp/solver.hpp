@@ -217,8 +217,14 @@ public:
         last_ipm_ = ipm_solve(*M_, io);
         const IpmResult& r = last_ipm_;
         const double gap = std::fabs(r.primal_obj - r.dual_obj) / (1.0 + std::fabs(r.primal_obj));
+        // a numerical stop (a non-finite step near the end) leaves the last
+        // finite iterate: the crossover starts from it when it is roughly
+        // converged, the simplex finishes (Netlib capri stopped at gap 6e-4,
+        // pinf 1e-6, whether it did turned on rounding). Iteration and time
+        // limits keep the strict test: the MIP bounds the work with them
         const bool close = r.status == IpmResult::kOptimal ||
-                           (r.status != IpmResult::kRefused && r.pinf < 1e-6 && r.dinf < 1e-6 && gap < 1e-5);
+                           (r.status != IpmResult::kRefused && r.pinf < 1e-6 && r.dinf < 1e-6 && gap < 1e-5) ||
+                           (r.status == IpmResult::kNumerical && r.pinf < 1e-3 && r.dinf < 1e-3 && gap < 1e-3);
         if (!close) return Status::IterationLimit;
         const int m = M_->rows(), n = M_->cols();
         if (opt_.crossover_push) {

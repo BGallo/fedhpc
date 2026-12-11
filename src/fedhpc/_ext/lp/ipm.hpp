@@ -305,7 +305,9 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
     const double iter_work = kIpmWorkPerFlop * std::max(1.0, cflops);
-    if (cprofile > o.max_profile || cflops > o.max_flops ||
+    // the supernodal factor's packed kernel runs ~10x the profile factor's
+    // flop rate: its cap is 10 max_flops (qap15: 1.3e10 a factorisation)
+    if (cprofile > o.max_profile || cflops > (use_sn ? 10.0 : 1.0) * o.max_flops ||
         (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work)) {
         res.status = IpmResult::kRefused;
         res.seconds = secs();
