@@ -2704,6 +2704,7 @@ private:
         const size_t K = (size_t)std::max(1, opt.hyper_chuzr_set);
         std::vector<std::pair<double, int>> sc;
         sc.reserve(inf_list_.size());
+        stats_.work += 3LL * (long long)inf_list_.size();
         for (int i : inf_list_) {
             const double s = hyp_score(i, dse);
             if (s == s) sc.push_back({s, i});   // NaN scores: the full scan's fallback
@@ -2722,6 +2723,7 @@ private:
     // the set's best (ties: lowest index); rows no longer violated leave it
     void hyp_pick(bool dse, int& r, double& best, double& worst, bool& below) {
         size_t w = 0;
+        stats_.work += (long long)hyp_set_.size();
         for (size_t t = 0; t < hyp_set_.size(); ++t) {
             const int i = hyp_set_[t];
             const double v = infeas_[i];
@@ -3044,13 +3046,25 @@ private:
             } else {
                 const double* inf = infeas_.data();
                 const double* w = dse_.data();
+                stats_.work += (long long)inf_list_.size();   // (CHUZR: ~10 % of snp-02-004-104's dual)
                 // the violated rows only; ties go to the lowest index, as a
                 // scan in index order gives
-                for (int i : inf_list_) {
-                    const double v = inf[i];
-                    any = true;
-                    const double sc = dse ? v * v / w[i] : std::fabs(v);
-                    if (sc > best || (sc == best && sc > 0.0 && i < r)) best = sc, worst = std::fabs(v), r = i, below = v < 0;
+                // (DSE: v^2 / w_i > best compared as v^2 bw > bv2 w_i, no
+                // division a row, as HiGHS's chooseNormal)
+                any = !inf_list_.empty();
+                if (dse) {
+                    double bv2 = 0.0, bw = 1.0;
+                    for (int i : inf_list_) {
+                        const double v = inf[i], v2 = v * v, wi = w[i];
+                        const double lhs = v2 * bw, rhs = bv2 * wi;
+                        if (lhs > rhs || (lhs == rhs && v2 > 0.0 && i < r)) bv2 = v2, bw = wi, r = i;
+                    }
+                    if (r >= 0) best = bv2 / bw, worst = std::fabs(inf[r]), below = inf[r] < 0;
+                } else {
+                    for (int i : inf_list_) {
+                        const double v = inf[i], sc = std::fabs(v);
+                        if (sc > best || (sc == best && sc > 0.0 && i < r)) best = sc, worst = sc, r = i, below = v < 0;
+                    }
                 }
             }
             if (r < 0 && any) {

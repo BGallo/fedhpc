@@ -287,7 +287,7 @@ public:
     std::vector<std::vector<int>> mk_cr_, mk_rc_;   // active: rows by column, columns by row
     std::vector<std::vector<double>> mk_cv_, mk_rv_;
     std::vector<double> mk_cmx_;
-    std::vector<int> mk_pos_;
+    std::vector<int> mk_pos_, mk_kcols_;
     Buckets mk_cb_, mk_rb_;
 
     // The rest of a Markowitz factorisation by dense LU: the active
@@ -553,6 +553,13 @@ public:
             for (int i = 0; i < m; ++i)
                 if (!row_done[i]) rb.insert(i, (int)rc[i].size());
         }
+        // the kernel's columns in index order: the fallback search below
+        // scans these (kept compact), not all m columns a pivot (snp-02-004-
+        // 104: that scan was a tenth of the factorisation's time)
+        std::vector<int>& kcols = mk_kcols_;
+        kcols.clear();
+        for (int c = 0; c < m; ++c)
+            if (!col_done[c]) kcols.push_back(c);
         while (done + (int)sing_cols.size() < m) {
             int pc = -1, pr = -1;
             ucheck = true;
@@ -628,8 +635,13 @@ public:
                 ucheck = pass == 0;
                 double best = INFINITY;
                 std::vector<int> dead;
-                for (int c = 0; c < m; ++c) {
-                    if (col_done[c]) continue;
+                {
+                    size_t w = 0;
+                    for (int c : kcols)
+                        if (!col_done[c]) kcols[w++] = c;
+                    kcols.resize(w);
+                }
+                for (int c : kcols) {
                     const double mx = colmax(c);
                     if (mx <= 1e-11) {
                         dead.push_back(c);
