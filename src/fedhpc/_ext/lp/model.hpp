@@ -47,6 +47,11 @@ public:
     int structurals() const { return cols() - m_; }
     char sense(int r) const { return sense_[r]; }
     const std::vector<double>& rhs() const { return rhs_; }
+    // internal: any column's bounds (logicals too, a free pair allowed) and
+    // the right-hand side, for an auxiliary problem the solver restores after
+    // (the dual phase 1's artificial bounds)
+    void set_bounds_raw(int j, double lb, double ub) { lb_[j] = lb, ub_[j] = ub; }
+    void swap_rhs(std::vector<double>& r) { rhs_.swap(r); }
 
     // Append a structural column; returns its model index (>= rows()).
     int add_column(double c, double lb, double ub, const int* idx, const double* val, int nnz) {

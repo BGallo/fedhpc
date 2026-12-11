@@ -139,6 +139,7 @@ py::dict stats(const Solver& S) {
     d["dual_iterations"] = s.dual_iterations, d["dual_solves"] = s.dual_solves;
     d["majors"] = s.majors, d["parallel_passes"] = s.parallel_passes;
     d["dual_flips"] = s.dual_flips, d["bfrt_flips"] = s.bfrt_flips;
+    d["dual_phase1s"] = s.dual_phase1s, d["dual_phase1_pivots"] = s.dual_phase1_pivots;
     d["dual_exit"] = s.dual_exit, d["dual_status"] = s.dual_status;
     d["post_dual_infeas"] = s.post_dual_infeas, d["dse_resets"] = s.dse_resets;
     d["basis_repairs"] = s.basis_repairs;

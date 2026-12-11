@@ -352,6 +352,12 @@ struct Options {
     // costs before the primal (see solve_impl). mb6 (cls70 + 2 permuted
     // copies, 60 s): 145 vs 144 of 210, none lost. On
     bool dual_shift_after_slack = true;
+    // a cold solve (from the crash) runs the dual: a start the flips cannot
+    // make dual feasible goes through the dual phase 1 on artificial bounds
+    // (HiGHS's HEkkDual phase 1; Koberstein's subproblem approach) instead
+    // of the primal simplex. Netlib pilot / pilotnov / fit2d: 4-60x the
+    // dual's pivots in the primal
+    bool dual_phase1 = true;
     // sparse L / L' solves in depth-first topological order, not a heap of
     // eta indices. Instructions -3..-12 % on most LPs (snp 139 -> 123 G),
     // but the DFS walks every structurally reached eta where the heap
@@ -428,7 +434,7 @@ struct Stats {
     long long dual_iterations = 0, dual_solves = 0;
     long long majors = 0;   // multiple pricing's full re-pricings
     long long parallel_passes = 0;
-    long long dual_flips = 0, bfrt_flips = 0;
+    long long dual_flips = 0, bfrt_flips = 0, dual_phase1s = 0, dual_phase1_pivots = 0;
     long long unstable_rejects = 0;
     long long entering_shifts = 0;    // entering columns shifted to d_q = 0 (dual_shift_entering)   // dual pivots rejected for row/column disagreement (dual_reject_unstable)
     // why the last dual phase stopped short: 1 no entering column (dual
@@ -1704,19 +1710,25 @@ private:
         compute_xb();
         const int m = M_.rows(), n = M_.cols();
         res_.assign(M_.rhs().begin(), M_.rhs().end());
-        double scale = 1.0;
-        for (int i = 0; i < m; ++i) scale = std::max({scale, std::fabs(res_[i]), std::fabs(xb_[i])});
+        // each row against its own magnitude, 1 + |b_i| + sum |a_ij x_j|: a
+        // global max(|b|, |x_B|) let one huge basic slack (a loose capacity
+        // row's 1e6) excuse 3e-6 errors in the unit rows - a big-M column
+        // left basic at 1.5e-9, the objective 1.5e-3 off
+        rmag_.assign(m, 1.0);
+        for (int i = 0; i < m; ++i) rmag_[i] += std::fabs(res_[i]);
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
             const double v = value(j);
             if (v == 0.0) continue;
             const int* ix = M_.col_idx(j);
             const double* a = M_.col_val(j);
-            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) res_[ix[k]] -= a[k] * v;
+            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) {
+                const double t = a[k] * v;
+                res_[ix[k]] -= t, rmag_[ix[k]] += std::fabs(t);
+            }
         }
-        double r = 0.0;
-        for (int i = 0; i < m; ++i) r = std::max(r, std::fabs(res_[i]));
-        const bool ok = r <= opt.residual_tol * scale;
+        bool ok = true;
+        for (int i = 0; i < m && ok; ++i) ok = std::fabs(res_[i]) <= opt.residual_tol * rmag_[i];
         ++(ok ? stats_.residual_checks : stats_.residual_refactors);
         if (ok) verified_ = key;
         return ok;
@@ -1746,7 +1758,7 @@ private:
         }
         return true;
     }
-    std::vector<double> res_;
+    std::vector<double> res_, rmag_;
 
     void compute_d_work() {
         for (int j : work_)
@@ -3711,6 +3723,67 @@ private:
         return true;
     }
 
+    // The dual phase 1 (artificial bounds): every column boxed - boxed and
+    // fixed ones at [0, 0], lower-bounded [0, 1], upper-bounded [-1, 0],
+    // free [-1000, 1000] - and b = 0, so the box problem is feasible (x = 0),
+    // its start dual feasible by flips, and its optimum minimises the dual
+    // infeasibility of the true problem. The dual simplex solves it; with
+    // the true bounds back, every nonbasic column goes to the bound its
+    // reduced cost asks for. True when the basis is then dual feasible.
+    bool run_dual_phase1() {
+        const int n = M_.cols(), m = M_.rows();
+        std::vector<double> lb0(n), ub0(n);
+        for (int j = 0; j < n; ++j) lb0[j] = M_.lb(j), ub0[j] = M_.ub(j);
+        std::vector<double> rhs(m, 0.0);
+        M_.swap_rhs(rhs);
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            const bool fl = std::isfinite(lb0[j]), fu = std::isfinite(ub0[j]);
+            const double l = fl && fu ? 0.0 : fl ? 0.0 : fu ? -1.0 : -1000.0;
+            const double u = fl && fu ? 0.0 : fl ? 1.0 : fu ? 0.0 : 1000.0;
+            M_.set_bounds_raw(j, l, u);
+            pl_[j] = pu_[j] = 0.0;
+        }
+        perturbed_ = false;
+        cand_valid_ = false, hyp_valid_ = false;
+        ensure_yd();
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD || st_[j] == BASIC) continue;
+            if (dual_ws()) admit(j);
+            st_[j] = d_[j] < 0.0 ? AT_UB : AT_LB;
+            x_[j] = st_[j] == AT_UB ? M_.ub(j) : M_.lb(j);
+        }
+        compute_xb();
+        all_infeas();
+        ++stats_.dual_phase1s;
+        const long long it0 = stats_.iterations;
+        Status s = Status::Optimal;
+        const double olim = opt.objective_limit;
+        opt.objective_limit = 1e300;   // the box problem's value means nothing to the caller
+        if (infeasibility() > opt.primal_tol) s = dual_phase();
+        opt.objective_limit = olim;
+        stats_.dual_phase1_pivots += stats_.iterations - it0;
+        M_.swap_rhs(rhs);
+        for (int j = 0; j < n; ++j) M_.set_bounds_raw(j, lb0[j], ub0[j]);
+        for (int j = 0; j < n; ++j) pl_[j] = pu_[j] = 0.0;
+        perturbed_ = false;
+        cand_valid_ = false, hyp_valid_ = false;
+        verified_ = {-1, -1, -1, -1};   // confirmed on b = 0: not this problem's
+        if (!basis_valid_) return false;
+        ensure_yd();
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD || st_[j] == BASIC) continue;
+            const bool fl = std::isfinite(M_.lb(j)), fu = std::isfinite(M_.ub(j));
+            char want = d_[j] < 0.0 ? AT_UB : AT_LB;
+            if (want == AT_UB && !fu) want = AT_LB;
+            if (want == AT_LB && !fl) want = AT_UB;
+            st_[j] = want, x_[j] = rest_value(j, want);
+        }
+        compute_xb();
+        all_infeas();
+        return dual_feasible();
+    }
+
     bool dual_feasible() const {
         for (int j = 0, n = M_.cols(); j < n; ++j)
             if (eligible(j)) return false;
@@ -3731,10 +3804,44 @@ private:
         // (lpfirst's flip-start dual). A primal-feasible start with a few
         // dual infeasibilities is a primal phase 2's: flipping it handed
         // TI_N50_M2_R0's node LPs to long dual phases.
+        // a cold start: the dual simplex, through its phase 1 when the flips
+        // leave dual infeasibilities (free columns aside: the crash's
+        // basis-less free column has no artificial-bound answer here)
+        bool cold_dual = false;
+        if (crashed_here && opt.dual && opt.dual_phase1 && !dual_ws()) {
+            ensure_yd();
+            bool df = dual_feasible() || flip_to_dual_feasible();
+            if (!df) df = run_dual_phase1();
+            // dual infeasibilities the phase 1 left (its cost perturbation
+            // removed: pilot one column at 1.6e-7, pilot87 194): the dual on
+            // shifted costs (mode 2), the primal cleans up after (HiGHS's
+            // correctDualInfeasibilities shifts them too)
+            bool shift_left = false;
+            if (!df && opt.dual_perturb) {
+                long long k = 0;
+                for (int j = 0, n = M_.cols(); j < n; ++j) k += eligible(j);
+                if (k <= opt.dual_shift_start * M_.rows()) df = shift_left = true, ++stats_.dual_shift_starts;
+            }
+            if (df) {
+                cold_dual = true;
+                if (infeasibility() > opt.primal_tol || shift_left) {
+                    const int keep = opt.dual_perturb_mode;
+                    if (shift_left) opt.dual_perturb_mode = 2;
+                    Status s = dual_phase();
+                    opt.dual_perturb_mode = keep;
+                    dual_done = s == Status::Optimal && !shift_left;
+                    if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
+                    if (s == Status::Infeasible && certified_infeasible()) return s;
+                    if (!basis_valid_) return Status::Numerical;
+                } else {
+                    dual_done = true;
+                }
+            }
+        }
         bool infeasible_start = infeasibility() > opt.primal_tol;
         const bool try_flip = opt.dual_flip && M_.rows() >= opt.flip_min_rows() &&
                               (infeasible_start || M_.rows() >= 3000 || opt.force_flip_start);
-        if (opt.dual && (try_flip || infeasible_start)) {
+        if (!cold_dual && opt.dual && (try_flip || infeasible_start)) {
             if (opt.force_flip_start && !infeasible_start) {   // flip, then the dual on what it leaves
                 ensure_yd();
                 if (!dual_feasible()) flip_to_dual_feasible();
