@@ -493,6 +493,25 @@ public:
         }
         const MipModel& P = P_;
         if (std::isfinite(o.cutoff)) inc_obj_ = o.cutoff;
+        // a start point (a restart's parent incumbent, set_start): the
+        // incumbent from the outset when presolve kept it feasible, so the
+        // root does not hunt for a first solution (dives, pump) and RINS and
+        // the improvement heuristics have their reference point. Its value
+        // may equal the cutoff (it is that solution)
+        if (!start0_.empty() && (int)start0_.size() == P0_.n && P.n > 0) {
+            std::vector<double> y = post_.restrict_(start0_);
+            for (int j : P.int_idx) y[j] = std::nearbyint(y[j]);
+            std::vector<double> e = post_.expand(y);
+            const double v = P.objective(y.data());
+            if (P.feasible(y.data(), o.feas_tol, o.int_tol) && P0_.feasible(e.data(), o.feas_tol, o.int_tol) &&
+                v <= inc_obj_ + 1e-9 * std::max(1.0, std::fabs(v))) {
+                inc_obj_ = std::min(inc_obj_, v), inc_ = std::move(y), have_inc_ = true, start_inc_ = true;
+                ++stats_.heuristic_solutions["start"];
+            } else {
+                ++stats_.ints["start_rejected"];
+            }
+            start0_.clear();
+        }
         log("presolved: " + summary(P), true);
         if (P.n == 0) {
             inc_.clear(), inc_obj_ = P.offset, have_inc_ = true;
@@ -712,9 +731,13 @@ public:
     const MipModel& presolved() const { return P_; }
     // a point of the original model the root LP starts from (restart_warm)
     void set_root_hint(std::vector<double> x) { hint0_ = std::move(x); }
+    // a feasible point of the model given to the constructor (the incumbent to start from)
+    void set_start(std::vector<double> x) { start0_ = std::move(x); }
 
 private:
     const MipModel& P0_;
+    std::vector<double> start0_;
+    bool start_inc_ = false;   // the incumbent is set_start's (a restart's parent's)
     SolverOptions opt_;
     SolverCallbacks cb_;
     Clock::time_point t0_, deadline_;
@@ -929,7 +952,7 @@ private:
         const double v = P_.objective(y.data());
         if (!(v < inc_obj_ - 1e-9)) return false;
         if (!feasible_in_original(y)) return false;
-        inc_obj_ = v, inc_ = std::move(y), have_inc_ = true;
+        inc_obj_ = v, inc_ = std::move(y), have_inc_ = true, start_inc_ = false;
         ++stats_.heuristic_solutions[source];
         char buf[160];
         std::snprintf(buf, sizeof buf, "incumbent %.6g from %s", P_.reported(v), source);
@@ -1141,6 +1164,7 @@ private:
         so.sched_hint = opt_.sched_hint || (bool)sched_;
         if (tab_dense_off_) so.tableau_dense = 1;   // dense tableau rows found unproductive stay off
         MipSolver sub(Q, so, cb_);
+        if (have_inc_ && (int)inc_.size() == Q.n) sub.set_start(inc_);
         if (opt_.restart_warm) {   // the LP point (cut-loop columns are Q's too; its rows are the root's and the kept cuts)
             std::vector<double> xh;
             lp_->x(xh);
@@ -1286,7 +1310,9 @@ private:
         // a relative budget: the worker's meter starts at 0
         const Budget dl(phase(0.1).deadline, work_share(0.1));
         auto lb = std::make_shared<std::vector<double>>(root_lb_), ub = std::make_shared<std::vector<double>>(root_ub_);
-        auto inc = have_inc_ ? std::make_shared<std::vector<double>>(inc_) : nullptr;
+        // (a restart's inherited incumbent is not the start: the parent's own
+        // run had it; from the bounds comp07-2idx's restart finds the optimum)
+        auto inc = have_inc_ && !start_inc_ ? std::make_shared<std::vector<double>>(inc_) : nullptr;
         const MipModel* Pp = &P_;   // not changed while the root LP solves
         const int restarts = std::max(1, opt_.fj_restarts);
         const double tol = opt_.feas_tol;
@@ -2130,7 +2156,9 @@ private:
         // already within sched_proof_gap of the root bound, the dive and RENS
         // are skipped for the restart and the tree (AF_N50_M2_R4: 17 s of them
         // at a 0.9 % gap; without RENS it proves at 117 s, with it not in 120)
-        const bool proof_first = sched_ && o.sched_proof_gap > 0 && have_inc_ &&
+        // (not on a restart's inherited incumbent: the restart's dive found
+        // AF_N100_M10_R0's near-optimal point, 5.7 s; skipped, 36 s)
+        const bool proof_first = sched_ && o.sched_proof_gap > 0 && have_inc_ && !start_inc_ &&
                                  inc_obj_ - root_obj <= o.sched_proof_gap * std::max(1.0, std::fabs(inc_obj_));
         if (proof_first) ++stats_.ints["sched_proof_first"];
         if (!proof_first) {
@@ -2229,7 +2257,10 @@ private:
     bool root_dive(const DiveOptions& dop, const Budget& deadline, std::vector<double>& y) {
         prop_->reset(root_lb_.data(), root_ub_.data());
         HeurConflicts hc(*this);
-        return guided_dive(P_, *prop_, *lp_, inc_, dop, deadline, y);
+        // (not guided by a restart's inherited incumbent: AF_N100_M10_R0's
+        // restart dive found 103192 unguided, nothing guided by the parent's point)
+        static const std::vector<double> none;
+        return guided_dive(P_, *prop_, *lp_, start_inc_ ? none : inc_, dop, deadline, y);
     }
     // while alive, the root propagator's failures are analysed against the
     // root domain (the heuristics HiGHS analyses: rounding, dives,
@@ -2522,7 +2553,7 @@ private:
         }
         Callbacks cb;
         cb.incumbent = [this](const std::vector<double>& x, double obj, const std::string& source) {
-            inc_ = x, inc_obj_ = obj, have_inc_ = true;
+            inc_ = x, inc_obj_ = obj, have_inc_ = true, start_inc_ = false;
             ++stats_.heuristic_solutions[source];
             char buf[160];
             std::snprintf(buf, sizeof buf, "incumbent %.6g from %s", P_.reported(obj), source.c_str());
