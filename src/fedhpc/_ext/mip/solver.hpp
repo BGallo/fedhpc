@@ -1192,7 +1192,7 @@ private:
                               // the restarted search's counters (strong_iterations, dive_iterations were lost)
                               "strong_iterations", "dive_iterations", "degeneracy_checks", "degenerate_nodes",
                               "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
-                              "cuts_aged", "cuts_readded", "node_rc_fixed", "lp_failures"})
+                              "cuts_aged", "cuts_readded", "node_rc_fixed", "lp_failures", "queue_nodes"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
