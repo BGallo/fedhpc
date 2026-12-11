@@ -26,14 +26,16 @@ def _random_lp(seed, m=40, n=150):
 
 @pytest.mark.parametrize("seed", range(12))
 @pytest.mark.parametrize("fix_face", [True, False])
-def test_barrier_matches_simplex(seed, fix_face):
+@pytest.mark.parametrize("chol", [1, 2])   # profile (RCM) / supernodal (AMD) normal-equations factor
+def test_barrier_matches_simplex(seed, fix_face, chol):
     P = _random_lp(seed)
     a = LpRelaxation(P, {"threads": 1}, network=False)
     sa = a.lp.solve()
-    b = LpRelaxation(P, {"threads": 1, "crossover_fix_face": fix_face}, network=False)
+    b = LpRelaxation(P, {"threads": 1, "crossover_fix_face": fix_face, "ipm_chol": chol}, network=False)
     sb = b.lp.barrier(60.0)
     info = b.lp.ipm_info()
     assert sa == 0
+    assert info["supernodal"] == (chol == 2)
     if info["status"] == 2:   # refused: nothing to compare
         return
     assert sb == 0, info

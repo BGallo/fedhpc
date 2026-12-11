@@ -175,6 +175,12 @@ struct Options {
     double feas_accept = 1e-7;   // violations no pivot can repair are accepted (snapped) below this
     double dual_tol = 1e-9;      // optimality, scaled by 1 + |c_j|
     double pivot_tol = 1e-7;     // smallest acceptable pivot element
+    double trouble_tol = 1e-7;   // row/column pivot disagreement that refactorises (pivots_agree)
+    // numerical trouble within 10 updates raises the LU pivot threshold
+    // (BasisFactor::raise_pivot_threshold). Off: neutral on Netlib (pivots
+    // x1.008, refactorisations x1.003; greenbea 72 -> 41, pilot87 543 -> 903)
+    bool raise_pivot_threshold = false;
+    int ipm_chol = 0;   // the barrier's normal-equations factor: IpmOptions::chol (0 auto, 1 profile, 2 supernodal)
     double perturb = 5e-7;       // relative size of anti-degeneracy perturbation
     int degenerate_trigger = 10; // degenerate pivots in a row before perturbing
     int refactor_interval = 200; // pivots between refactorisations
@@ -434,7 +440,7 @@ struct Stats {
     long long dual_iterations = 0, dual_solves = 0;
     long long majors = 0;   // multiple pricing's full re-pricings
     long long parallel_passes = 0;
-    long long dual_flips = 0, bfrt_flips = 0, dual_phase1s = 0, dual_phase1_pivots = 0;
+    long long dual_flips = 0, bfrt_flips = 0, dual_phase1s = 0, dual_phase1_pivots = 0, threshold_raises = 0;
     long long unstable_rejects = 0;
     long long entering_shifts = 0;    // entering columns shifted to d_q = 0 (dual_shift_entering)   // dual pivots rejected for row/column disagreement (dual_reject_unstable)
     // why the last dual phase stopped short: 1 no entering column (dual
@@ -517,6 +523,9 @@ public:
         solve_start_ = t0;
         ++solves_;
         sync_columns();
+        // each solve starts from the default LU threshold (a raise is a
+        // trouble of this solve's bases)
+        if (fac_ && fac_->pivot_threshold() > 0.1) fac_->reset_pivot_threshold();
         next_valid_ = false;
         degenerate_ = 0;
         if (refresh_duals_ && basis_valid_) ensure_yd();
@@ -720,6 +729,16 @@ private:
         const double l = M_.lb(j), u = M_.ub(j);
         if (s == AT_UB && std::isfinite(u)) return u;
         return std::isfinite(l) ? l : std::isfinite(u) ? u : 0.0;
+    }
+    // the pivot from the row (BTRAN, PRICE) and from the column (FTRAN)
+    // agree. trouble_tol > 0: HiGHS's reinvertOnNumericalTrouble measure,
+    // ||a_r| - |a_c|| / min(|a_r|, |a_c|) <= trouble_tol (1e-7); 0: the old
+    // absolute |a_r - a_c| <= 1e-9 (1 + |a_c|), 50x tighter on unit pivots
+    // (pilot87: 535 stability refactorisations in 8 k dual pivots)
+    bool pivots_agree(double ar, double ac) const {
+        if (!(opt.trouble_tol > 0.0)) return std::fabs(ar - ac) <= 1e-9 * (1.0 + std::fabs(ac));
+        const double a1 = std::fabs(ar), a2 = std::fabs(ac);
+        return std::fabs(a1 - a2) <= opt.trouble_tol * std::min(a1, a2);
     }
     bool is_free(int j) const { return !std::isfinite(M_.lb(j)) && !std::isfinite(M_.ub(j)); }
     // a nonbasic column's status by its bounds: at the lower if finite
@@ -2201,7 +2220,7 @@ private:
                 next_valid_ = true;
                 cand_valid_ = false;   // every working column was re-priced
             }
-            stable = std::fabs(arq_row - arq) <= 1e-9 * (1.0 + std::fabs(arq));
+            stable = pivots_agree(arq_row, arq);
             for (int k : rnz_) y_[k] += td * rho_[k];
             // exact: a stale (only growing) |y|_inf loosens the tolerance
             // and stops solves early (on rm_M8N40_1 the CG went 137 -> 542
@@ -2217,7 +2236,10 @@ private:
             if (!(++fac_version_, fac_->update(r, alpha_.data()))) stable = false;
         }
         head_[r] = q, pos_[q] = r, st_[q] = BASIC, xb_[r] = xq, d_[q] = 0.0;
-        if (!stable) ++stats_.stability_refactors;
+        if (!stable) {
+            ++stats_.stability_refactors;
+            if (opt.raise_pivot_threshold && since_refactor_ < 10 && fac_->raise_pivot_threshold()) ++stats_.threshold_raises;
+        }
         const int interval = refactor_interval();
         if (!stable || ++since_refactor_ >= interval) {
             next_valid_ = false;   // the reduced costs are recomputed
@@ -3513,7 +3535,7 @@ private:
             FEDLP_LAP(t_dratio);
             ftran_alpha(q);
             const double arq = alpha_[r];
-            const bool stable = std::fabs(arow[q] - arq) <= 1e-9 * (1.0 + std::fabs(arq));
+            const bool stable = pivots_agree(arow[q], arq);
             if (std::fabs(arq) < piv) {
                 for (int j : nzj) inz[j] = 0;
                 // The row's entry passed the pivot tolerance but the column
@@ -3693,7 +3715,10 @@ private:
             const bool lu = fac_->name()[0] == 'l';
             int interval = lu ? opt.dual_refactor_interval : refactor_interval();
             if (lu && opt.dual_refactor_by_size) interval = std::max(interval, std::min(100 + M_.rows() / 100, 1000));
-            if (!stable || !ok) ++stats_.stability_refactors;
+            if (!stable || !ok) {
+                ++stats_.stability_refactors;
+                if (opt.raise_pivot_threshold && since_refactor_ < 10 && fac_->raise_pivot_threshold()) ++stats_.threshold_raises;
+            }
             bool due;
             ++since_refactor_;
             if (lu && opt.dual_refactor_adaptive && fac_->factor_cost() > 0) {

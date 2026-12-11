@@ -70,6 +70,11 @@ public:
     // column dependent on the others and each row covered by none, so the
     // row's logical can take the position (a basis repair); null if untracked
     virtual const std::vector<std::pair<int, int>>* singular() const { return nullptr; }
+    // a stricter LU pivot threshold for the next factorisations (false:
+    // none, or at its maximum already) / back to the default
+    virtual bool raise_pivot_threshold() { return false; }
+    virtual void reset_pivot_threshold() {}
+    virtual double pivot_threshold() const { return 0.0; }
 };
 
 // The explicit dense inverse behind the interface.
@@ -84,6 +89,9 @@ public:
     CountingFactor(std::unique_ptr<BasisFactor> f, long long* work) : f_(std::move(f)), w_(work) {}
     void reset(int m) override { m_ = m, basis_nnz_ = m, f_->reset(m); }
     double factor_cost() const override { return f_->factor_cost(); }
+    bool raise_pivot_threshold() override { return f_->raise_pivot_threshold(); }
+    void reset_pivot_threshold() override { f_->reset_pivot_threshold(); }
+    double pivot_threshold() const override { return f_->pivot_threshold(); }
     bool factorize(const Model& M, std::vector<int>& head) override {
         long long nz = 0;
         for (int j : head) nz += M.col_nnz(j);

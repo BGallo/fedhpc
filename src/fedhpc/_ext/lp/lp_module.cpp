@@ -139,6 +139,7 @@ py::dict stats(const Solver& S) {
     d["dual_iterations"] = s.dual_iterations, d["dual_solves"] = s.dual_solves;
     d["majors"] = s.majors, d["parallel_passes"] = s.parallel_passes;
     d["dual_flips"] = s.dual_flips, d["bfrt_flips"] = s.bfrt_flips;
+    d["threshold_raises"] = s.threshold_raises;
     d["dual_phase1s"] = s.dual_phase1s, d["dual_phase1_pivots"] = s.dual_phase1_pivots;
     d["dual_exit"] = s.dual_exit, d["dual_status"] = s.dual_status;
     d["post_dual_infeas"] = s.post_dual_infeas, d["dse_resets"] = s.dse_resets;
@@ -246,6 +247,7 @@ PYBIND11_MODULE(_fedlp, mod) {
             d["status"] = r.status, d["iterations"] = r.iterations, d["seconds"] = r.seconds;
             d["analyse_seconds"] = r.analyse_seconds, d["profile"] = r.profile, d["flops"] = r.flops;
             d["dense_rows"] = r.dense_rows, d["primal_obj"] = r.primal_obj, d["dual_obj"] = r.dual_obj;
+            d["supernodal"] = r.supernodal;
             d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
             d["crossover_fixed"] = S.crossover_fixed_;
             d["crossover_skipped"] = S.crossover_skipped_;
