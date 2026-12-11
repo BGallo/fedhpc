@@ -428,7 +428,10 @@ public:
         return mx;
     }
     // extra (optional): a diagonal added per row (original index)
-    int factor(const std::vector<double>& d, double reg_diag, double tiny, const std::vector<double>* extra = nullptr) {
+    // rel_tiny: a pivot at most rel_tiny times its column's assembled
+    // diagonal (all of it cancelled: a dependent row) is replaced too
+    int factor(const std::vector<double>& d, double reg_diag, double tiny, const std::vector<double>* extra = nullptr,
+               double rel_tiny = 0.0) {
         const auto& cstart = *cstart_;
         const auto& cpos = *cpos_;
         const auto& cval = *cval_;
@@ -438,7 +441,7 @@ public:
         // update-matrix stack: (supernode, offset into ustk_)
         ustk_.clear();
         std::vector<std::pair<int, size_t>> us;
-        std::vector<double>& F = front_;
+        std::vector<double>& F = front_;   // (odg_: the front columns' assembled diagonals)
         for (int s = 0; s < ns_; ++s) {
             const int f = sf_[s], nc = sf_[s + 1] - f;
             const int* R = &rows_[rstart_[s]];
@@ -463,6 +466,8 @@ public:
                     }
                 }
             }
+            odg_.resize(std::max<size_t>(odg_.size(), nc));
+            for (int c = 0; c < nc; ++c) odg_[c] = F[(size_t)c * r + c];
             // extend-add the children's update matrices (on the stack top)
             while (!us.empty() && sparent_[us.back().first] == s) {
                 const int c = us.back().first;
@@ -484,7 +489,7 @@ public:
             for (int k = 0; k < nc; ++k) {
                 double* Fk = &F[(size_t)k * r];
                 double dg = Fk[k];
-                if (!(dg > tiny)) {
+                if (!(dg > tiny) || !(dg > rel_tiny * odg_[k])) {
                     ++bad;
                     Fk[k] = 1e64;
                     for (int a = k + 1; a < r; ++a) Fk[a] = 0.0;
@@ -574,6 +579,7 @@ private:
     const std::vector<int>* cpos_ = nullptr;
     const std::vector<double>* cval_ = nullptr;
     std::vector<int> arstart_, arcol_, artk_, loc_;
+    std::vector<double> odg_;
     std::vector<double> front_, ustk_;
     mutable std::vector<double> work_;
 };

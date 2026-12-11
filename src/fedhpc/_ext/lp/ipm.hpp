@@ -84,6 +84,7 @@ struct IpmResult {
     int correctors = 0;   // centrality correctors accepted
     int dense_cols = 0;   // columns kept out of the factor (conjugate gradients)
     long long cg_iterations = 0;
+    bool rel_tiny_on = false;   // the dependent-pivot test was switched on (collapsed steps)
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
 
@@ -119,7 +120,7 @@ public:
     int first(int p) const { return first_[p]; }
     // L L' in place; a pivot below tiny * scale becomes huge (its direction
     // component vanishes: a dependent row)
-    int factor(double tiny) {
+    int factor(double tiny, double rel_tiny = 0.0) {
         int bad = 0;
         for (int p = 0; p < m_; ++p) {
             double* Lp = &L_[off_[p]] - first_[p];   // Lp[q], q in [first_p, p]
@@ -130,9 +131,10 @@ public:
                 for (int k = lo; k < q; ++k) s -= Lp[k] * Lq[k];
                 Lp[q] = s / Lq[q];
             }
-            double d = Lp[p];
+            const double d0 = Lp[p];
+            double d = d0;
             for (int k = first_[p]; k < p; ++k) d -= Lp[k] * Lp[k];
-            if (!(d > tiny)) {
+            if (!(d > tiny) || !(d > rel_tiny * d0)) {
                 ++bad;
                 d = 1e128;
                 for (int k = first_[p]; k < p; ++k) Lp[k] = 0.0;
@@ -374,6 +376,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // max diag) replaced (their count returned)
     std::vector<double> dsp, edia;   // dinv without the dense columns; their diagonal by row
     const std::vector<double>* cur_dinv = nullptr;
+    // a pivot cancelled to rel_tiny of its assembled diagonal is dependent:
+    // 0 until the steps collapse (dfl001, rank deficient: ap, ad ~1e-14
+    // from iteration 29 on, 99 iterations unsolved; with 1e-10, 40
+    // iterations). Always on it costs 8 of 89 Netlib LPs
+    double rel_tiny = 0.0;
+    int collapsed = 0;
     auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny) {
         cur_dinv = &dinv;
         const std::vector<double>* d = &dinv;
@@ -405,12 +413,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         if (use_sn) {
             maxdiag = sn.max_diag(*d);
             if (ed) for (double v : *ed) maxdiag = std::max(maxdiag, v);
-            return sn.factor(*d, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag), ed);
+            return sn.factor(*d, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag), ed, rel_tiny);
         }
         assemble(*d, reg);
         if (ed)
             for (int p = 0; p < m; ++p) ch.at(p, p) += (*ed)[ROW(p)], maxdiag = std::max(maxdiag, ch.at(p, p));
-        return ch.factor(tiny * (1.0 + maxdiag));
+        return ch.factor(tiny * (1.0 + maxdiag), rel_tiny);
     };
     auto SOLVE0 = [&](std::vector<double>& v) {
         if (use_sn) sn.solve(v);
@@ -703,6 +711,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         ap = std::min(1.0, 0.995 * ap), ad = std::min(1.0, 0.995 * ad);
         if (log) std::fprintf(stderr, "    ap %.3e ad %.3e sigma %.2e bad %d\n", ap, ad, sigma, nbad);
+        collapsed = std::max(ap, ad) < 1e-6 ? collapsed + 1 : 0;
+        if (collapsed >= 3 && rel_tiny == 0.0) rel_tiny = 1e-10, res.rel_tiny_on = true;
         // a non-finite step (near the end, as a gap reaches a few ulps of
         // a bound) leaves the last iterate standing
         bool bad = !std::isfinite(ap) || !std::isfinite(ad);
