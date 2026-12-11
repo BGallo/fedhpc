@@ -60,7 +60,7 @@ namespace fedmip {
     X(long long, strong_iteration_limit) X(double, strong_budget_ratio)                                 \
     X(long long, strong_budget_start) X(double, plunge_gap) X(long long, max_stored_bases)              \
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
-    X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
+    X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, sb_child_bounds) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
     X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
     X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, pool_aging) X(int, pool_age_limit) X(int, pool_soft_limit) X(bool, symmetry)
@@ -107,6 +107,7 @@ struct SearchOptions {
     // reduced-cost fixing from every node LP, for its subtree (integer
     // columns; an incumbent needed). Off: mixed A/B (general_v9, k50_v14)
     bool node_rc_fixing = false;
+    bool sb_child_bounds = true;   // strong-branching child LP values as the children's bounds
     bool node_objective_limit = true;   // node LPs stop at the cutoff (LP_CUTOFF)
     bool restart = true;
     double restart_min_fixed = 0.3;
@@ -1658,7 +1659,9 @@ private:
                 // node's domain and an up side must be stabilized
                 // (brazil3 went false 'infeasible' without)
                 seg->branch = true;
-                nxt = std::make_unique<Node>(Node{obj, node.depth, seq++, seg, nullptr, -1, false, 0.0, lp_obj});
+                const double cb = dec.fix_down ? dec.up_bound : dec.down_bound;
+                const double cobj = opt_.sb_child_bounds ? std::max(obj, round_bound(cb)) : obj;
+                nxt = std::make_unique<Node>(Node{cobj, node.depth, seq++, seg, nullptr, -1, false, 0.0, lp_obj});
                 continue;
             }
             std::shared_ptr<const LpState> basis;
@@ -1672,8 +1675,13 @@ private:
             useg->parent = parent_seg;
             useg->changes.push_back({j, true, std::ceil(v)});
             useg->branch = true;
-            Node down{obj, node.depth + 1, seq++, dseg, basis, j, false, fj, lp_obj};
-            Node upn{obj, node.depth + 1, seq++, useg, basis, j, true, 1 - fj, lp_obj};
+            // the children's strong-branching LP values bound their subtrees
+            // (HiGHS's downNodeLb/upNodeLb): best-bound order and the
+            // reported bound see them before the children are solved
+            const double dobj = opt_.sb_child_bounds ? std::max(obj, round_bound(dec.down_bound)) : obj;
+            const double uobj = opt_.sb_child_bounds ? std::max(obj, round_bound(dec.up_bound)) : obj;
+            Node down{dobj, node.depth + 1, seq++, dseg, basis, j, false, fj, lp_obj};
+            Node upn{uobj, node.depth + 1, seq++, useg, basis, j, true, 1 - fj, lp_obj};
             Node& first = fj >= 0.5 ? upn : down;
             Node& second = fj >= 0.5 ? down : upn;
             push(std::move(second));

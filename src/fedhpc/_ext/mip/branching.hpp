@@ -118,6 +118,9 @@ struct BranchDecision {
     double value = 0.0;
     bool fix_down = false;   // the down child is empty: the node continues as the up child
     bool fix_up = false;
+    // the children's strong-branching LP values (-inf: not solved to
+    // optimality): lower bounds of their subtrees (HiGHS's downNodeLb/upNodeLb)
+    double down_bound = -INFINITY, up_bound = -INFINITY;
 };
 
 // A strong-branching child's domain: given the branching (column, up, its
@@ -168,6 +171,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     double best_s = -1.0;
     const long long it_start = lp.iterations();
     std::vector<std::tuple<int, double, double>> extra;
+    std::vector<double> sb_lo(nc, -INFINITY), sb_hi(nc, -INFINITY);
     for (int k : to_test) {
         // HiGHS: strong branching goes on while its pivot budget lasts
         if (pivot_budget >= 0 && lp.iterations() - it_start > pivot_budget && best_s >= 0.0) break;
@@ -200,6 +204,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 gains[up] = INFINITY, exact[up] = true;
             } else if (st == LP_OPTIMAL) {
                 gains[up] = std::max(lp.objective() - obj, 0.0), exact[up] = true;
+                (up ? sb_hi : sb_lo)[k] = lp.objective();
             } else if (st == LP_CUTOFF) {
                 gains[up] = std::max(cutoff - obj, 0.0), exact[up] = true, cut[up] = true;   // at least this
             } else {
@@ -220,6 +225,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 if (dead[d]) pc.add_cutoff(j, d == 1);
         if (dead[0] || dead[1]) {
             dec.var = j, dec.value = v, dec.fix_down = dead[0], dec.fix_up = dead[1];
+            dec.down_bound = sb_lo[k], dec.up_bound = sb_hi[k];
             return dec;
         }
         const double s = pc.hybrid() ? pc.hybrid_score(j, gains[0], gains[1]) : std::max(gains[0], 1e-6) * std::max(gains[1], 1e-6);
@@ -239,6 +245,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         best_k = b;
     }
     dec.var = cands[best_k], dec.value = x[dec.var];
+    dec.down_bound = sb_lo[best_k], dec.up_bound = sb_hi[best_k];
     return dec;
 }
 

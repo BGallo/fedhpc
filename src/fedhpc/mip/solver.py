@@ -250,6 +250,7 @@ class MipOptions:
     # of 210, none lost (mik-250-20-75-4 3 copies, beasleyC3, nu25-pr12#p2
     # won), shifted geomean 10.44 vs 10.62 s. On
     node_rc_fixing: bool = True
+    sb_child_bounds: bool = True        # strong-branching child LP values as the children's node bounds (HiGHS downNodeLb/upNodeLb)
     # Root restart: when reduced-cost fixing (with the root's propagation)
     # has fixed at least restart_min_fixed of the integer columns, the
     # problem restricted to the root domain is presolved again (the fixed
