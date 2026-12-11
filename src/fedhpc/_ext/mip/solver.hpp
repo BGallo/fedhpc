@@ -1525,8 +1525,10 @@ private:
         if (opt_.clique_propagation) {
             ExtraRows R = clique_rows(cliques_);
             if (R.rows() > 0) {
+                auto pool = prop_->conflict_pool();   // (the learned conflicts stay)
                 prop_ = std::make_unique<Propagator>(P.m, P.n, P.rstart, P.col, P.val, P.row_lo, P.row_hi, P.integer);
                 prop_->opt.feas_tol = opt_.feas_tol;
+                prop_->set_conflict_pool(std::move(pool));
                 prop_->add_rows(R.rows(), R.start.data(), R.col.data(), R.val.data(), R.lo.data(), R.hi.data());
                 stats_.cliques["propagator_rows"] = R.rows();
                 prop_->reset(root_lb_.data(), root_ub_.data());
