@@ -64,7 +64,7 @@ namespace fedmip {
     X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
     X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
     X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(bool, work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill) X(bool, restart_cap_rounds) X(bool, recut_continue) X(bool, branch_hybrid) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(bool, sub_heuristics) X(int, sub_depth) X(bool, sub_mip_cuts) X(bool, restart_cuts_lp) X(bool, pool_aging) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(bool, dominated_parallel) X(bool, dual_worst)   \
+    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(bool, work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(bool, restart_count_cut_fixings) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill) X(bool, restart_cap_rounds) X(bool, recut_continue) X(bool, branch_hybrid) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(bool, sub_heuristics) X(int, sub_depth) X(bool, sub_mip_cuts) X(bool, restart_cuts_lp) X(bool, pool_aging) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(bool, dominated_parallel) X(bool, dual_worst)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
     X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
@@ -291,6 +291,7 @@ struct SolverOptions {
     int root_cut_score_mode = 0;    // 1: HiGHS's pool score (violation / (active entries x their norm)), adaptive threshold
     int root_cut_age_limit = 10;     // root cut rows basic this many rounds leave the LP (HiGHS's mip_lp_age_limit); 0: never
     bool root_cut_rc_fixing = true;
+    bool restart_count_cut_fixings = false;   // the cut loop's reduced-cost fixings count toward a restart (w2 neutral: off)
     // HiGHS's implied-bound cuts from lazy probing of fractional binaries
     // (HighsImplications::separateImpliedBounds); probing within impl_probe_work
     // propagator entry visits per nonzero over the root
@@ -708,6 +709,14 @@ public:
             prop_->reset(root_lb_.data(), root_ub_.data());
             poll();
         }
+        // the restart counts the integers fixed since the cut loop began:
+        // its own reduced-cost fixings (root_cut_rc_fixing, an incumbent or
+        // cutoff known early) were taken as fixed before and never counted
+        // (h80x6320d with its optimum as cutoff: 10 k columns fixed in the
+        // loop, no restart, 4443 nodes; HiGHS restarts at 83 % and needs 9)
+        long long fixed_pre_cuts = 0;
+        for (int j : P.int_idx) fixed_pre_cuts += root_lb_[j] == root_ub_[j];
+        if (have_rc_) fixed_pre_cuts = std::min(fixed_pre_cuts, fixed_before_rc_);
         {
             Timed t(*this, "root_cuts");
             root_obj = root_cuts(root_obj);
@@ -715,6 +724,7 @@ public:
         collect_root_cut_rows();
         root_basis_ = std::make_shared<const LpState>(lp_->state());
         save_root_duals();
+        if (o.restart_count_cut_fixings) fixed_before_rc_ = std::min(fixed_before_rc_, fixed_pre_cuts);
         stats_.reals["root_bound"] = P.reported(root_obj);
         poll();
         long long fixed_at_cuts = 0;

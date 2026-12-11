@@ -277,6 +277,7 @@ class MipOptions:
     root_cut_propagation: int = 0            # 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only cuts no longer than a model row
     root_cut_age_limit: int = 10             # root cut rows basic this many rounds leave the LP (HiGHS); 0: never
     root_cut_rc_fixing: bool = True          # reduced-cost fixing between root cut rounds, LP re-solved (HiGHS)
+    restart_count_cut_fixings: bool = False  # the root cut loop's reduced-cost fixings count toward a restart (HiGHS; restart_due had taken them as fixed before). w2: 46 vs 46, 4 both-solved slower: off
     # restarts may chain (a restart's sub-solve restarts again) up to
     # restart_max deep, as HiGHS's root does (5 restarts on neos-911970);
     # inside the first restart_tree_nodes nodes a restart is also taken when
