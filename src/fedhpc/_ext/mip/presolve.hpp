@@ -23,6 +23,10 @@
 
 #include <algorithm>
 #include <random>
+#include <sys/resource.h>
+#include <map>
+#include <array>
+#include <memory>
 #include <cstring>
 #include <functional>
 #include <chrono>
@@ -276,12 +280,12 @@ public:
                 wind_down = true;
             }
             st_.rounds = rnd + 1;
+            prof_mark("round head");
             bool changed = false;
-            build_cur();
+            sync();
             {
-                long long rows = 0, cols = 0, nz = 0;
-                for (int i = 0; i < m_; ++i)
-                    if (row_alive_[i]) ++rows, nz += (long long)cur_[i].size();
+                long long rows = 0, cols = 0, nz = live_nz_;
+                for (int i = 0; i < m_; ++i) rows += row_alive_[i];
                 for (int j = 0; j < n_; ++j) cols += col_alive_[j];
                 if (std::getenv("FEDMIP_PRESOLVE_ROUNDS"))
                     std::fprintf(stderr, "presolve round %d: %lld rows %lld cols %lld nz, work %.2f s, wall %.2f s%s\n", rnd, rows, cols,
@@ -304,92 +308,160 @@ public:
                     continue;
                 }
             }
-            {   // a round's passes over the rows (singletons, doubletons, parallel rows, ...): an estimate
-                long long nz = 0;
-                for (int i = 0; i < m_; ++i)
-                    if (row_alive_[i]) nz += (long long)cur_[i].size();
-                add_work(30 * nz);
-            }
-            // --- 1. fixed columns
-            {
-                std::vector<int> fx;
-                for (int j = 0; j < n_; ++j)
-                    if (col_alive_[j] && lb_[j] == ub_[j]) fx.push_back(j);
-                if (!fx.empty()) {
-                    std::vector<double> act(m_, 0.0);
-                    std::vector<char> isfx(n_, 0);
-                    for (int j : fx) isfx[j] = 1;
-                    for (int i = 0; i < m_; ++i)
-                        for (const Entry& e : cur_[i])
-                            if (isfx[e.first]) act[i] += e.second * lb_[e.first];
-                    for (int i = 0; i < m_; ++i) row_lo_[i] -= act[i], row_hi_[i] -= act[i];
-                    double off = 0.0;
-                    for (int j : fx) off += c_[j] * lb_[j], fixed_[j] = lb_[j], col_alive_[j] = 0;
-                    offset_ += off;
-                    st_.fixed_cols += (long long)fx.size();
-                    changed = true;
-                    build_cur();
+            // --- 1.-3. to a fixpoint, without a new round (the rest has
+            //     nothing to look at until they stop): fixed columns, empty
+            //     rows and columns, singleton rows. Each looks only at the
+            //     columns and rows changed since it last looked.
+            prof_mark("1.-3. fixed, empty, singletons", changed);
+            for (bool again = true; again && status == "reduced";) {
+                again = false;
+                // --- 1. fixed columns: their rows' sides take them
+                {
+                    std::vector<int> fx;
+                    for (int j = 0; j < n_; ++j)
+                        if (col_alive_[j] && lb_[j] == ub_[j]) fx.push_back(j);
+                    if (!fx.empty()) {
+                        std::vector<char> isfx(n_, 0), rmark(m_, 0);
+                        std::vector<int> rows;
+                        long long visited = 0;
+                        for (int j : fx) {
+                            isfx[j] = 1;
+                            for (int i : col_rows(j))
+                                if (row_alive_[i] && !rmark[i]) rmark[i] = 1, rows.push_back(i);
+                        }
+                        for (int i : rows) {   // (summed in the row's order, as one pass over it)
+                            double act = 0.0;
+                            for (const Entry& e : cur_[i])
+                                if (isfx[e.first]) act += e.second * lb_[e.first];
+                            visited += (long long)cur_[i].size();
+                            row_lo_[i] -= act, row_hi_[i] -= act;
+                        }
+                        add_work(2 * visited + n_ / 4);
+                        double off = 0.0;
+                        for (int j : fx) off += c_[j] * lb_[j], fixed_[j] = lb_[j], col_alive_[j] = 0;
+                        offset_ += off;
+                        st_.fixed_cols += (long long)fx.size();
+                        changed = again = true;
+                        sync();
+                    }
                 }
-            }
-            // --- empty rows
-            for (int i = 0; i < m_; ++i) {
-                if (!row_alive_[i] || !cur_[i].empty()) continue;
-                const double lo = row_lo_[i], hi = row_hi_[i];
-                if (lo > o_.feas_tol * (1 + std::fabs(lo)) || hi < -o_.feas_tol * (1 + std::fabs(hi))) {
-                    status = "infeasible";
-                    break;
-                }
-                row_alive_[i] = 0, ++st_.removed_rows, changed = true;
-            }
-            if (status != "reduced") break;
-            // --- 2. empty columns
-            {
-                std::vector<int> cnt(n_, 0);
-                for (int i = 0; i < m_; ++i)
-                    for (const Entry& e : cur_[i]) ++cnt[e.first];
-                for (int j = 0; j < n_ && status == "reduced"; ++j) {
-                    if (!col_alive_[j] || cnt[j]) continue;
-                    double v;
-                    if (c_[j] > 0) v = lb_[j];
-                    else if (c_[j] < 0) v = ub_[j];
-                    else v = std::isfinite(lb_[j]) ? lb_[j] : (std::isfinite(ub_[j]) ? ub_[j] : 0.0);
-                    if (!std::isfinite(v)) {
-                        status = "unbounded";
+                // --- empty rows
+                for (int i = 0; i < m_; ++i) {
+                    if (!row_alive_[i] || !cur_[i].empty()) continue;
+                    const double lo = row_lo_[i], hi = row_hi_[i];
+                    if (lo > o_.feas_tol * (1 + std::fabs(lo)) || hi < -o_.feas_tol * (1 + std::fabs(hi))) {
+                        status = "infeasible";
                         break;
                     }
-                    fixed_[j] = v, offset_ += c_[j] * v, col_alive_[j] = 0, ++st_.fixed_cols, changed = true;
+                    row_alive_[i] = 0, ++st_.removed_rows, changed = again = true;
                 }
+                if (status != "reduced") break;
+                // --- 2. empty columns: those in rows whose entries changed (or
+                //        dead) since the last look, and changed columns
+                {
+                    std::vector<int> cand;
+                    std::vector<char> cm(n_, 0);
+                    long long visited = 0;
+                    for (int j = 0; j < n_; ++j)
+                        if ((col_ep_[j] > since(ep_empty_cols_, 10) || cent_ep_[j] > since(ep_empty_cols_, 10)) && col_alive_[j])
+                            cm[j] = 1, cand.push_back(j);
+                    for (int i = 0; i < m_; ++i)
+                        if (row_ep_[i] > since(ep_empty_cols_, 10)) {
+                            visited += (long long)R_[i].size();
+                            for (const Entry& e : R_[i])
+                                if (col_alive_[e.first] && !cm[e.first]) cm[e.first] = 1, cand.push_back(e.first);
+                        }
+                    ep_empty_cols_ = epoch_;
+                    std::sort(cand.begin(), cand.end());
+                    std::vector<int> cnt;
+                    if ((long long)cand.size() * 8 > (long long)n_) {
+                        cnt.assign(n_, 0);
+                        for (int i = 0; i < m_; ++i)
+                            for (const Entry& e : cur_[i]) ++cnt[e.first];
+                        visited += live_nz_;
+                    }
+                    for (int j : cand) {
+                        if (status != "reduced") break;
+                        bool empty = true;
+                        if (!cnt.empty()) empty = cnt[j] == 0;
+                        else
+                            for (int i : col_rows(j)) {
+                                ++visited;
+                                if (row_alive_[i] && row_has(cur_[i], j)) {
+                                    empty = false;
+                                    break;
+                                }
+                            }
+                        if (!empty) continue;
+                        double v;
+                        if (c_[j] > 0) v = lb_[j];
+                        else if (c_[j] < 0) v = ub_[j];
+                        else v = std::isfinite(lb_[j]) ? lb_[j] : (std::isfinite(ub_[j]) ? ub_[j] : 0.0);
+                        if (!std::isfinite(v)) {
+                            status = "unbounded";
+                            break;
+                        }
+                        fixed_[j] = v, offset_ += c_[j] * v, col_alive_[j] = 0, ++st_.fixed_cols, changed = again = true;
+                    }
+                    add_work(2 * visited + (n_ + m_) / 4);
+                }
+                if (status != "reduced") break;
+                // --- 3. singleton rows -> bounds
+                for (int i = 0; i < m_ && status == "reduced"; ++i) {
+                    if (!row_alive_[i] || cur_[i].size() != 1) continue;
+                    const int j = cur_[i][0].first;
+                    const double a = cur_[i][0].second;
+                    double lo = row_lo_[i] / a, hi = row_hi_[i] / a;
+                    if (a < 0) std::swap(lo, hi);
+                    if (int_[j]) {
+                        if (std::isfinite(lo)) lo = std::ceil(lo - 1e-9);
+                        if (std::isfinite(hi)) hi = std::floor(hi + 1e-9);
+                    }
+                    if (lo > lb_[j]) lb_[j] = lo;
+                    if (hi < ub_[j]) ub_[j] = hi;
+                    if (lb_[j] > ub_[j] + o_.feas_tol * (1 + std::fabs(ub_[j]))) {
+                        status = "infeasible";
+                        break;
+                    }
+                    ub_[j] = std::max(ub_[j], lb_[j]);
+                    row_alive_[i] = 0, ++st_.singleton_rows, changed = again = true;
+                }
+                if (again) sync();
             }
             if (status != "reduced") break;
-            // --- 3. singleton rows -> bounds
-            for (int i = 0; i < m_ && status == "reduced"; ++i) {
-                if (!row_alive_[i] || cur_[i].size() != 1) continue;
-                const int j = cur_[i][0].first;
-                const double a = cur_[i][0].second;
-                double lo = row_lo_[i] / a, hi = row_hi_[i] / a;
-                if (a < 0) std::swap(lo, hi);
-                if (int_[j]) {
-                    if (std::isfinite(lo)) lo = std::ceil(lo - 1e-9);
-                    if (std::isfinite(hi)) hi = std::floor(hi + 1e-9);
-                }
-                if (lo > lb_[j]) lb_[j] = lo;
-                if (hi < ub_[j]) ub_[j] = hi;
-                if (lb_[j] > ub_[j] + o_.feas_tol * (1 + std::fabs(ub_[j]))) {
-                    status = "infeasible";
-                    break;
-                }
-                ub_[j] = std::max(ub_[j], lb_[j]);
-                row_alive_[i] = 0, ++st_.singleton_rows, changed = true;
-            }
-            if (status != "reduced") break;
-            if (changed) continue;   // restart the round on the smaller problem
+            changed = false;   // (the passes below run on the settled problem)
+            add_work(6 * live_nz_);   // the passes below that still scan everything (parallel rows), an estimate
+            prof_mark("4. propagation and redundant rows; 5. du", changed);
             // --- 4. propagation and redundant rows; 5. dual fixing
+            //     over the rows changed since the last look (or holding a
+            //     column that changed) and every row of their columns: a
+            //     row or column away from them gives what it gave then
             {
-                Sub sub = make_sub();
+                std::vector<int> drows, dcols, srows;
+                std::vector<char> cand;
+                // (from where the dual bounds last ran: they skip rounds with
+                // dual fixings, and their columns must wait for them)
+                long long visited = near_changes(since(std::min(ep_prop_, ep_dualb_), 0), drows, dcols, cand);
+                ep_prop_ = epoch_;
+                {
+                    std::vector<char> rin(m_, 0);
+                    for (int i : drows) rin[i] = 1, srows.push_back(i);
+                    for (int j : dcols)
+                        for (int i : col_rows(j))
+                            if (row_alive_[i] && !rin[i]) rin[i] = 1, srows.push_back(i);
+                    std::sort(srows.begin(), srows.end());
+                }
+                Sub sub = make_sub_rows(srows);
+                add_work(2 * visited + 6 * (long long)sub.col.size() + (n_ + m_) / 4);
+                std::unique_ptr<ProfScope> pctor(new ProfScope(this, "  (Propagator ctor+reset)"));
                 Propagator prop(sub.m, sub.n, sub.rstart, sub.col, sub.val, sub.lo, sub.hi, sub.integer);
                 prop.opt.feas_tol = 1e-7;
                 prop.reset(sub.lb.data(), sub.ub.data());
-                if (!prop.propagate_all(10)) {
+                pctor.reset();
+                std::unique_ptr<ProfScope> pprop(new ProfScope(this, "  (propagate_all)"));
+                const bool prop_ok = prop.propagate_all(10);
+                pprop.reset();
+                if (!prop_ok) {
                     status = "infeasible";
                     break;
                 }
@@ -425,6 +497,7 @@ public:
                 std::vector<int> to_lb, to_ub;
                 for (int k = 0; k < sub.n; ++k) {
                     const int j = sub.cols[k];
+                    if (!cand[j]) continue;   // (some of its rows are not in sub)
                     const double cl = c_[j], l = lb_[j], u = ub_[j];
                     if ((down[k] == 0 && cl > 0 && !std::isfinite(l)) || (up[k] == 0 && cl < 0 && !std::isfinite(u))) {
                         st_.notes.push_back("a column's cost is unbounded along a lock-free direction");
@@ -451,6 +524,7 @@ public:
                 // x + w <= 25000 z with z unbounded got z <= 1 (HiGHS's
                 // presolve does the same), then coefficient tightening took
                 // 25000 -> 9000: root LP 945808 -> 954341
+                if (!o_.dual_bounds || (to_lb.empty() && to_ub.empty() && status == "reduced")) ep_dualb_ = ep_prop_;
                 if (o_.dual_bounds && to_lb.empty() && to_ub.empty() && status == "reduced") {
                     long long nb = 0;
                     // per column: its (row, coefficient) entries
@@ -467,6 +541,7 @@ public:
                     }
                     for (int k = 0; k < sub.n; ++k) {
                         const int j = sub.cols[k];
+                        if (!cand[j]) continue;
                         const double cl = c_[j], l = lb_[j], u = ub_[j];
                         const bool upward = up[k] == 0 && cl >= 0 && down[k] > 0;    // a new upper bound
                         const bool downward = down[k] == 0 && cl <= 0 && up[k] > 0;  // a new lower bound
@@ -511,11 +586,13 @@ public:
                     if (nb) st_.dual_bounds += nb, changed = true;
                 }
             }
+            prof_mark("6. coefficient tightening (one-sided row", changed);
             // --- 6. coefficient tightening (one-sided rows, binaries)
             if (o_.tighten_coefficients && !changed) {
                 const long long k = tighten_coefficients();
                 if (k) st_.coef_tightened += k, changed = true;
             }
+            prof_mark("7. parallel rows", changed);
             // --- 7. parallel rows
             if (o_.parallel_rows && !changed) {
                 const long long k = parallel_rows();
@@ -525,11 +602,13 @@ public:
                 }
                 if (k) st_.parallel_rows += k, changed = true;
             }
+            prof_mark("7a. nearly parallel rows (but for single", changed);
             // --- 7a. nearly parallel rows (but for singleton columns)
             if (o_.near_parallel && !changed) {
                 const long long k = near_parallel_rows();
                 if (k) st_.near_parallel_rows += k, changed = true;
             }
+            prof_mark("7b. parallel columns (identical, of equa", changed);
             // --- 7b. parallel columns (identical, of equal cost and type):
             //         merged into one with the bounds summed (HiGHS's
             //         parallel columns; krka: 6435, physiciansched6-2: 30191)
@@ -537,16 +616,19 @@ public:
                 const long long k = parallel_cols();
                 if (k) st_.parallel_cols += k, changed = true;
             }
+            prof_mark("7c. dominated parallel columns (identica", changed);
             // --- 7c. dominated parallel columns (identical, costs differ)
             if (o_.dominated_parallel && !changed) {
                 const long long k = dominated_parallel_cols();
                 if (k) st_.dominated_parallel += k, changed = true;
             }
+            prof_mark("7d. worst-case dual bounds (HiGHS's dual", changed);
             // --- 7d. worst-case dual bounds (HiGHS's dual fixing, bounds)
             if (o_.dual_worst && !changed) {
                 const long long k = dual_worst_bounds();
                 if (k) st_.dual_worst += k, changed = true;
             }
+            prof_mark("8. doubleton equations", changed);
             // --- 8. doubleton equations
             if (o_.doubletons && !changed) {
                 const long long k = doubletons();
@@ -556,31 +638,32 @@ public:
                 }
                 if (k) st_.doubletons += k, changed = true;
             }
+            prof_mark("8b. simple probing on single equations", changed);
             // --- 8b. simple probing on single equations
             if (o_.eq_probe && !changed) {
                 const long long k = equation_probing();
                 if (k) changed = true;
             }
+            prof_mark("9. implied-free continuous column single", changed);
             // --- 9. implied-free continuous column singletons in equalities
             if (o_.free_singletons && !changed) {
                 const long long k = free_singletons();
                 if (k) st_.free_singletons += k, changed = true;
             }
+            prof_mark("9b. implied-free continuous columns in a", changed);
             // --- 9b. implied-free continuous columns in a few rows,
             //         substituted out through an equality (aggregation)
             if (o_.aggregate && !changed && !wind_down && wsecs(agg_work_) < o_.aggregate_seconds) {
-                long long nz = 0;
-                for (int i = 0; i < m_; ++i)
-                    if (row_alive_[i]) nz += (long long)cur_[i].size();
                 const long long k = aggregate();
-                agg_work_ += 6 * nz + 50 * std::max(0LL, k);   // its scans of the rows, its substitutions (estimate)
-                add_work(6 * nz + 50 * std::max(0LL, k));
+                agg_work_ += 3 * agg_visited_ + 50 * std::max(0LL, k);   // its scans, its substitutions (estimate)
+                add_work(3 * agg_visited_ + 50 * std::max(0LL, k));
                 if (k < 0) {
                     status = "infeasible";
                     break;
                 }
                 if (k) st_.aggregated += k, changed = true;
             }
+            prof_mark("10b. enumeration of short binary rows (a", changed);
             // --- 10b. enumeration of short binary rows (a few calls, each
             //          after the rest has settled)
             if (o_.enumerate && !changed && enum_calls < 3 && (!wind_down || enum_paid)) {
@@ -593,6 +676,7 @@ public:
                 }
                 if (r) changed = true;
             }
+            prof_mark("10a. sparsify", changed);
             // --- 10a. sparsify: once the rest has settled, again after a
             //          probing call (HiGHS)
             if (o_.sparsify && !changed && !wind_down && try_sparsify && wsecs(sparsify_work_) < o_.sparsify_seconds) {
@@ -600,6 +684,7 @@ public:
                 const long long k = sparsify();
                 if (k) changed = true;
             }
+            prof_mark("10. probing on binaries, once the rest i", changed);
             // --- 10. probing on binaries, once the rest is done
             if (o_.probing && !changed && !wind_down && probe_more && probe_calls < std::max(1, o_.probe_max_calls)) {
                 ++probe_calls;
@@ -616,12 +701,14 @@ public:
                 }
                 if (r) changed = true;
             }
+            prof_mark("10d. dominated binary columns, once the ", changed);
             // --- 10d. dominated binary columns, once the rest has settled
             if (o_.dominated_cols && !changed && !wind_down && !dominated_once) {
                 dominated_once = true;
                 const long long k = dominated_columns();
                 if (k) st_.dominated_cols += k, changed = true;
             }
+            prof_mark("10e. dominated columns in general (a few", changed);
             // --- 10e. dominated columns in general (a few calls: each fixing
             //          makes rows shorter, and doubletons follow)
             if (o_.dominated_general && !changed && !wind_down && general_dom_calls < 3) {
@@ -629,6 +716,7 @@ public:
                 const long long k = dominated_columns_general();
                 if (k) st_.dominated_general += k, changed = true;
             }
+            prof_mark("10c. clique merging, once, after probing", changed);
             // --- 10c. clique merging, once, after probing (HiGHS: finaliseProbing)
             if (o_.clique_merge && !changed && !wind_down && probe_calls > 0 && !merged_once) {
                 merged_once = true;
@@ -643,6 +731,8 @@ public:
             }
             if (!changed) break;
         }
+        prof_mark("end", false);
+        prof_report();
         st_.status = status;
         st_.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
         return finish();
@@ -657,7 +747,8 @@ private:
     std::vector<char> int_, col_alive_, row_alive_;
     double offset_;
     std::vector<Postsolve::Sub> stack_;
-    long long enum_work_ = 0;   // enumeration's work so far
+    long long enum_work_ = 0;
+    long long agg_visited_ = 0;   // aggregate()'s scans in its last call   // enumeration's work so far
     long long sparsify_work_ = 0;   // sparsify()'s work so far
     // probing's binary conflicts, as clique literal pairs over the original
     // columns (2 j: x_j, 2 j + 1: 1 - x_j), for clique_merge
@@ -665,6 +756,7 @@ private:
     PresolveStats st_;
 
     void build_cur() {
+        ProfScope ps(this, "  (build_cur)");
         cur_.assign(m_, {});
         for (int i = 0; i < m_; ++i) {
             if (!row_alive_[i]) continue;
@@ -677,6 +769,330 @@ private:
         }
     }
 
+    // ---- incremental rounds (HiGHS HPresolve's changed rows / columns) ----
+    // colidx_[j]: the rows whose R_ holds j (a superset: duplicates and rows
+    // that lost j are dropped by col_rows). sync() brings cur_ up to date with
+    // R_ and the live rows and columns, rebuilding only the rows that
+    // changed, and stamps what changed since the last sync with a new epoch:
+    // col_ep_ (bounds, cost, type, alive), row_ep_ (entries, sides, alive),
+    // rowd_ep_ (row_ep_, or a bound or alive change of one of its columns).
+    // A pass remembers the epoch it last ran at and looks only at what was
+    // stamped since: everything else gives what it gave then.
+    std::vector<std::vector<int>> colidx_;
+    std::vector<int> col_ep_, row_ep_, rowd_ep_;
+    std::vector<int> cent_ep_;   // a column's live entries changed (a row of it rewritten, dead or gone)
+    std::vector<int> ent_pending_;
+    std::vector<long long> rmod_, cval_;   // row_changed counter per row; per column, the counter it was last compacted at
+    long long rmod_ctr_ = 0;
+    std::vector<char> cunsorted_;   // colidx_[j] appended since it was last sorted   // columns whose entries a pass changed in cur_ directly (sparsify)
+    int epoch_ = 0;
+    int ep_empty_cols_ = 0;   // the epoch step 2 last looked at
+    std::vector<char> dbl_retry_, eqp_retry_;   // rows a batch turned away (doubletons, equation probing)
+    int ep_prop_ = 0;         // ... step 4 (propagation, redundant rows, dual fixing)
+    int ep_dualb_ = 0;        // ... the dual bounds in step 5
+    int ep_pcol_ = 0, ep_dpar_ = 0, ep_dw_ = 0, ep_agg_ = 0, ep_tc_ = 0, ep_dbl_ = 0, ep_eqp_ = 0, ep_fs_ = 0;   // ... the passes
+    std::vector<double> s_lb_, s_ub_, s_c_, s_lo_, s_hi_;
+    std::vector<char> s_calive_, s_ralive_, s_int_, rtouch_, srefresh_;
+    std::vector<int> rtouched_, refresh_;
+    long long live_nz_ = 0;
+    const bool check_inc_ = std::getenv("FEDMIP_PRESOLVE_CHECK") != nullptr;
+    // FEDMIP_PRESOLVE_FULL=<bitmask>: those passes look at everything (debugging)
+    const long full_mask_ = std::getenv("FEDMIP_PRESOLVE_FULL") ? std::atol(std::getenv("FEDMIP_PRESOLVE_FULL")) : 0;
+    int since(int ep, int bit) const { return (full_mask_ >> bit) & 1 ? 0 : ep; }
+
+    // R_[i] was rewritten (entries or values)
+    void row_changed(int i) {
+        if (!rtouch_[i]) rtouch_[i] = 1, rtouched_.push_back(i);
+        rmod_[i] = ++rmod_ctr_;
+        for (const Entry& e : R_[i])
+            if (colidx_[e.first].empty() || colidx_[e.first].back() != i) colidx_[e.first].push_back(i), cunsorted_[e.first] = 1;
+    }
+    static bool row_has(const Row& r, int j) {
+        auto it = std::lower_bound(r.begin(), r.end(), j, [](const Entry& e, int c) { return e.first < c; });
+        return it != r.end() && it->first == j;
+    }
+    static const Entry* row_find(const Row& r, int j) {
+        auto it = std::lower_bound(r.begin(), r.end(), j, [](const Entry& e, int c) { return e.first < c; });
+        return it != r.end() && it->first == j ? &*it : nullptr;
+    }
+    // the rows whose R_ holds j (dead ones too), compacted
+    // (only rows rewritten since the column was last compacted can have lost
+    // it; only a row_changed since then can have appended out of order)
+    const std::vector<int>& col_rows(int j) {
+        std::vector<int>& v = colidx_[j];
+        if (cunsorted_[j]) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+            cunsorted_[j] = 0;
+        }
+        const long long since = cval_[j];
+        size_t w = 0;
+        for (int i : v)
+            if (rmod_[i] <= since || row_has(R_[i], j)) v[w++] = i;
+        v.resize(w);
+        cval_[j] = rmod_ctr_;
+        if (check_inc_)
+            for (int i : v)
+                if (!row_has(R_[i], j)) {
+                    std::fprintf(stderr, "presolve check: colidx_[%d] holds row %d without it\n", j, i);
+                    std::abort();
+                }
+        return v;
+    }
+    // (the columns of its old and new live entries: theirs changed)
+    void refresh_row(int i) {
+        live_nz_ -= (long long)cur_[i].size();
+        for (const Entry& e : cur_[i]) cent_ep_[e.first] = epoch_;
+        cur_[i].clear();
+        if (row_alive_[i])
+            for (const Entry& e : R_[i])
+                if (col_alive_[e.first] && e.second != 0.0) cur_[i].push_back(e), cent_ep_[e.first] = epoch_;
+        live_nz_ += (long long)cur_[i].size();
+        row_ep_[i] = rowd_ep_[i] = epoch_;
+    }
+    void sync() {
+        ProfScope ps(this, "  (sync)");
+        ++epoch_;
+        long long visited = 0;
+        if (s_lb_.empty()) {
+            colidx_.assign(n_, {});
+            rmod_.assign(m_, 0), cval_.assign(n_, 0), cunsorted_.assign(n_, 0), rmod_ctr_ = 0;
+            for (int i = 0; i < m_; ++i)
+                for (const Entry& e : R_[i]) colidx_[e.first].push_back(i);
+            col_ep_.assign(n_, epoch_), row_ep_.assign(m_, epoch_), rowd_ep_.assign(m_, epoch_), cent_ep_.assign(n_, epoch_);
+            rtouch_.assign(m_, 0), srefresh_.assign(m_, 0), dbl_retry_.assign(m_, 0), eqp_retry_.assign(m_, 0);
+            cur_.assign(m_, {});
+            live_nz_ = 0;
+            for (int i = 0; i < m_; ++i) refresh_row(i), visited += (long long)R_[i].size();
+            s_lb_ = lb_, s_ub_ = ub_, s_c_ = c_, s_int_ = int_, s_calive_ = col_alive_;
+            s_lo_ = row_lo_, s_hi_ = row_hi_, s_ralive_ = row_alive_;
+            add_work(2 * visited);
+            return;
+        }
+        refresh_.clear();
+        auto want = [&](int i) {
+            if (!srefresh_[i]) srefresh_[i] = 1, refresh_.push_back(i);
+        };
+        for (int j = 0; j < n_; ++j) {
+            const bool alive_ch = col_alive_[j] != s_calive_[j];
+            const bool bnd_ch = alive_ch || lb_[j] != s_lb_[j] || ub_[j] != s_ub_[j];
+            if (!bnd_ch && c_[j] == s_c_[j] && int_[j] == s_int_[j]) continue;
+            col_ep_[j] = epoch_;
+            if (bnd_ch) {
+                for (int i : colidx_[j]) {
+                    rowd_ep_[i] = epoch_;
+                    if (alive_ch) want(i);
+                }
+                visited += (long long)colidx_[j].size();
+            }
+            s_lb_[j] = lb_[j], s_ub_[j] = ub_[j], s_c_[j] = c_[j], s_int_[j] = int_[j], s_calive_[j] = col_alive_[j];
+        }
+        for (int i = 0; i < m_; ++i) {
+            const bool alive_ch = row_alive_[i] != s_ralive_[i];
+            if (!alive_ch && !rtouch_[i] && row_lo_[i] == s_lo_[i] && row_hi_[i] == s_hi_[i]) continue;
+            row_ep_[i] = rowd_ep_[i] = epoch_;
+            if (alive_ch || rtouch_[i]) want(i);
+            s_lo_[i] = row_lo_[i], s_hi_[i] = row_hi_[i], s_ralive_[i] = row_alive_[i];
+        }
+        for (int i : rtouched_) rtouch_[i] = 0;
+        rtouched_.clear();
+        for (int j : ent_pending_) cent_ep_[j] = epoch_;
+        ent_pending_.clear();
+        for (int i : refresh_) srefresh_[i] = 0, refresh_row(i), visited += (long long)R_[i].size();
+        add_work(2 * visited + (n_ + m_) / 4);
+        if (check_inc_) check_cur();
+    }
+    void check_cur() {
+        for (int i = 0; i < m_; ++i) {
+            Row full;
+            if (row_alive_[i])
+                for (const Entry& e : R_[i])
+                    if (col_alive_[e.first] && e.second != 0.0) full.push_back(e);
+            if (full != cur_[i]) std::fprintf(stderr, "FEDMIP_PRESOLVE_CHECK: row %d stale (epoch %d)\n", i, epoch_), std::abort();
+            for (size_t k = 1; k < R_[i].size(); ++k)
+                if (!(R_[i][k - 1].first < R_[i][k].first)) std::fprintf(stderr, "FEDMIP_PRESOLVE_CHECK: row %d unsorted\n", i), std::abort();
+            for (const Entry& e : R_[i])
+                if (std::find(colidx_[e.first].begin(), colidx_[e.first].end(), i) == colidx_[e.first].end())
+                    std::fprintf(stderr, "FEDMIP_PRESOLVE_CHECK: column %d misses row %d\n", e.first, i), std::abort();
+        }
+    }
+
+    // since an epoch: cand[j] = 1 and cols the live columns changed, in a
+    // row that changed or lost an entry (or whose column bounds moved), or
+    // in a row that died; rows the live rows among those rows
+    long long near_changes(int since, std::vector<int>& rows, std::vector<int>& cols, std::vector<char>& cand) {
+        long long visited = 0;
+        cand.assign(n_, 0), rows.clear(), cols.clear();
+        for (int j = 0; j < n_; ++j)
+            if (col_alive_[j] && (col_ep_[j] > since || cent_ep_[j] > since)) cand[j] = 1;
+        for (int i = 0; i < m_; ++i) {
+            if (rowd_ep_[i] <= since) continue;
+            if (row_alive_[i]) rows.push_back(i);
+            const Row& r = row_alive_[i] ? cur_[i] : R_[i];
+            visited += (long long)r.size();
+            for (const Entry& e : r)
+                if (col_alive_[e.first]) cand[e.first] = 1;
+        }
+        for (int j = 0; j < n_; ++j)
+            if (cand[j]) cols.push_back(j);
+        return visited + (n_ + m_) / 4;
+    }
+
+    // a live column's entries (live rows, ascending), from the index
+    long long col_entries(int j, std::vector<Entry>& out) {
+        out.clear();
+        const std::vector<int>& v = col_rows(j);
+        for (int i : v)
+            if (row_alive_[i])
+                if (const Entry* e = row_find(cur_[i], j)) out.push_back({i, e->second});
+        return (long long)v.size() * 4;
+    }
+    // the entries of the given live columns into C[j]: one at a time from
+    // the index, or (many of them: the first call, or most changed) in one
+    // pass over the live rows
+    long long cols_entries(const std::vector<int>& cols, std::vector<std::vector<Entry>>& C) {
+        if (C.size() != (size_t)n_) C.assign(n_, {});
+        long long visited = 0;
+        if ((long long)cols.size() * 8 > (long long)n_) {
+            std::vector<char> want(n_, 0);
+            for (int j : cols) want[j] = 1, C[j].clear();
+            for (int i = 0; i < m_; ++i) {
+                if (!row_alive_[i]) continue;
+                for (const Entry& e : cur_[i])
+                    if (want[e.first]) C[e.first].push_back({i, e.second});
+                visited += (long long)cur_[i].size();
+            }
+            return visited + n_ / 4;
+        }
+        for (int j : cols) visited += col_entries(j, C[j]);
+        return visited;
+    }
+    // a cached hash of each live column's entries and type (HiGHS's
+    // parallel columns), brought up to date for the columns changed since
+    std::vector<uint64_t> chash_;
+    std::vector<int> clen_;
+    int ep_hash_ = 0;
+    long long update_hashes() {
+        if (chash_.empty()) chash_.assign(n_, 0), clen_.assign(n_, 0);
+        std::vector<int> rows, cols;
+        std::vector<char> cand;
+        long long visited = near_changes(since(ep_hash_, 9), rows, cols, cand);
+        ep_hash_ = epoch_;
+        std::vector<std::vector<Entry>> CC;
+        visited += cols_entries(cols, CC);
+        for (int j : cols) {
+            const std::vector<Entry>& C = CC[j];
+            uint64_t x = 1469598103934665603ULL ^ (uint64_t)int_[j];
+            auto mix = [&](uint64_t v) { x = (x ^ v) * 1099511628211ULL; };
+            for (const Entry& e : C) {
+                uint64_t vb;
+                double v = e.second;
+                std::memcpy(&vb, &v, 8);
+                mix((uint64_t)e.first), mix(vb);
+            }
+            chash_[j] = x, clen_[j] = (int)C.size();
+        }
+        return visited;
+    }
+    // the groups (each ascending) of >= 2 live columns of one hash holding
+    // a column with cand set; C filled for their columns
+    long long hash_groups(const std::vector<char>& cand, bool finite_lb, std::vector<std::vector<int>>& groups,
+                          std::vector<std::vector<Entry>>& C) {
+        long long visited = update_hashes();
+        std::vector<std::pair<uint64_t, int>> h;
+        for (int j = 0; j < n_; ++j)
+            if (col_alive_[j] && clen_[j] > 0 && lb_[j] != ub_[j] && (!finite_lb || std::isfinite(lb_[j]))) h.push_back({chash_[j], j});
+        std::sort(h.begin(), h.end());
+        visited += 2 * (long long)h.size();
+        groups.clear();
+        std::vector<int> members;
+        for (size_t g = 0; g < h.size();) {
+            size_t e = g;
+            bool any = false;
+            while (e < h.size() && h[e].first == h[g].first) any |= cand[h[e].second] != 0, ++e;
+            if (e - g >= 2 && any) {
+                groups.emplace_back();
+                for (size_t t = g; t < e; ++t) groups.back().push_back(h[t].second), members.push_back(h[t].second);
+            }
+            g = e;
+        }
+        C.assign(n_, {});
+        visited += cols_entries(members, C);
+        return visited;
+    }
+    // row activity bounds (finite part, count of infinite terms) for the given rows
+    struct Act {
+        std::vector<double> amn, amx;
+        std::vector<int> nmn, nmx;
+    };
+    long long activities(const std::vector<int>& rows, Act& A) {
+        if (A.amn.size() != (size_t)m_) A.amn.assign(m_, 0.0), A.amx.assign(m_, 0.0), A.nmn.assign(m_, 0), A.nmx.assign(m_, 0);
+        long long visited = 0;
+        for (int i : rows) {
+            double mn = 0.0, mx = 0.0;
+            int imn = 0, imx = 0;
+            for (const Entry& e : cur_[i]) {
+                const double a = e.second, l = lb_[e.first], u = ub_[e.first];
+                const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
+                if (std::isfinite(bmin)) mn += a * bmin; else ++imn;
+                if (std::isfinite(bmax)) mx += a * bmax; else ++imx;
+            }
+            A.amn[i] = mn, A.amx[i] = mx, A.nmn[i] = imn, A.nmx[i] = imx;
+            visited += (long long)cur_[i].size();
+        }
+        return visited;
+    }
+    // the live rows of the given columns' entries (ascending)
+    std::vector<int> rows_of_entries(const std::vector<std::vector<Entry>>& C, const std::vector<int>& cols) {
+        std::vector<int> rows;
+        std::vector<char> in(m_, 0);
+        for (int j : cols)
+            for (const Entry& e : C[j])
+                if (!in[e.first]) in[e.first] = 1, rows.push_back(e.first);
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    }
+
+    // FEDMIP_PRESOLVE_PROF: wall time and work per section of run()
+    bool prof_on_ = std::getenv("FEDMIP_PRESOLVE_PROF") != nullptr;
+    std::map<std::string, std::array<double, 4>> prof_;   // seconds, work, calls, rounds it changed
+    bool prof_attr_ = false;
+    std::string prof_cur_;
+    Clock::time_point prof_t_{};
+    long long prof_w_ = 0;
+    void prof_mark(const char* next, bool ch = false) {
+        if (!prof_on_) return;
+        if (ch && !prof_attr_ && !prof_cur_.empty()) prof_[prof_cur_][3] += 1, prof_attr_ = true;
+        if (std::string(next) == "round head") prof_attr_ = false;
+        const auto t = Clock::now();
+        const long long w = work_now();
+        if (!prof_cur_.empty()) {
+            auto& v = prof_[prof_cur_];
+            v[0] += std::chrono::duration<double>(t - prof_t_).count(), v[1] += (double)(w - prof_w_), v[2] += 1;
+        }
+        prof_cur_ = next, prof_t_ = t, prof_w_ = w;
+    }
+    struct ProfScope {
+        Presolver* p;
+        const char* k;
+        Clock::time_point t;
+        long long w;
+        ProfScope(Presolver* p_, const char* k_) : p(p_), k(k_), t(Clock::now()), w(work_now()) {}
+        ~ProfScope() {
+            if (!p->prof_on_) return;
+            auto& v = p->prof_[k];
+            v[0] += std::chrono::duration<double>(Clock::now() - t).count(), v[1] += (double)(work_now() - w), v[2] += 1;
+        }
+    };
+    void prof_report() {
+        if (!prof_on_) return;
+        struct rusage ru;
+        getrusage(RUSAGE_SELF, &ru);
+        std::fprintf(stderr, "presolve prof: rounds %d, peak RSS %.0f MB\n", st_.rounds, ru.ru_maxrss / 1024.0);
+        for (auto& [k, v] : prof_)
+            std::fprintf(stderr, "presolve prof %-34s %8.3f s %10.3g work %6.0f calls %5.0f changed\n", k.c_str(), v[0], v[1], v[2], v[3]);
+    }
+
     // the live rows and columns renumbered (presolve's `sub`)
     struct Sub {
         int m = 0, n = 0;
@@ -684,7 +1100,28 @@ private:
         std::vector<double> val, lo, hi, lb, ub;
         std::vector<char> integer;
     };
+    // the given live rows (ascending) and the columns in them
+    Sub make_sub_rows(const std::vector<int>& rows) const {
+        ProfScope ps(const_cast<Presolver*>(this), "  (make_sub)");
+        Sub s;
+        std::vector<int> pos(n_, -1);
+        std::vector<char> in(n_, 0);
+        for (int i : rows)
+            for (const Entry& e : cur_[i]) in[e.first] = 1;
+        for (int j = 0; j < n_; ++j)
+            if (in[j]) pos[j] = (int)s.cols.size(), s.cols.push_back(j);
+        for (int i : rows) {
+            s.rows.push_back(i);
+            for (const Entry& e : cur_[i]) s.col.push_back(pos[e.first]), s.val.push_back(e.second);
+            s.rstart.push_back((int)s.col.size());
+            s.lo.push_back(row_lo_[i]), s.hi.push_back(row_hi_[i]);
+        }
+        s.m = (int)s.rows.size(), s.n = (int)s.cols.size();
+        for (int j : s.cols) s.lb.push_back(lb_[j]), s.ub.push_back(ub_[j]), s.integer.push_back(int_[j]);
+        return s;
+    }
     Sub make_sub() const {
+        ProfScope ps(const_cast<Presolver*>(this), "  (make_sub)");
         Sub s;
         std::vector<int> pos(n_, -1);
         for (int j = 0; j < n_; ++j)
@@ -703,10 +1140,13 @@ private:
 
     // ------------------------------------------------ coefficient tightening
     long long tighten_coefficients() {
-        long long count = 0;
+        long long count = 0, visited = (n_ + m_) / 4;
         std::vector<double> a;
+        const int since = this->since(ep_tc_, 5);
+        ep_tc_ = epoch_;
         for (int i = 0; i < m_; ++i) {
-            if (!row_alive_[i]) continue;
+            if (!row_alive_[i] || rowd_ep_[i] <= since) continue;
+            visited += (long long)R_[i].size();
             const double lo = row_lo_[i], hi = row_hi_[i];
             if (std::isfinite(lo) == std::isfinite(hi)) continue;
             const double sgn = std::isfinite(hi) ? 1.0 : -1.0;   // sgn a x <= sgn bound
@@ -749,8 +1189,10 @@ private:
                 for (size_t k = 0; k < row.size(); ++k) row[k].second = sgn * a[k];
                 if (sgn > 0) row_hi_[i] = b;
                 else row_lo_[i] = -b;
+                row_changed(i);
             }
         }
+        add_work(2 * visited);
         return count;
     }
 
@@ -856,12 +1298,13 @@ private:
                     const double b = row_hi_[e];
                     row_lo_[r] -= lam * b, row_hi_[r] -= lam * b;
                     R_[r].swap(nr);
+                    row_changed(r);
                     busy[e] = busy[r] = 1;
                     ++done;
                 }
             g = h;
         }
-        if (done) build_cur();
+        if (done) sync();
         return done;
     }
 
@@ -951,8 +1394,19 @@ private:
         std::vector<double> acc(n_, 0.0);
         std::vector<char> mark(n_, 0);
         std::vector<int> touched;
-        for (int i = 0; i < m_; ++i) {
+        // the rows holding a substituted column (all rows' R_, dead ones too)
+        std::vector<int> hit_rows;
+        {
+            std::vector<char> seen(m_, 0);
+            for (const auto& sb : subs)
+                for (int i : col_rows(sb.j))
+                    if (!seen[i]) seen[i] = 1, hit_rows.push_back(i);
+            std::sort(hit_rows.begin(), hit_rows.end());
+        }
+        long long visited = 0;
+        for (int i : hit_rows) {
             Row& row = R_[i];
+            visited += (long long)row.size();
             bool hit = false;
             for (const Entry& e : row) hit |= sub_of[e.first] >= 0;
             if (!hit) continue;
@@ -978,7 +1432,9 @@ private:
                 acc[j] = 0.0, mark[j] = 0;
             }
             touched.clear();
+            row_changed(i);
         }
+        add_work(4 * visited);
         double off = 0.0;
         for (const auto& s : subs) off += c_[s.j] * s.cst;
         offset_ += off;
@@ -1129,6 +1585,9 @@ private:
                     while (p < nr.size()) full.push_back(nr[p++]);
                 }
                 R_[r].swap(full);
+                row_changed(r);
+                live_nz_ += (long long)nr.size() - (long long)cur_[r].size();
+                for (const Entry& x : cur_[r]) ent_pending_.push_back(x.first);
                 cur_[r].swap(nr);
                 if (std::isfinite(row_lo_[r])) row_lo_[r] += s * b;
                 if (std::isfinite(row_hi_[r])) row_hi_[r] += s * b;
@@ -1145,9 +1604,22 @@ private:
     }
 
     long long doubletons() {
-        std::vector<int> cnt(n_, 0);
-        for (int i = 0; i < m_; ++i)
-            for (const Entry& e : cur_[i]) ++cnt[e.first];
+        // equations of two entries changed since the last call, or with a
+        // column changed (its count, bounds; a batch clash rewrites the row)
+        std::vector<int> drows, dcols;
+        std::vector<char> cand;
+        long long visited = near_changes(since(ep_dbl_, 6), drows, dcols, cand);
+        const int since = this->since(ep_dbl_, 6);
+        ep_dbl_ = epoch_;
+        std::vector<int> cnt(n_, -1);
+        auto count = [&](int j) {
+            if (cnt[j] < 0) {
+                int c = 0;
+                for (int i : col_rows(j)) c += row_alive_[i] && row_has(cur_[i], j);
+                cnt[j] = c, visited += 4 * (long long)colidx_[j].size();
+            }
+            return cnt[j];
+        };
         std::vector<char> used(n_, 0);
         std::vector<Postsolve::Sub> subs;
         std::vector<int> drop;
@@ -1155,8 +1627,14 @@ private:
             if (!(row_alive_[i] && cur_[i].size() == 2 && row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i])))
                 continue;
             const int j = cur_[i][0].first, k = cur_[i][1].first;
+            if (rowd_ep_[i] <= since && !cand[j] && !cand[k] && !dbl_retry_[i]) continue;
+            dbl_retry_[i] = 0;
+            count(j), count(k);
             const double aj = cur_[i][0].second, ak = cur_[i][1].second, b = row_hi_[i];
-            if (used[j] || used[k]) continue;
+            if (used[j] || used[k]) {   // (the batch's kept column: unchanged, so the row waits for the next call)
+                dbl_retry_[i] = 1;
+                continue;
+            }
             int pe = -1, pq = -1;
             double pr = 0, ps = 0;
             const int E[2] = {j, k}, Q[2] = {k, j};
@@ -1164,7 +1642,7 @@ private:
             for (int t = 0; t < 2; ++t) {
                 const int e = E[t], q = Q[t];
                 const double r = -AQ[t] / AE[t], sft = b / AE[t];
-                if (!(1.0 / o_.max_ratio <= std::fabs(r) && std::fabs(r) <= o_.max_ratio) || cnt[e] > 200) continue;
+                if (!(1.0 / o_.max_ratio <= std::fabs(r) && std::fabs(r) <= o_.max_ratio) || count(e) > 200) continue;
                 if (int_[e] && !(int_[q] && std::fabs(r - std::nearbyint(r)) < 1e-9 &&
                                  std::fabs(sft - std::nearbyint(sft)) < 1e-9))
                     continue;
@@ -1185,6 +1663,7 @@ private:
             subs.push_back({pe, {pq}, {pr}, ps});
             drop.push_back(i);
         }
+        add_work(2 * visited + m_ / 4);
         if (subs.empty()) return 0;
         substitute(subs);
         for (const auto& s : subs) col_alive_[s.j] = 0, stack_.push_back(s);
@@ -1205,9 +1684,14 @@ private:
         std::vector<char> used(n_, 0);
         std::vector<Postsolve::Sub> subs;
         std::vector<int> drop;
-        long long scanned = 0;
+        long long scanned = m_ / 4;
+        const int since = this->since(ep_eqp_, 7);   // (a row changes, or a bound of one of its columns, or it is not looked at)
+        ep_eqp_ = epoch_;
         for (int i = 0; i < m_; ++i) {
-            if (!(row_alive_[i] && cur_[i].size() >= 3 && row_lo_[i] == row_hi_[i] && std::isfinite(row_hi_[i]))) continue;
+            if (!(row_alive_[i] && (rowd_ep_[i] > since || eqp_retry_[i]) && cur_[i].size() >= 3 && row_lo_[i] == row_hi_[i] &&
+                  std::isfinite(row_hi_[i])))
+                continue;
+            eqp_retry_[i] = 0;
             const Row& r = cur_[i];
             scanned += (long long)r.size();
             double L = 0.0, U = 0.0, amax = 0.0;
@@ -1215,6 +1699,7 @@ private:
             for (const Entry& e : r) {
                 const double l = lb_[e.first], u = ub_[e.first];
                 if (!std::isfinite(l) || !std::isfinite(u) || l == u || used[e.first]) {
+                    if (used[e.first]) eqp_retry_[i] = 1;   // (a batch's y: unchanged, the row waits)
                     ok = false;
                     break;
                 }
@@ -1264,22 +1749,21 @@ private:
     // least 1 % of the row's largest) and a bounded fill.
     // neos-1445765: 19.6 k two-row columns.
     long long aggregate() {
-        std::vector<std::vector<std::pair<int, double>>> rows_of(n_);
-        for (int i = 0; i < m_; ++i)
-            if (row_alive_[i])
-                for (const Entry& e : cur_[i]) rows_of[e.first].push_back({i, e.second});
+        // the columns changed since the last call, or in a row that changed:
+        // the rest is rejected for what rejected it then (a batch clash
+        // rewrites or drops the row it came from, so its columns are here)
+        std::vector<int> drows, cols;
+        std::vector<char> cand;
+        long long visited = near_changes(since(ep_agg_, 4), drows, cols, cand);
+        ep_agg_ = epoch_;
+        std::vector<std::vector<std::pair<int, double>>> rows_of;
+        visited += cols_entries(cols, rows_of);
+        std::vector<int> nrows = rows_of_entries(rows_of, cols);
         // row activity bounds (finite part, count of infinite terms)
-        std::vector<double> amn(m_, 0.0), amx(m_, 0.0);
-        std::vector<int> nmn(m_, 0), nmx(m_, 0);
-        for (int i = 0; i < m_; ++i) {
-            if (!row_alive_[i]) continue;
-            for (const Entry& e : cur_[i]) {
-                const double a = e.second, l = lb_[e.first], u = ub_[e.first];
-                const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
-                if (std::isfinite(bmin)) amn[i] += a * bmin; else ++nmn[i];
-                if (std::isfinite(bmax)) amx[i] += a * bmax; else ++nmx[i];
-            }
-        }
+        Act A;
+        visited += activities(nrows, A);
+        std::vector<double>&amn = A.amn, &amx = A.amx;
+        std::vector<int>&nmn = A.nmn, &nmx = A.nmx;
         // x_j's end (upper or lower) implied by one of its rows, the others at their bounds
         auto implied = [&](int j, bool upper) {
             const double l = lb_[j], u = ub_[j];
@@ -1311,8 +1795,7 @@ private:
         // ~200-entry rows, 1.4 s a call)
         std::vector<double> ramax(m_, 0.0);
         std::vector<char> rint(m_, 0);
-        for (int i = 0; i < m_; ++i) {
-            if (!row_alive_[i]) continue;
+        for (int i : nrows) {
             bool ok = std::isfinite(row_hi_[i]) && std::fabs(row_hi_[i] - std::nearbyint(row_hi_[i])) < 1e-9;
             double mx = 0.0;
             for (const Entry& e : cur_[i]) {
@@ -1321,7 +1804,7 @@ private:
             }
             ramax[i] = mx, rint[i] = ok;
         }
-        for (int j = 0; j < n_; ++j) {
+        for (int j : cols) {
             if (!col_alive_[j] || pinned[j] || is_sub[j]) continue;
             const auto& rj = rows_of[j];
             if (rj.size() < 2) continue;
@@ -1381,6 +1864,7 @@ private:
             subs.push_back({j, std::move(oc), std::move(cf), b / aj});
             drop.push_back(i);
         }
+        agg_visited_ = visited;
         if (subs.empty()) return 0;
         substitute(subs);
         for (const auto& sb : subs) col_alive_[sb.j] = 0, stack_.push_back(sb);
@@ -1389,10 +1873,24 @@ private:
     }
 
     long long free_singletons() {
+        std::vector<int> drows, cols;
+        std::vector<char> cand;
+        long long visited = near_changes(since(ep_fs_, 8), drows, cols, cand);
+        ep_fs_ = epoch_;
         std::vector<int> cnt(n_, 0), row_of(n_, -1);
         std::vector<double> a_of(n_, 0.0);
-        for (int i = 0; i < m_; ++i)
-            for (const Entry& e : cur_[i]) ++cnt[e.first], row_of[e.first] = i, a_of[e.first] = e.second;
+        {
+            std::vector<int> cc;
+            for (int j : cols)
+                if (!int_[j]) cc.push_back(j);
+            std::vector<std::vector<Entry>> C;
+            visited += cols_entries(cc, C);
+            for (int j : cc) {
+                cnt[j] = (int)C[j].size();
+                if (!C[j].empty()) row_of[j] = C[j].back().first, a_of[j] = C[j].back().second;
+            }
+        }
+        add_work(2 * visited);
         std::vector<char> used_row(m_, 0), is_sub(n_, 0);
         std::vector<Postsolve::Sub> subs;
         std::vector<int> drop;
@@ -1402,7 +1900,7 @@ private:
         };
         std::vector<Ranged> ranged;
         std::vector<std::pair<std::vector<int>, std::vector<double>>> ranged_rows;
-        for (int j = 0; j < n_; ++j) {
+        for (int j : cols) {
             if (!(col_alive_[j] && !int_[j] && cnt[j] == 1)) continue;
             const int i = row_of[j];
             const double aj = a_of[j];
@@ -1459,9 +1957,10 @@ private:
             for (size_t k = 0; k < ranged_rows[t].first.size(); ++k) row.push_back({ranged_rows[t].first[k], ranged_rows[t].second[k]});
             std::sort(row.begin(), row.end(), [](const Entry& a, const Entry& b) { return a.first < b.first; });
             row_lo_[i] = ranged[t].lo, row_hi_[i] = ranged[t].hi;
+            row_changed(i);
         }
         st_.singleton_slacks += (long long)ranged.size();
-        if (!ranged.empty()) build_cur();
+        if (!ranged.empty()) sync();
         return (long long)subs.size();
     }
 
@@ -1472,45 +1971,28 @@ private:
     // dominated parallel columns). nw04 (set partitioning): 31.7 k
     // duplicate columns of higher cost left, 77.9 k columns vs HiGHS 46.2 k.
     long long dominated_parallel_cols() {
-        std::vector<std::vector<Entry>> C(n_);
-        for (int i = 0; i < m_; ++i)
-            for (const Entry& e : cur_[i]) C[e.first].push_back({i, e.second});
-        std::vector<std::pair<uint64_t, int>> h;
-        for (int j = 0; j < n_; ++j) {
-            if (!col_alive_[j] || C[j].empty() || lb_[j] == ub_[j] || !std::isfinite(lb_[j])) continue;
-            uint64_t x = 1469598103934665603ULL ^ (uint64_t)int_[j];
-            auto mix = [&](uint64_t v) { x = (x ^ v) * 1099511628211ULL; };
-            for (const Entry& e : C[j]) {
-                uint64_t vb;
-                double v = e.second;
-                std::memcpy(&vb, &v, 8);
-                mix((uint64_t)e.first), mix(vb);
-            }
-            h.push_back({x, j});
+        std::vector<int> drows, dcols;
+        std::vector<char> cand;
+        long long visited = near_changes(since(ep_dpar_, 2), drows, dcols, cand);
+        ep_dpar_ = epoch_;
+        std::vector<std::vector<int>> groups;
+        std::vector<std::vector<Entry>> C;
+        visited += hash_groups(cand, true, groups, C);
+        // row activity bounds over the groups' rows, before any fixing here
+        Act A;
+        {
+            std::vector<int> gc;
+            for (const auto& g : groups) gc.insert(gc.end(), g.begin(), g.end());
+            visited += activities(rows_of_entries(C, gc), A);
         }
-        std::sort(h.begin(), h.end());
-        add_work(4 * (long long)h.size());
-        // row activity bounds: finite part and count of infinite terms
-        std::vector<double> amn, amx;
-        std::vector<int> nmn, nmx;
-        auto activity = [&] {
-            amn.assign(m_, 0.0), amx.assign(m_, 0.0), nmn.assign(m_, 0), nmx.assign(m_, 0);
-            for (int i = 0; i < m_; ++i)
-                for (const Entry& e : cur_[i]) {
-                    const double a = e.second, l = lb_[e.first], u = ub_[e.first];
-                    const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
-                    if (std::isfinite(bmin)) amn[i] += a * bmin; else ++nmn[i];
-                    if (std::isfinite(bmax)) amx[i] += a * bmax; else ++nmx[i];
-                }
-        };
+        std::vector<double>&amn = A.amn, &amx = A.amx;
+        std::vector<int>&nmn = A.nmn, &nmx = A.nmx;
+        auto activity = [] {};
         bool have_act = false;
         long long fixed = 0;
-        for (size_t g = 0; g < h.size();) {
-            size_t e = g;
-            while (e < h.size() && h[e].first == h[g].first) ++e;
-            if (e - g >= 2) {
-                std::vector<int> grp;
-                for (size_t t = g; t < e; ++t) grp.push_back(h[t].second);
+        for (const std::vector<int>& g0 : groups) {
+            {
+                std::vector<int> grp(g0);
                 std::sort(grp.begin(), grp.end(), [&](int a, int b) { return c_[a] < c_[b] || (c_[a] == c_[b] && a < b); });
                 for (size_t p = 0; p < grp.size(); ++p) {
                     const int a = grp[p];
@@ -1550,8 +2032,8 @@ private:
                     }
                 }
             }
-            g = e;
         }
+        add_work(2 * visited);
         return fixed;
     }
 
@@ -1566,23 +2048,18 @@ private:
     // take in their boxes, so all apply at once. supportcase12: HiGHS
     // without the rule leaves exactly our 26.9 k x 138 k; with it 14 k x 75 k.
     long long dual_worst_bounds() {
-        std::vector<double> amn(m_, 0.0), amx(m_, 0.0);
-        std::vector<int> nmn(m_, 0), nmx(m_, 0);
-        long long work = 0;
-        for (int i = 0; i < m_; ++i) {
-            for (const Entry& e : cur_[i]) {
-                const double a = e.second, l = lb_[e.first], u = ub_[e.first];
-                const double bmin = a > 0 ? l : u, bmax = a > 0 ? u : l;
-                if (std::isfinite(bmin)) amn[i] += a * bmin; else ++nmn[i];
-                if (std::isfinite(bmax)) amx[i] += a * bmax; else ++nmx[i];
-            }
-            work += (long long)cur_[i].size();
-        }
-        std::vector<std::vector<Entry>> C(n_);
-        for (int i = 0; i < m_; ++i)
-            for (const Entry& e : cur_[i]) C[e.first].push_back({i, e.second});
+        std::vector<int> drows, cols;
+        std::vector<char> cand;
+        long long work = near_changes(since(ep_dw_, 3), drows, cols, cand);
+        ep_dw_ = epoch_;
+        std::vector<std::vector<Entry>> C;
+        work += cols_entries(cols, C);
+        Act A;
+        work += activities(rows_of_entries(C, cols), A);   // (before any change here)
+        std::vector<double>&amn = A.amn, &amx = A.amx;
+        std::vector<int>&nmn = A.nmn, &nmx = A.nmx;
         long long changes = 0;
-        for (int j = 0; j < n_; ++j) {
+        for (int j : cols) {
             if (!col_alive_[j] || lb_[j] == ub_[j] || C[j].empty()) continue;
             work += 2 * (long long)C[j].size();
             for (int dir = 1; dir >= -1; dir -= 2) {   // 1: downwards (new ub), -1: upwards (new lb)
@@ -1635,37 +2112,21 @@ private:
     }
 
     long long parallel_cols() {
-        std::vector<std::vector<Entry>> C(n_);
-        for (int i = 0; i < m_; ++i)
-            for (const Entry& e : cur_[i]) C[e.first].push_back({i, e.second});
-        std::vector<std::pair<uint64_t, int>> h;
-        for (int j = 0; j < n_; ++j) {
-            if (!col_alive_[j] || C[j].empty() || lb_[j] == ub_[j]) continue;
-            uint64_t x = 1469598103934665603ULL ^ (uint64_t)int_[j];
-            auto mix = [&](uint64_t v) { x = (x ^ v) * 1099511628211ULL; };
-            double cj = c_[j];
-            uint64_t cb;
-            std::memcpy(&cb, &cj, 8);
-            mix(cb);
-            for (const Entry& e : C[j]) {
-                uint64_t vb;
-                double v = e.second;
-                std::memcpy(&vb, &v, 8);
-                mix((uint64_t)e.first), mix(vb);
-            }
-            h.push_back({x, j});
-        }
-        std::sort(h.begin(), h.end());
+        std::vector<int> drows, dcols;
+        std::vector<char> cand;
+        long long visited = near_changes(since(ep_pcol_, 1), drows, dcols, cand);
+        ep_pcol_ = epoch_;
+        std::vector<std::vector<int>> groups;
+        std::vector<std::vector<Entry>> C;
+        visited += hash_groups(cand, false, groups, C);
         std::vector<char> target(n_, 0);
         long long merged = 0;
-        for (size_t a = 0; a < h.size();) {
-            size_t b = a;
-            while (b < h.size() && h[b].first == h[a].first) ++b;
-            for (size_t p = a; p < b; ++p) {
-                const int t = h[p].second;
+        for (const std::vector<int>& g : groups) {
+            for (size_t p = 0; p < g.size(); ++p) {
+                const int t = g[p];
                 if (!col_alive_[t]) continue;
-                for (size_t q = p + 1; q < b; ++q) {
-                    const int k = h[q].second;
+                for (size_t q = p + 1; q < g.size(); ++q) {
+                    const int k = g[q];
                     if (!col_alive_[k] || target[k] || int_[k] != int_[t] || c_[k] != c_[t] || C[k] != C[t]) continue;
                     if (int_[t] && (!std::isfinite(lb_[t]) || !std::isfinite(lb_[k]))) continue;
                     Postsolve::Sub s{k, {t}, {lb_[t], ub_[t], lb_[k], ub_[k]}, 0.0, 1};
@@ -1675,8 +2136,8 @@ private:
                     ++merged;
                 }
             }
-            a = b;
         }
+        add_work(2 * visited);
         return merged;
     }
 
@@ -2602,6 +3063,7 @@ private:
                     R_[i].push_back({j, pk.sgn});
             }
             std::sort(R_[i].begin(), R_[i].end());
+            row_changed(i);
             lifted += (long long)ext.size();
             ++tr_lift;
             std::vector<int> K(pk.lits);

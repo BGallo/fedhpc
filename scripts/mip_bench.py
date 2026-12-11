@@ -138,7 +138,9 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
                                                   "lp_iterations", "lp_seconds", "strong_iterations",
                                                   "heuristic_solutions", "root_lp_algorithm", "time",
                                                   "network_rows", "implied_integers",
-                                                  "lp_restores_updated", "lp_restores_refactored")})
+                                                  "lp_restores_updated", "lp_restores_refactored")}
+                    | {"work": st.get("work"), "work_phase": {k[5:]: v for k, v in st.items() if k.startswith("work.")},
+                       "peak_rss_mb": _peak_rss_mb()})
     if solver.startswith("highs"):
         # "highs" or "highs[option=value;...]" (HiGHS options, e.g. presolve='off')
         import ast
@@ -191,6 +193,12 @@ def _worker(task, q):
     except Exception as e:  # noqa: BLE001 - recorded, the bench goes on
         import traceback
         q.put(dict(status="error", error=f"{type(e).__name__}: {e}", trace=traceback.format_exc()[-2000:]))
+
+
+def _peak_rss_mb():
+    """This process's peak resident set (each run is its own process)."""
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
 def run_one(solver, path, tl, gap, cpu) -> dict:
