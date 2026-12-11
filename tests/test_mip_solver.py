@@ -500,3 +500,38 @@ def test_worker_threads_do_not_change_the_result(seed):
     for k in ("work", "lp_iterations", "nodes", "fj_runs"):
         assert a.stats.get(k) == b.stats.get(k), k
     assert a.status == b.status and a.objective == b.objective and a.bound == b.bound
+
+
+_CONFLICT_HITS = []
+
+
+@pytest.mark.parametrize("seed", range(80))
+def test_conflict_analysis_keeps_the_optimum(seed):
+    """The tree's reason-based conflict analysis (propagation failures and
+    node LP proofs, resolved over the trail into bound-literal conflicts,
+    propagated with watched literals, one-literal ones as root bounds)
+    never cuts off the optimum nor proves a feasible problem infeasible:
+    small general-integer problems with tight rows, a bare tree (no
+    presolve, cuts or heuristics, so the tree finds the failures), against
+    enumeration. Over the seeds the analysis must have learned something."""
+    import sys
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_mip_components import brute_opt, random_ip
+
+    from fedhpc.mip import solve
+    rng = random.Random(4100 + seed)
+    P, _ = random_ip(rng, rng.randint(3, 7), rng.randint(4, 8), box=rng.choice([1, 2, 3]))
+    if seed % 3 == 0:   # tighten the sides: infeasible problems too
+        lo, hi = P.row_lo + rng.randint(0, 2), P.row_hi - rng.randint(0, 2)
+        lo = np.minimum(lo, hi)
+        P = MipProblem(P.A, lo, hi, P.lb, P.ub, P.c, P.integer)
+    want = brute_opt(P)
+    r = solve(P, time_limit=30, verbose=False, presolve=False, heuristics=False, cut_rounds=0, fj=False)
+    _CONFLICT_HITS.append((r.stats.get("conflicts") or 0) + (r.stats.get("conflict_global") or 0))
+    if want is None:
+        assert r.status == "infeasible"
+    else:
+        assert r.status == "optimal"
+        assert r.objective == pytest.approx(want, abs=1e-6 * max(1, abs(want)))
+    if seed == 79:
+        assert sum(_CONFLICT_HITS) > 0

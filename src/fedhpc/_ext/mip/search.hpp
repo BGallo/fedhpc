@@ -185,6 +185,7 @@ struct SearchStats {
     long long degeneracy_checks = 0, degenerate_nodes = 0;   // branchings measured / without strong branching
     long long proofs = 0, proofs_rejected = 0;
     long long conflicts = 0, conflict_rows = 0, rc_fixed = 0, rc_fixed_cols = -1, tree_restart_at = -1;
+    long long conflict_analyses = 0, conflict_failed = 0, conflict_global = 0, conflict_lits = 0;   // conflict analysis
     long long node_rc_fixed = 0;   // bounds tightened by node reduced-cost fixing
     long long sym_orbitope_fixed = 0, sym_orbital_fixed = 0, sym_infeasible = 0;   // symmetry handling's
     long long integral_rejected = 0;   // integral node LP points whose rounding broke a row (integral_point)
@@ -255,7 +256,17 @@ public:
         deadline_ = start_ + std::chrono::duration_cast<Clock::duration>(
                                  std::chrono::duration<double>(std::max(0.0, opt.time_limit - opt.elapsed0)));
         root_lb_ = P_.lb, root_ub_ = P_.ub;
+        // (the tree analyses its own failures, against its root domain)
+        prop_.set_conflict_globals(nullptr, nullptr);
+        if (opt_.conflicts) {
+            if (!prop_.conflict_pool()) prop_.set_conflict_pool(std::make_shared<ConflictPool>(P_.n));
+            cpool_ = prop_.conflict_pool();
+        } else {
+            prop_.set_conflict_pool(nullptr);
+        }
     }
+    // the learned conflicts (null: conflicts off), shared with the caller's heuristics
+    const std::shared_ptr<ConflictPool>& conflict_pool() const { return cpool_; }
 
     fedlp::Options& lp_options() { return lp().options(); }
     void set_root_domain(std::vector<double> lb, std::vector<double> ub) {
@@ -434,8 +445,6 @@ private:
 
     TimeBranching tb_;
 
-    std::set<std::vector<std::pair<int, int>>> conflict_keys_;
-    std::vector<std::vector<BoundChange>> conflicts_pending_;
 
     static double secs(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
     LpRelaxation& lp() const { return *lpp_; }
@@ -581,6 +590,7 @@ private:
         for (; k < chain.size(); ++k) {
             const size_t lev = prop_.level();
             if (!apply(chain[k]->changes, 10)) {
+                analyze_failure();
                 prop_.undo(lev);
                 return false;
             }
@@ -655,6 +665,7 @@ private:
             stats_.sym_orbitope_fixed += std::min<long long>(n_orbitope, (long long)ch.size());
             stats_.sym_orbital_fixed += std::max<long long>(0, (long long)ch.size() - n_orbitope);
             if (!apply(ch, 10)) {
+                analyze_failure();
                 ok = false;
                 break;
             }
@@ -794,7 +805,8 @@ private:
     std::vector<char> rcs_;
 
     bool restart_due() const {
-        if (!(opt_.restart && opt_.rc_fixing) || !std::isfinite(inc_obj_)) return false;
+        // (reduced-cost fixing with an incumbent, or conflicts' root fixings without one)
+        if (!opt_.restart || !((opt_.rc_fixing && std::isfinite(inc_obj_)) || stats_.conflict_global > 0)) return false;
         if (n_int_ == 0 || work_frac() > 0.8 || elapsed() > 0.9 * opt_.time_limit) return false;
         long long fixed = 0;
         for (int j : P_.int_idx) fixed += root_lb_[j] == root_ub_[j];
@@ -802,46 +814,76 @@ private:
     }
 
     // ------------------------------------------------- conflict analysis
-    bool infeasible_with(const std::vector<BoundChange>& dec) {
-        to_root();
-        if (dec.empty()) return false;
-        const bool ok = apply(dec, 10);
-        prop_.undo(0);
-        return !ok;
-    }
-    // MipSolver._learn_conflict: the node's binary decisions reduced by the
-    // deletion filter to a set that still propagates to an empty domain;
-    // its nogood sum_{x=1 in D} (1 - x) + sum_{x=0 in D} x >= 1 joins the
-    // propagator's rows (never the LP's) in batches
-    void learn_conflict(const Node& node) {
-        std::vector<BoundChange> dec;
-        path_changes(node, dec);
-        // decisions only: a nogood from them holds globally, while derived
-        // bounds hold only for solutions better than the incumbent
-        dec.erase(std::remove_if(dec.begin(), dec.end(), [](const BoundChange& b) { return b.derived; }), dec.end());
-        if (dec.empty() || (int)dec.size() > opt_.conflict_max_depth) return;
-        for (const BoundChange& b : dec)
-            if (!(P_.integer[b.j] && root_lb_[b.j] == 0 && root_ub_[b.j] == 1)) return;
-        if (!infeasible_with(dec)) return;
-        std::vector<BoundChange> D = dec;
-        for (size_t k = 0; k < D.size();) {
-            std::vector<BoundChange> trial(D);
-            trial.erase(trial.begin() + k);
-            if (!trial.empty() && infeasible_with(trial)) D.swap(trial);
-            else ++k;
-        }
-        if (pc_.hybrid()) {
-            for (const BoundChange& b : D) pc_.add_conflict(b.j, b.up);
+    // HiGHS's conflict analysis (Propagator::analyze_conflict): a failed
+    // propagation on the node's domain (before its undo), or a node LP's
+    // dual proof, explained by the trail's reasons into conflicts over
+    // bound literals, propagated from the shared pool everywhere. The
+    // trail's base must be the root domain (a dive's reset one is not:
+    // the analysis refuses it). One-literal conflicts tighten the root
+    // domain (at the next node), an empty one ends the search.
+    std::shared_ptr<ConflictPool> cpool_;
+    std::vector<double> dbg_x_;
+    double dbg_obj_ = INFINITY;
+    void analyze_failure(const int* cols = nullptr, const double* vals = nullptr, int len = 0, double rhs = 0.0) {
+        if (!cpool_ || !prop_base_ok_) return;
+        const size_t c0 = cpool_->lits.size(), g0 = cpool_->global.size();
+        prop_.analyze_conflict(root_lb_.data(), root_ub_.data(), cols, vals, len, rhs);
+        const size_t c1 = cpool_->lits.size(), g1 = cpool_->global.size();
+        stats_.conflicts = cpool_->added, stats_.conflict_analyses = cpool_->analyses, stats_.conflict_failed = cpool_->failed;
+        for (size_t c = c0; c < c1; ++c) stats_.conflict_lits += (long long)cpool_->lits[c].size();
+        if (pc_.hybrid() && (c1 > c0 || g1 > g0)) {
+            // HiGHS's conflict scores: a literal x >= v (raised lower bound) the up side
+            for (size_t c = c0; c < c1; ++c)
+                for (const BoundLit& l : cpool_->lits[c]) pc_.add_conflict(l.j, !l.upper);
+            for (size_t g = g0; g < g1; ++g) pc_.add_conflict(cpool_->global[g].j, cpool_->global[g].upper);
             pc_.conflict_done();
         }
-        if ((int)D.size() > opt_.conflict_max_size) return;
-        std::vector<std::pair<int, int>> key;
-        for (const BoundChange& b : D) key.push_back({b.j, b.up ? 1 : 0});
-        std::sort(key.begin(), key.end());
-        if (!conflict_keys_.insert(key).second) return;
-        stats_.conflicts = (long long)conflict_keys_.size();
-        conflicts_pending_.push_back(std::move(D));
-        if ((int)conflicts_pending_.size() >= opt_.conflict_batch) install_conflicts();
+        if (!dbg_x_.empty() && dbg_obj_ < cutoff() - 1e-6 * (1.0 + std::fabs(dbg_obj_))) {
+            // the debug solution improves on the incumbent: no conflict may exclude it
+            for (size_t c = c0; c < c1; ++c) {
+                bool all = true;
+                for (const BoundLit& l : cpool_->lits[c])
+                    all = all && (l.upper ? dbg_x_[l.j] <= l.v + 1e-6 : dbg_x_[l.j] >= l.v - 1e-6);
+                if (all) std::fprintf(stderr, "DEBUG_SOL: conflict %zu (%zu literals) excludes the debug solution\n", c, cpool_->lits[c].size());
+            }
+            for (size_t g = g0; g < g1; ++g) {
+                const BoundLit& l = cpool_->global[g];
+                if (l.upper ? dbg_x_[l.j] > l.v + 1e-6 : dbg_x_[l.j] < l.v - 1e-6)
+                    std::fprintf(stderr, "DEBUG_SOL: conflict global bound col %d %s %g excludes the debug solution (%g)\n", l.j,
+                                 l.upper ? "<=" : ">=", l.v, dbg_x_[l.j]);
+            }
+            if (cpool_->infeasible) std::fprintf(stderr, "DEBUG_SOL: conflict analysis proved infeasibility\n");
+        }
+        if (cpool_->infeasible) rc_closed_ = true;
+    }
+    // the one-literal conflicts' bounds into the root domain (as rc_fix)
+    void apply_global_conflicts() {
+        if (!cpool_ || cpool_->global.empty()) return;
+        std::vector<double> lb = root_lb_, ub = root_ub_;
+        long long count = 0;
+        for (const BoundLit& l : cpool_->global) {
+            if (l.upper && l.v < ub[l.j]) ub[l.j] = l.v, ++count;
+            if (!l.upper && l.v > lb[l.j]) lb[l.j] = l.v, ++count;
+        }
+        cpool_->global.clear();
+        if (count == 0) return;
+        stats_.conflict_global += count;
+        for (int j = 0; j < P_.n; ++j)
+            if (lb[j] > ub[j]) {   // (two conflicts on one column: nothing improving)
+                rc_closed_ = true;
+                return;
+            }
+        prop_.reset(lb.data(), ub.data());
+        stack_.clear();
+        prop_holds_node_ = false;
+        if (!prop_.propagate_all(20)) {
+            rc_closed_ = true;
+            prop_base_ok_ = false;
+            return;
+        }
+        prop_.commit();
+        root_lb_ = prop_.lb(), root_ub_ = prop_.ub();
+        prop_base_ok_ = true;
     }
     // HiGHS's dual proof constraints: the node LP's proof (Farkas vector,
     // or the duals against the cutoff) as a row over the problem columns,
@@ -884,6 +926,11 @@ private:
         double b = neg ? -hi : lo;
         if (neg)
             for (double& a : vals) a = -a;
+        if (cpool_ && prop_holds_node_) {
+            std::vector<double> nv(vals.size());
+            for (size_t k = 0; k < vals.size(); ++k) nv[k] = -vals[k];
+            analyze_failure(cols.data(), nv.data(), (int)cols.size(), -b);
+        }
         // Conflict reduction (HiGHS's dual proof analysis, simplified): the
         // columns whose node bounds lower the maximum activity, largest
         // reduction first, until the maximum falls below b; the others are
@@ -964,24 +1011,6 @@ private:
         prop_.add_rows((int)proof_lo_.size(), proof_start_.data(), proof_col_.data(), proof_val_.data(),
                        proof_lo_.data(), proof_hi_.data(), opt_.pool_aging ? 1 : 0);
         proof_start_.assign(1, 0), proof_col_.clear(), proof_val_.clear(), proof_lo_.clear(), proof_hi_.clear();
-    }
-
-    void install_conflicts() {
-        if (conflicts_pending_.empty()) return;
-        std::vector<int> start{0}, col;
-        std::vector<double> val, lo, hi;
-        for (const auto& D : conflicts_pending_) {
-            int n1 = 0;
-            for (const BoundChange& b : D) {
-                col.push_back(b.j), val.push_back(b.up ? -1.0 : 1.0);
-                n1 += b.up;
-            }
-            start.push_back((int)col.size());
-            lo.push_back(1.0 - n1), hi.push_back(INFINITY);
-        }
-        prop_.add_rows((int)lo.size(), start.data(), col.data(), val.data(), lo.data(), hi.data(), opt_.pool_aging ? 2 : 0);
-        stats_.conflict_rows += (long long)lo.size();
-        conflicts_pending_.clear();
     }
 
     // MipSolver._time_branch: the job whose LP assignment is most spread
@@ -1081,7 +1110,10 @@ private:
         };
         if (dbg_on) std::fprintf(stderr, "DEBUG_SOL tree start: obj %.9g, in global bounds %d\n", dbg_obj,
                                  (int)dbg_in(prop_.lb(), prop_.ub()));
+        if (dbg_on) dbg_x_ = dbg_x, dbg_obj_ = dbg_obj;
         while (!heap.empty() || nxt) {
+            if (cpool_ && !cpool_->global.empty()) apply_global_conflicts();
+            if (cpool_ && cpool_->infeasible) rc_closed_ = true;
             if (rc_closed_) {
                 heap.clear(), nxt.reset();
                 break;
@@ -1129,8 +1161,9 @@ private:
                 // there; its conflict pool only past the soft limit)
                 if (opt_.pool_aging) {
                     prop_.age_pool(1, opt_.pool_age_limit, opt_.pool_soft_limit);
-                    if (prop_.pool_live(2) > opt_.pool_soft_limit) prop_.age_pool(2, 5 * opt_.pool_age_limit, opt_.pool_soft_limit);
                 }
+                // (HiGHS ages its conflict pool at every node it evaluates)
+                if (cpool_) cpool_->age_all(5 * opt_.pool_age_limit, opt_.pool_soft_limit);
             }
             if (node.basis) --stored;
             bool dbg_path = false;
@@ -1155,7 +1188,6 @@ private:
                 ++stats_.infeasible_nodes;
                 if (dbg_on && dbg_in(prop_.lb(), prop_.ub()))
                     std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) infeasible on activation\n", nodes, node.depth);
-                if (opt_.conflicts) learn_conflict(node);
                 continue;
             }
             lb = prop_.lb(), ub = prop_.ub();

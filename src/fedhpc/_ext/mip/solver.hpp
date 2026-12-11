@@ -508,6 +508,14 @@ public:
         prop_->reset(P.lb.data(), P.ub.data());
         if (!prop_->propagate_all(20)) return result("infeasible", false, INFINITY);
         root_lb_ = prop_->lb(), root_ub_ = prop_->ub();
+        // learned conflicts, shared with the tree's propagator (a copy of
+        // this one); the root heuristics' failures on the root domain feed it
+        if (o.conflicts) {
+            auto pool = std::make_shared<ConflictPool>(P.n);
+            const SearchOptions so0{};
+            pool->agelim = 5 * so0.pool_age_limit, pool->soft_limit = so0.pool_soft_limit;
+            prop_->set_conflict_pool(std::move(pool));
+        }
         // the presolved model over the propagated root domain (what the root LP sees)
         if (const char* dump = std::getenv("FEDMIP_DUMP_PRESOLVED"); dump && !o.sub_mip &&
             opt_.restart_depth == (std::getenv("FEDMIP_DUMP_DEPTH") ? std::atoi(std::getenv("FEDMIP_DUMP_DEPTH")) : 0)) {
@@ -642,6 +650,7 @@ public:
             std::vector<double> x0, y;
             lp_->x(x0);
             const Budget b = phase(0.01);
+            HeurConflicts hc(*this);
             for (unsigned long long seed = 0; seed < 8 && !b.over(); ++seed)
                 if (randomized_rounding(P, *prop_, *lp_, x0, root_lb_, root_ub_, down_locks_, up_locks_, seed, b, y)) {
                     try_solution(y, "randomized_rounding");
@@ -1152,7 +1161,7 @@ private:
             if (r.stats.reals.count(k)) rs->reals[k] = r.stats.reals.at(k);
         stats_.restart = rs;
         stats_.ints["nodes"] += r.nodes;
-        for (const char* k : {"pruned_nodes", "infeasible_nodes", "lp_cutoffs", "proofs", "proofs_rejected", "conflict_rows",
+        for (const char* k : {"pruned_nodes", "infeasible_nodes", "lp_cutoffs", "proofs", "proofs_rejected", "conflict_rows", "conflict_analyses", "conflict_failed", "conflict_global", "conflict_lits",
                               "strong_branches", "lp_failures", "rc_fixed", "sym_generators", "sym_perms", "sym_orbitopes",
                               "sym_orbitope_fixed", "sym_orbital_fixed", "sym_infeasible", "sym_rejected",
                               // the restarted search's counters (strong_iterations, dive_iterations were lost)
@@ -2106,6 +2115,7 @@ private:
         {
             Timed t(*this, "fix_and_propagate");
             FixPropStats fs;
+            HeurConflicts hc(*this);
             if (fix_and_propagate(P, *prop_, lp, x, root_lb_, root_ub_,
                                   phase(o.fp_time_share).min(end), y, &fs))
                 try_solution(y, "fix_and_propagate");
@@ -2168,8 +2178,11 @@ private:
                 bool ok;
                 if (attempt >= n_round) {
                     target = o.rens_rounded_target;
-                    ok = rens_bounds_dive(P, *prop_, lp, x, root_lb_, root_ub_, nl, nu, target,
-                                          Budget(deadline_, work() + share_end / 2).min(end));
+                    {
+                        HeurConflicts hc(*this);
+                        ok = rens_bounds_dive(P, *prop_, lp, x, root_lb_, root_ub_, nl, nu, target,
+                                              Budget(deadline_, work() + share_end / 2).min(end));
+                    }
                     prop_->reset(root_lb_.data(), root_ub_.data());
                 } else if (o.rens_rounded) {
                     ok = rens_bounds_rounded(P, *prop_, x, root_lb_, root_ub_, nl, nu, target,
@@ -2209,8 +2222,19 @@ private:
     // domain; the LP's bounds follow at the first fixing (as in Python)
     bool root_dive(const DiveOptions& dop, const Budget& deadline, std::vector<double>& y) {
         prop_->reset(root_lb_.data(), root_ub_.data());
+        HeurConflicts hc(*this);
         return guided_dive(P_, *prop_, *lp_, inc_, dop, deadline, y);
     }
+    // while alive, the root propagator's failures are analysed against the
+    // root domain (the heuristics HiGHS analyses: rounding, dives,
+    // fix-and-propagate; not probing, which fixes what fails itself)
+    struct HeurConflicts {
+        MipSolver& s;
+        explicit HeurConflicts(MipSolver& m) : s(m) {
+            if (s.prop_->conflict_pool()) s.prop_->set_conflict_globals(&s.root_lb_, &s.root_ub_);
+        }
+        ~HeurConflicts() { s.prop_->set_conflict_globals(nullptr, nullptr); }
+    };
 
     // a sub-MIP over P with the bounds [lb, ub] (RENS, RINS): its solution
     // in P's columns
@@ -2546,7 +2570,7 @@ private:
         add("node_lps_cold", es.node_lps_cold);
         add("degeneracy_checks", es.degeneracy_checks);
         add("degenerate_nodes", es.degenerate_nodes);
-        add("conflict_rows", es.conflict_rows), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
+        add("conflict_rows", es.conflict_rows), add("conflict_analyses", es.conflict_analyses), add("conflict_failed", es.conflict_failed), add("conflict_global", es.conflict_global), add("conflict_lits", es.conflict_lits), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
         add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
         stats_.ints["cut_pool_hits"] += pool_.store_hits(), stats_.ints["cut_pool_stored"] = (long long)pool_.stored();
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
