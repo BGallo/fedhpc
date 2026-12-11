@@ -77,8 +77,10 @@ class MipOptions:
     branch_hybrid: bool = True          # HiGHS's hybrid branching score (pseudocost, conflict, cutoff, inference; degeneracy-weighted; mb6 gap 0.110 vs 0.117)
     sb_dual_weights: bool = False       # exact DSE weights at the parent before strong branching: children skip their O(m^2) init
     sb_child_domain: bool = True          # strong-branching children propagated and orbital-fixed (HiGHS's strongBranch)
+    sub_heuristics: bool = False          # RENS/RINS inside sub-MIPs too, to depth 16 (HiGHS; w1 deterministic A/B and v95 negative)
+    sub_depth: int = 0                    # sub-MIP nesting (internal)
     sub_mip_cuts: bool = False          # RENS/RINS sub-MIPs include the LP's cut rows (HiGHS: heurlp.getLp())
-    restart_cuts_lp: bool = False       # a restart's kept root cuts (any model) enter its root LP as removable cut rows, not model rows (HiGHS)
+    restart_cuts_lp: bool = False       # a restart's kept root cuts (any model) enter its root LP as removable cut rows, not model rows (HiGHS); presolved without them, mapped through postsolve; w1: 50 vs 51 with sub_mip_cuts
     pool_aging: bool = True              # learned propagator rows (dual proofs, conflicts) age out as in HiGHS's cut/conflict pools
     eq_probe: bool = True                # presolve: simple probing on single equations (HiGHS, Achterberg et al. 3.6)
     near_parallel: bool = True           # presolve: rows parallel but for singleton columns, an equation added to the other (HiGHS)
@@ -86,6 +88,7 @@ class MipOptions:
     dominated_parallel: bool = True      # presolve: identical columns of different cost, the dearer fixed where the cheaper absorbs it
     dual_worst: bool = True              # presolve: worst-case dual bounds (a column moved toward its cost where its locking rows hold for any others)
     sb_degeneracy: float = 0.0            # no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off, treeq2 neutral-negative)
+    work_stop: bool = False               # the tree stops at work_limit too (deterministic benches; time_limit a safety net)
     sub_work_stop: bool = True            # a sub-MIP's (RENS, RINS) tree stops at its work budget, not only the wall clock
     node_lp_cold: bool = True             # a warm node LP past 3x the cold root LP's pivots goes on cold (as cut re-solves)
     cuts_per_round: int = 50
