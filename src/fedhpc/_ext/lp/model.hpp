@@ -86,11 +86,12 @@ public:
     double obj(int j) const { return obj_[j]; }
     void set_obj(int j, double c) {
         check_structural(j);
-        obj_[j] = c;
+        obj_[j] = c, ++obj_version_;
     }
+    long long obj_version() const { return obj_version_; }   // cost edits so far (a solver's y and d stamps)
     // any column, logicals included: the dual's temporary cost shifts
     // (a logical's cost is 0 outside them)
-    void set_obj_shift(int j, double c) { obj_[j] = c; }
+    void set_obj_shift(int j, double c) { obj_[j] = c, ++obj_version_; }
     double lb(int j) const { return lb_[j]; }
     double ub(int j) const { return ub_[j]; }
     bool alive(int j) const { return alive_[j]; }
@@ -114,6 +115,7 @@ public:
 
 private:
     int m_;
+    long long obj_version_ = 0;
     std::vector<char> sense_;
     std::vector<double> rhs_;
     std::vector<int> start_, idx_;

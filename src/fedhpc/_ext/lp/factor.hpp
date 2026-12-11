@@ -56,6 +56,9 @@ public:
     virtual const char* name() const = 0;
     // the last factorisation's cost in work units (0: unknown)
     virtual double factor_cost() const { return 0.0; }
+    // operations counted by the factor itself so far (0: none; the
+    // hyper-sparse solves' graph walks, whose size the result's does not tell)
+    virtual long long ops() const { return 0; }
     // nonzero positions of the last ftran(M, j, out), when the factor
     // tracks them (else null: the caller scans)
     virtual const std::vector<int>* last_nz() const { return nullptr; }
@@ -125,10 +128,13 @@ public:
 
 private:
     // a hyper-sparse result (a tenth of m or less): its size; else a dense pass
-    long long solve_cost(const std::vector<int>* nz) const {
-        if (nz && (long long)nz->size() * 10 <= m_) return 16 + 4 * (long long)nz->size();
-        return basis_nnz_ + m_;
+    long long solve_cost(const std::vector<int>* nz) {
+        const long long o = f_->ops(), d = o - ops_seen_;
+        ops_seen_ = o;
+        if (nz && (long long)nz->size() * 10 <= m_) return 16 + 4 * (long long)nz->size() + d;
+        return basis_nnz_ + m_ + d;
     }
+    long long ops_seen_ = 0;
     std::unique_ptr<BasisFactor> f_;
     long long* w_;
     int m_ = 0;

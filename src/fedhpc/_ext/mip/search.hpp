@@ -199,6 +199,7 @@ struct SearchStats {
     double strong_seconds = 0.0;
     // phase -> (seconds, LP pivots)
     std::map<std::string, std::pair<double, long long>> time;
+    std::map<std::string, long long> work;        // phase -> work units (work.hpp)
     std::map<std::string, long long> solutions;   // accepted incumbents by source
 };
 
@@ -477,11 +478,12 @@ private:
         TreeSearch& s;
         const char* key;
         Clock::time_point t0;
-        long long it0;
-        Timer(TreeSearch& s_, const char* k) : s(s_), key(k), t0(Clock::now()), it0(s_.lp().iterations()) {}
+        long long it0, w0;
+        Timer(TreeSearch& s_, const char* k) : s(s_), key(k), t0(Clock::now()), it0(s_.lp().iterations()), w0(work_now()) {}
         ~Timer() {
             auto& e = s.stats_.time[key];
             e.first += secs(Clock::now() - t0), e.second += s.lp().iterations() - it0;
+            s.stats_.work[key] += work_now() - w0;
         }
     };
 

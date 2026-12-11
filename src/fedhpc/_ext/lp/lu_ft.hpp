@@ -1366,6 +1366,7 @@ private:
     // columns in c's pivot row.
     void reach(const std::vector<int>& start, bool transposed, std::vector<int>& topo) {
         topo.clear();
+        long long edges = 0;
         for (int s0 : start) {
             if (mark_[s0]) continue;
             mark_[s0] = 1;
@@ -1377,7 +1378,7 @@ private:
                 int nxt = -1;
                 while (e < (int)E.size()) {
                     const int t = transposed ? E[e].first : rowcol_[E[e].first];
-                    ++e;
+                    ++e, ++edges;
                     if (!mark_[t]) {
                         nxt = t;
                         break;
@@ -1394,7 +1395,10 @@ private:
         }
         for (int c : topo) mark_[c] = 0;
         std::reverse(topo.begin(), topo.end());
+        ops_ += 2 * edges + 2 * (long long)topo.size();   // the DFS, then the solve over the same edges
     }
+    long long ops() const override { return ops_; }
+    long long ops_ = 0;   // the hyper-sparse U solves' edges (CountingFactor's work)
     // U x = v over the reach of v's rows (rows); x zero on entry
     // clear_rows: zero each pivot row of v once read, leaving v all zero
     // (every row v can hold or receive is a pivot row of the reach)

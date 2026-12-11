@@ -436,6 +436,7 @@ struct Stats {
     // 4 noise pivots only
     int dual_exit = 0;
     long long dse_resets = 0;
+    long long yd_reused = 0;   // y and d recomputations skipped on an unchanged basis and costs
     long long dse_inits = 0;     // exact DSE initialisations at a dual solve's start
     long long dse_ensured = 0;   // ensure_dual_weights computations
     long long hyper_chuzr = 0, hyper_rebuilds = 0;   // hyper-sparse CHUZR choices, full scans among them
@@ -476,6 +477,7 @@ public:
     }
     void column_removed(int j) {
         if (st_[j] == DEAD) return;
+        ++cols_version_;
         if (st_[j] == BASIC) {
             basis_valid_ = false;   // re-crash on the next solve
         } else if (basis_valid_ && x_[j] != 0.0) {
@@ -508,7 +510,7 @@ public:
         sync_columns();
         next_valid_ = false;
         degenerate_ = 0;
-        if (refresh_duals_ && basis_valid_) compute_y(), compute_d();
+        if (refresh_duals_ && basis_valid_) ensure_yd();
         refresh_duals_ = false;
         stall_used_ = false;
         Status s = solve_impl();
@@ -614,6 +616,9 @@ private:
     // with more entries are padded out and summed apart from ell_long_),
     // the dot products' buffer, and rho with a 0 appended for the padding
     std::vector<int> ell_i_[3], ell_long_;
+    std::vector<char> ell_in_;   // the columns the copy holds (act_)
+    int ell_n_ = -1;
+    long long ell_cols_ = -1;
     static constexpr int kEllWMax = 12;
     std::vector<int> ellw_i_[kEllWMax + 1], ellw_col_[kEllWMax + 1];   // by width 4..kEllWMax (ellw)
     std::vector<double> ellw_v_[kEllWMax + 1];
@@ -709,6 +714,7 @@ private:
     }
 
     void add_var(int j) {
+        ++cols_version_;
         st_.push_back(DEAD), pos_.push_back(-1);
         x_.push_back(0.0), d_.push_back(0.0), w_.push_back(1.0), pl_.push_back(0.0), pu_.push_back(0.0);
         acc_.push_back(0.0), in_touched_.push_back(0), in_work_.push_back(0), in_cand_.push_back(0);
@@ -925,7 +931,7 @@ private:
             make_factor();
             basis_valid_ = refactor();
             if (basis_valid_) {
-                compute_y(), compute_d();
+                ensure_yd();
                 long long bad = 0;
                 for (int j = 0; j < n; ++j)
                     if (eligible(j) && !(std::isfinite(M_.lb(j)) && std::isfinite(M_.ub(j)))) ++bad;
@@ -1014,7 +1020,7 @@ private:
             // a weak pivot loses accuracy for every later solve: refactorise
             if (at == leave.size() || best < 10 * opt.pivot_tol || best < 1e-8 * amax) return fail_updates();
             const int r = leave[at];
-            if (!fac_->update(r, alpha_.data())) return fail_updates();
+            if (!(++fac_version_, fac_->update(r, alpha_.data()))) return fail_updates();
             head_[r] = q;
             leave[at] = leave.back(), leave.pop_back();
             ++since_refactor_, ++stats_.warm_update_pivots;
@@ -1353,13 +1359,13 @@ public:
         auto local_refactor = [&]() {
             ++ps.refactors;
             updates = 0;
-            if (!fac_->factorize(M_, head_)) return false;
+            if (!(++fac_version_, fac_->factorize(M_, head_))) return false;
             for (int i = 0; i < m; ++i) pos[head_[i]] = i;
             return true;
         };
         auto replace = [&](int r, int q) {   // q (alpha_ = B^-1 a_q current) enters at position r
             const int l = head_[r];
-            const bool upd = fac_->update(r, alpha_.data());
+            const bool upd = (++fac_version_, fac_->update(r, alpha_.data()));
             head_[r] = q, pos[q] = r, pos[l] = -1;
             if (!upd || ++updates >= 100) return local_refactor();   // a refused update: the new basis from scratch
             return true;
@@ -1611,7 +1617,7 @@ private:
             if ((int)wcol_.size() < M_.cols()) wcol_.resize(M_.cols());
             for (int i = 0; i < m; ++i) wcol_[head_[i]] = dse_[i];
         }
-        bool ok = fac_->factorize(M_, head_);
+        bool ok = (++fac_version_, fac_->factorize(M_, head_));
         bool repaired = false;
         for (int attempt = 0; !ok && attempt < 3; ++attempt) {
             // basis repair (as HiGHS and Clp): dependent columns leave for
@@ -1633,7 +1639,7 @@ private:
             ++stats_.basis_repairs;
             repaired = true;
             cand_valid_ = false, next_valid_ = false;
-            ok = fac_->factorize(M_, head_);
+            ok = (++fac_version_, fac_->factorize(M_, head_));
         }
         if (!ok) {
             dse_exact_ = false, dse_approx_ = false;
@@ -1721,7 +1727,7 @@ private:
     // c_B - B'y relative to 1 + max(|c_B|_inf, |y|_inf)
     bool fresh_solution_accurate() {
         if (!fresh_primal_accurate()) return false;
-        compute_y();
+        if (!y_current()) compute_y();
         const int m = M_.rows();
         double r = 0.0, scale = std::max(1.0, ymax_);
         for (int i = 0; i < m; ++i) {
@@ -1733,7 +1739,11 @@ private:
             --stats_.residual_checks, ++stats_.residual_refactors;
             return false;
         }
-        compute_d();
+        if (!d_current()) compute_d();
+        else {
+            ++stats_.yd_reused;
+            if (yd_check_) check_yd();
+        }
         return true;
     }
     std::vector<double> res_;
@@ -1746,6 +1756,7 @@ private:
 
     void compute_xb() {
         const int m = M_.rows();
+        stats_.work += M_.nnz() + M_.cols();
         std::vector<double> r(M_.rhs());
         for (int j = 0; j < M_.cols(); ++j) {
             if (st_[j] == BASIC || st_[j] == DEAD || x_[j] == 0.0) continue;
@@ -1757,14 +1768,48 @@ private:
         xb_ = r;
         (void)m;
     }
+    // y and d as of a basis (factor events), costs and column set: a
+    // recomputation on an unchanged stamp gives the same bits, and is
+    // skipped (a node LP's solve took y and d afresh 3-4 times, O(nnz)
+    // each: at its start, after the dual phase, in the final check)
+    long long fac_version_ = 0, cols_version_ = 0;
+    struct YdStamp {
+        long long fac = -1, obj = -1, cols = -1;
+        bool operator==(const YdStamp& o) const { return fac == o.fac && obj == o.obj && cols == o.cols; }
+    };
+    YdStamp y_stamp_, d_stamp_;
+    YdStamp yd_now() const { return {fac_version_, M_.obj_version(), cols_version_}; }
+    bool y_current() const { return y_stamp_ == yd_now(); }
+    bool d_current() const { return y_current() && d_stamp_ == yd_now(); }
+    void ensure_yd() {
+        if (!y_current()) compute_y(), compute_d();
+        else if (!d_current()) compute_d();
+        else {
+            ++stats_.yd_reused;
+            if (yd_check_) check_yd();
+        }
+    }
+    const bool yd_check_ = std::getenv("FEDLP_YD_CHECK") != nullptr;
+    void check_yd() {
+        const std::vector<double> y0 = y_, d0 = d_;
+        compute_y(), compute_d();
+        for (size_t i = 0; i < y0.size(); ++i)
+            if (y0[i] != y_[i]) { std::fprintf(stderr, "FEDLP_YD_CHECK: y[%zu] %.17g vs %.17g\n", i, y0[i], y_[i]); std::abort(); }
+        for (size_t j = 0; j < d0.size(); ++j)
+            if (d0[j] != d_[j]) { std::fprintf(stderr, "FEDLP_YD_CHECK: d[%zu] %.17g vs %.17g st %d\n", j, d0[j], d_[j], (int)st_[j]); std::abort(); }
+    }
     void compute_y() {
         const int m = M_.rows();
+        stats_.work += 2LL * m;
+        y_stamp_ = yd_now();
         y_.assign(m, 0.0);
         for (int i = 0; i < m; ++i) y_[i] = M_.obj(head_[i]);
         fac_->btran_inplace(y_.data());
         update_ymax();
     }
     void compute_d() {
+        stats_.work += M_.nnz() + M_.cols();   // (full passes metered: phase setups were most of short node LPs' time)
+        d_stamp_ = yd_now();
         for (int j = 0; j < M_.cols(); ++j)
             d_[j] = st_[j] == BASIC || st_[j] == DEAD ? 0.0 : M_.obj(j) - M_.dot(y_.data(), j);
         cand_valid_ = false;
@@ -2142,7 +2187,7 @@ private:
         }
         {
             FEDLP_TIME(t_fupdate);
-            if (!fac_->update(r, alpha_.data())) stable = false;
+            if (!(++fac_version_, fac_->update(r, alpha_.data()))) stable = false;
         }
         head_[r] = q, pos_[q] = r, st_[q] = BASIC, xb_[r] = xq, d_[q] = 0.0;
         if (!stable) ++stats_.stability_refactors;
@@ -2161,6 +2206,7 @@ private:
         cand_valid_ = false;
         ++stats_.sifts;
         const int m = M_.rows(), n = M_.cols();
+        stats_.work += M_.nnz() + n;
         const size_t cap = (size_t)std::max<double>(opt.work_min, opt.work_per_row * m);
         int added = 0;
         for (int j = m; j < n; ++j) {
@@ -2542,7 +2588,7 @@ private:
                 M_.set_obj(j, c + sh);
                 cshift_[j] = sh;
             }
-            compute_y(), compute_d();
+            ensure_yd();
             bool flipped = false;
             for (int j = M_.rows(); j < n; ++j) {
                 const char sj = st_[j];
@@ -2592,7 +2638,7 @@ private:
         loop_saved_.clear();
         for (auto it = saved.rbegin(); it != saved.rend(); ++it) M_.set_obj(it->first, it->second), cshift_[it->first] = 0.0;
         if ((int)cshift_.size() == n) std::fill(cshift_.begin(), cshift_.end(), 0.0);
-        compute_y(), compute_d();
+        ensure_yd();
         cand_valid_ = false, next_valid_ = false;
         return st;
     }
@@ -2608,6 +2654,7 @@ private:
     }
     void all_infeas() {
         const int m = M_.rows();
+        stats_.work += 2LL * m;
         infeas_.resize(m);
         inf_at_.assign(m, -1);
         inf_list_.clear();
@@ -2711,6 +2758,10 @@ private:
     void build_nb_rows() {
         const int m = M_.rows(), n = M_.cols();
         rp_blocks_ = std::max(1, std::min(8, n / 8192));
+        stats_.work += 6LL * M_.nnz() + 2LL * n + 4LL * rp_blocks_ * m;
+        rp_state_.resize(n);
+        for (int j = 0; j < n; ++j) rp_state_[j] = st_[j] == DEAD ? 2 : st_[j] == BASIC ? 1 : 0;
+        rp_valid_ = true;
         rp_bw_ = (n + rp_blocks_ - 1) / rp_blocks_;
         const int B = rp_blocks_;
         cstart_.assign(n + 1, 0);
@@ -2750,6 +2801,33 @@ private:
         }
         rp_bnz_.resize(B);
     }
+    // the row copy persists across dual phases and solves (the model's
+    // matrix is fixed for this object's life: rows added or removed rebuild
+    // it): a phase moves only the columns whose basic status changed since
+    // the copy last saw them (a node LP: a few), not O(nnz) a phase (6.5 %
+    // of supportcase12's time, with compute_d's passes most of its short
+    // node LPs)
+    std::vector<char> rp_state_;   // each column as the copy has it: 0 nonbasic, 1 basic, 2 removed
+    std::vector<int> rp_moved_;
+    bool rp_valid_ = false;
+    void sync_nb_rows() {
+        const int n = M_.cols();
+        if (!rp_valid_ || (int)rp_state_.size() != n || rp_blocks_ != std::max(1, std::min(8, n / 8192))) return build_nb_rows();
+        stats_.work += n;
+        rp_moved_.clear();
+        long long mnz = 0;
+        for (int j = 0; j < n; ++j) {
+            const char sj = st_[j] == DEAD ? 2 : st_[j] == BASIC ? 1 : 0;
+            if (sj == rp_state_[j]) continue;
+            if (sj == 2 || rp_state_[j] == 2) return build_nb_rows();
+            rp_moved_.push_back(j), mnz += M_.col_nnz(j);
+        }
+        if (4 * mnz > M_.nnz()) return build_nb_rows();
+        stats_.work += 4 * mnz;
+        for (int j : rp_moved_)
+            if (st_[j] == BASIC) rp_to_basic(j);
+            else rp_to_nonbasic(j);
+    }
     void rp_swap(int p, int b) {
         if (p == b) return;
         std::swap(rp_col_[p], rp_col_[b]), std::swap(rp_t_[p], rp_t_[b]), std::swap(rp_val_[p], rp_val_[b]);
@@ -2757,6 +2835,7 @@ private:
         cpos_[cstart_[rp_col_[b]] + rp_t_[b]] = b;
     }
     void rp_to_basic(int j) {   // j entered the basis
+        rp_state_[j] = 1;
         const size_t bo = (size_t)(j / rp_bw_) * M_.rows();
         const int* ix = M_.col_idx(j);
         for (int t = 0, nz = M_.col_nnz(j); t < nz; ++t) {
@@ -2766,6 +2845,7 @@ private:
         }
     }
     void rp_to_nonbasic(int j) {   // j left it
+        rp_state_[j] = 0;
         const size_t bo = (size_t)(j / rp_bw_) * M_.rows();
         const int* ix = M_.col_idx(j);
         for (int t = 0, nz = M_.col_nnz(j); t < nz; ++t) {
@@ -2796,9 +2876,11 @@ private:
         }
         return v;
     }
-    bool past_objective_limit() const {
+    bool past_objective_limit() {
         if (!(opt.objective_limit < 1e299)) return false;
+        stats_.work += M_.cols();
         if (objective() < opt.objective_limit) return false;   // the perturbed value: a cheap trigger
+        stats_.work += 2LL * M_.cols();
         const double b = objective_bound();
         return b > opt.objective_limit + 1e-9 * (1.0 + std::fabs(opt.objective_limit));
     }
@@ -2809,12 +2891,32 @@ private:
         const bool ws = dual_ws();
         long long checked_at = -1;   // x_B confirmed afresh at this iteration count
         const bool rp = m >= opt.dual_row_copy_min_rows;
-        if (rp) build_nb_rows();
+        if (rp) sync_nb_rows();
         all_infeas();
+        stats_.work += 2LL * n;
         // bounds stay put through a dual phase (no bound shifting here)
         dfix_.resize(n);
         for (int j = 0; j < n; ++j) dfix_[j] = st_[j] == DEAD || lbw(j) == ubw(j);
-        {
+        // the ELLPACK copy below persists while its columns are a superset
+        // of the active ones with at most an eighth fixed since (the pricing
+        // filters those): a strong-branching child or a node fixes a few
+        // columns, and rebuilding it each phase was O(nnz) a tiny LP
+        bool ell_keep = ell_n_ == n && ell_cols_ == cols_version_;
+        if (ell_keep) {
+            int extra = 0;
+            for (int j = 0; j < n && ell_keep; ++j) {
+                if (!dfix_[j] && !ell_in_[j]) ell_keep = false;
+                extra += dfix_[j] & ell_in_[j];
+            }
+            ell_keep = ell_keep && 8LL * extra <= (long long)act_.size();
+        }
+        if (!ell_keep) {
+            stats_.work += M_.nnz() + n;
+            ell_n_ = n, ell_cols_ = cols_version_;
+            ell_in_.assign(n, 0);
+            for (int j = 0; j < n; ++j) ell_in_[j] = !dfix_[j];
+        }
+        if (!ell_keep) {
             const int* cs = M_.col_starts();
             const int* ci = M_.idx_data();
             const double* cv = M_.val_data();
@@ -2862,6 +2964,9 @@ private:
                         for (int t = 0; t < w; ++t) ellw_i_[w][b + 4 * t] = ci[cs[j] + t], ellw_v_[w][b + 4 * t] = cv[cs[j] + t];
                     }
             }
+        }
+        {
+            const int nch = ((int)act_.size() + kPriceChunk - 1) / kPriceChunk;
             pc_cnt_.assign(nch, 0), pc_k_.assign(nch, 0);
             rhop_.assign(m + 1, 0.0);
         }
@@ -3101,6 +3206,7 @@ private:
                         }
                     }
                     const int* aj = act_.data();
+                    const char* fxc = dfix_.data();
                     const char* st = st_.data();
                     const double* dv = d_.data();
                     int* oz = nzj.data() + zb;
@@ -3123,14 +3229,16 @@ private:
                     for (int u = 0; u < nzc; ++u) {
                         const int t = pz[u], j = ajc[t];
                         const char sj = st[j];
-                        // (fixed columns are not active: they never enter nor
-                        // flip, their d_j goes stale; the phase's end recomputes d)
-                        if (sj == BASIC) continue;
+                        // (fixed columns never enter nor flip: most are not
+                        // active, their d_j goes stale; the phase's end
+                        // recomputes d. Those fixed since the copy was built
+                        // are filtered here)
+                        if (sj == BASIC || sj == DEAD) continue;
                         const double a = adl[t];
                         ar[j] = a;
                         oz[cnt++] = j;
                         const double as = sg * a, fa = std::fabs(a);
-                        const bool lo = sj == AT_LB, ok = (fa >= pv) & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        const bool lo = sj == AT_LB, ok = (fa >= pv) & !fxc[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
                         const double dd = lo ? dv[j] : -dv[j];
                         oj[K] = j, od[K] = dd, oa[K] = fa, ot[K] = dd > 0.0 ? dd : 0.0;
                         K += ok;
@@ -3533,7 +3641,7 @@ private:
             admit(l), admit(q);
             if (rp) rp_to_basic(q), rp_to_nonbasic(l);
             FEDLP_LAP(t_dupdate);
-            bool ok = fac_->update(r, alpha_.data());
+            bool ok = (++fac_version_, fac_->update(r, alpha_.data()));
             head_[r] = q, pos_[q] = r, st_[q] = BASIC, xb_[r] = xq, d_[q] = 0.0;
             for (int i : anz_) set_inf(i, infeas_of(i));
             set_inf(r, infeas_of(r));
@@ -3614,10 +3722,10 @@ private:
                               (infeasible_start || M_.rows() >= 3000 || opt.force_flip_start);
         if (opt.dual && (try_flip || infeasible_start)) {
             if (opt.force_flip_start && !infeasible_start) {   // flip, then the dual on what it leaves
-                compute_y(), compute_d();
+                ensure_yd();
                 if (!dual_feasible()) flip_to_dual_feasible();
             }
-            compute_y(), compute_d();
+            ensure_yd();
             bool df = dual_feasible();
             if (!df && try_flip) df = flip_to_dual_feasible();
             if (!df && !crashed_here && infeasible_start && opt.dual_shift_start > 0 && opt.dual_perturb && opt.dual_perturb_mode == 2) {
@@ -3634,7 +3742,7 @@ private:
                 crash(true);
                 if (!basis_valid_) return Status::Numerical;
                 infeasible_start = infeasibility() > opt.primal_tol;
-                compute_y(), compute_d();
+                ensure_yd();
                 df = dual_feasible() || flip_to_dual_feasible();
                 ++stats_.slack_restarts;
                 // still dual infeasible from the slack basis (one-sided
@@ -3708,7 +3816,7 @@ private:
         const long long pt_it0 = stats_.iterations, pt_p10 = stats_.phase1_iterations;
         int ndinf0 = -1;
         if (ptrace >= 0) {
-            compute_y(), compute_d();
+            ensure_yd();
             ndinf0 = 0;
             for (int j = 0, n = M_.cols(); j < n; ++j) ndinf0 += eligible(j);
         }
@@ -3724,7 +3832,7 @@ private:
         int dual_switches = 0;
         for (int round = 0; round < 50; ++round) {
             if (round > 0 && opt.dual && dual_switches < opt.cleanup_dual_switches && infeasibility() > opt.primal_tol) {
-                compute_y(), compute_d();
+                ensure_yd();
                 if (dual_feasible()) {
                     ++dual_switches, ++stats_.cleanup_dual_switches;
                     Status s = dual_phase();
@@ -3735,7 +3843,7 @@ private:
             }
             if (infeasibility() > opt.primal_tol) {
                 Status s = phase1();
-                compute_y(), compute_d();
+                ensure_yd();
                 if (s == Status::Infeasible && !certified_infeasible()) {
                     ++stats_.uncertified_infeasible;
                     if (recrashed) return Status::Numerical;   // not infeasible, not solved
@@ -3763,7 +3871,7 @@ private:
                 if (!fresh_solution_accurate() && !refactor()) return Status::Numerical;
                 if (infeasibility() > opt.primal_tol) continue;
             } else {
-                compute_y(), compute_d();
+                ensure_yd();
             }
             if (!admit_eligible_all()) return Status::Optimal;
         }

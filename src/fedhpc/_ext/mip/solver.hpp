@@ -1225,6 +1225,8 @@ private:
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
+        for (const auto& [k, v] : r.stats.ints)
+            if (k.rfind("work.", 0) == 0) stats_.ints[k] += v;
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
         if (r.stats.ints.count("lp_work")) sub_lp_work_ += r.stats.ints.at("lp_work");
@@ -2710,6 +2712,7 @@ private:
         if (es.integral_rejected) stats_.ints["integral_rejected"] += es.integral_rejected;
         if (es.tree_restart_at >= 0) stats_.ints["tree_restart_at"] = es.tree_restart_at;
         for (const auto& [k, v] : es.time) stats_.time[k] += v.first, stats_.pivots[k] += v.second;
+        for (const auto& [k, v] : es.work) stats_.ints[std::string("work.") + k] += v;
         stats_.strs["search_engine"] = "cpp";
     }
 
