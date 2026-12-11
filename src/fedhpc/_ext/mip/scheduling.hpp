@@ -102,7 +102,9 @@ inline RowKinds row_kinds(const MipModel& P) {
     for (int i = 0; i < P.m; ++i)
         for (int e = P.rstart[i]; e < P.rstart[i + 1]; ++e) {
             k.one[i] &= P.val[e] == 1.0;
-            k.allbin[i] &= P.binary(P.col[e]);
+            // (0/1 by type: a column fixed at 0 or 1 still is one; a
+            // restart's model has many, TI_N100_M10_R0 lost its structure)
+            k.allbin[i] &= P.integer[P.col[e]] && P.lb[P.col[e]] >= 0 && P.ub[P.col[e]] <= 1;
             k.unit[i] &= std::fabs(P.val[e]) == 1.0;
         }
     return k;
@@ -129,7 +131,22 @@ inline std::shared_ptr<const IntervalStructure> detect_interval_structure(
     const MipModel& P, const std::vector<std::pair<int, int>>& blocks) {
     if (blocks.empty() || P.nnz() == 0) return nullptr;
     const detail::RowKinds rk = detail::row_kinds(P);
-    for (const auto& [lo, hi] : blocks) {
+    // and each run of adjacent blocks as one: a restart's presolve can cut
+    // the capacity rows in two (TI_N100_M10_R0: rows 99-132 and 133-788,
+    // the jobs spanning both; the restart lost its schedule structure, its
+    // barrier root and list scheduling, 90 k dual pivots instead of 2.4 k)
+    std::vector<std::pair<int, int>> cand(blocks);
+    {
+        std::vector<std::pair<int, int>> sorted(blocks);
+        std::sort(sorted.begin(), sorted.end());
+        for (size_t k = 0; k < sorted.size();) {
+            size_t l = k;
+            while (l + 1 < sorted.size() && sorted[l + 1].first == sorted[l].second + 1) ++l;
+            if (l > k) cand.push_back({sorted[k].first, sorted[l].second});
+            k = l + 1;
+        }
+    }
+    for (const auto& [lo, hi] : cand) {
         bool fin = true;
         for (int t = lo; t <= hi; ++t) fin &= std::isfinite(P.row_hi[t]);
         if (!fin) continue;
@@ -165,9 +182,17 @@ inline std::shared_ptr<const IntervalStructure> detect_interval_structure(
         bool complete = true;
         for (int r = 0; r < P.m && complete; ++r) {
             if (!assign[r]) continue;
+            // the job's placements: its columns not fixed at 0, or the one
+            // fixed at 1 (the list schedule picks among them by cost)
             std::vector<int> cj;
-            for (int e = P.rstart[r]; e < P.rstart[r + 1]; ++e)
-                if (S->start[P.col[e]] >= 0) cj.push_back(P.col[e]);
+            int fixed1 = -1;
+            for (int e = P.rstart[r]; e < P.rstart[r + 1]; ++e) {
+                const int j = P.col[e];
+                if (S->start[j] < 0 || P.ub[j] < 0.5) continue;
+                if (P.lb[j] > 0.5) fixed1 = j;
+                cj.push_back(j);
+            }
+            if (fixed1 >= 0) cj.assign(1, fixed1);
             if (cj.empty()) {
                 complete = false;
                 break;
