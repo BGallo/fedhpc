@@ -141,32 +141,34 @@ public:
             if (!factor_markowitz(M, head)) return false;
             return finish_factor(m);
         }
-        std::vector<int> rcount(m, 0);
-        for (int c = 0; c < m; ++c) {
-            const int j = head[c];
-            const int* ix = M.col_idx(j);
-            for (int k = 0, n = M.col_nnz(j); k < n; ++k) ++rcount[ix[k]];
-        }
-        std::vector<int> order(m);
-        std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(),
-                         [&](int a, int b) { return M.col_nnz(head[a]) < M.col_nnz(head[b]); });
-        std::vector<char> taken(m, 0);
+        // the triangular part, then the kernel left-looking: its columns
+        // sparsest first, each through the kernel's L etas (the triangular
+        // ones never reach a kernel row), pivoting by threshold on the
+        // kernel row of fewest entries
+        eta_of_row_.assign(m, -1);
+        singular_.clear();
+        triangular(M, head, mk_umax_);
+        std::vector<int>& order = mk_kcols_;
+        order.clear();
+        for (int c = 0; c < m; ++c)
+            if (!tcd_[c]) order.push_back(c);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return t_ccnt_[a] < t_ccnt_[b]; });
+        const std::vector<int>& rcount = t_rcnt_;
+        std::vector<char>& taken = lk_taken_;
+        taken = trd_;   // (trd_ keeps the triangular rows alone)
         std::vector<double>& v = tmp_;
         std::fill(v.begin(), v.end(), 0.0);
-        eta_of_row_.assign(m, -1);
-        std::vector<int> nz;
-        std::vector<char> seen(m, 0);
-        singular_.clear();
+        std::vector<int>& nz = lk_nz_;
+        std::vector<char>& seen = lk_seen_;
+        if ((int)seen.size() != m) seen.assign(m, 0);
         std::vector<int> sing_pos;
         for (int c : order) {
-            const int j = head[c];
             nz.clear();
-            const int* ix = M.col_idx(j);
-            const double* val = M.col_val(j);
-            for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
-                v[ix[k]] = val[k];
-                if (!seen[ix[k]]) seen[ix[k]] = 1, nz.push_back(ix[k]);
+            for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e) {
+                const int i = tb_idx_[e];
+                if (trd_[i]) continue;   // a triangular row: in ucol_ already
+                v[i] = tb_val_[e];
+                seen[i] = 1, nz.push_back(i);
             }
             apply_L_sparse(v.data(), nz, seen);
             fops_ += 2 * (long long)nz.size();
@@ -215,6 +217,7 @@ public:
 
     // after either factorization: U by rows, the row -> position map, L by rows
     bool finish_factor(int m) {
+        // U by rows, packed with room for a few update entries a row
         for (int c = 0; c < m; ++c)
             for (auto [p, x] : ucol_[c]) urow_[p].push_back({c, x});
         if (flat_u_) build_flat_u();
@@ -237,6 +240,121 @@ public:
         }
         updates_ = 0;
         return true;
+    }
+
+    // The triangular part of B (HiGHS's buildSimple), shared by both LUs:
+    // column singletons, then row singletons, of the active matrix, found by
+    // counts alone on flat column and row copies of B, in O(nnz). Neither
+    // changes another active entry (a column singleton has no L multipliers,
+    // a row singleton no Schur update), so the kernel left is B's own
+    // submatrix on the rows and columns not done (tcd_/trd_ zero; ccnt_/
+    // rcnt_ count its entries). Every U entry at a row done here is already
+    // in its column's ucol_. Network and staircase bases are all or nearly
+    // all triangular: snp-02-004-104's 56 k rows factorised by the
+    // left-looking LU through a heap per column, and by vectors of vectors
+    // in the Markowitz one, spent a third of its dual simplex there.
+    std::vector<int> tb_start_, tb_idx_, tr_start_, tr_col_, t_ccnt_, t_rcnt_, t_q_, t_pos_;
+    std::vector<double> tb_val_, tr_val_;
+    std::vector<char> tcd_, trd_;
+    std::vector<int> lk_nz_;
+    std::vector<char> lk_seen_, lk_taken_;
+    int triangular(const Model& M, const std::vector<int>& head, std::vector<double>& umax) {
+        const int m = m_;
+        tb_start_.assign(m + 1, 0);
+        tb_idx_.clear(), tb_val_.clear();
+        if ((int)t_pos_.size() != m) t_pos_.assign(m, -1);
+        t_rcnt_.assign(m, 0);
+        for (int c = 0; c < m; ++c) {
+            const int j = head[c];
+            const int* ix = M.col_idx(j);
+            const double* val = M.col_val(j);
+            const int b0 = (int)tb_idx_.size();
+            // a column may hold a row twice: entries merged
+            for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
+                if (val[k] == 0.0) continue;
+                const int r = ix[k];
+                if (t_pos_[r] >= 0) tb_val_[t_pos_[r]] += val[k];
+                else t_pos_[r] = (int)tb_idx_.size(), tb_idx_.push_back(r), tb_val_.push_back(val[k]);
+            }
+            const int b1 = (int)tb_idx_.size();
+            for (int e = b0; e < b1; ++e) t_pos_[tb_idx_[e]] = -1, ++t_rcnt_[tb_idx_[e]];
+            tb_start_[c + 1] = b1;
+        }
+        const int nnz = (int)tb_idx_.size();
+        fops_ += 2 * (long long)nnz;
+        tr_start_.assign(m + 1, 0);
+        for (int i = 0; i < m; ++i) tr_start_[i + 1] = tr_start_[i] + t_rcnt_[i];
+        tr_col_.resize(nnz), tr_val_.resize(nnz);
+        {
+            std::vector<int>& fill = t_pos_;   // (restored to -1 below)
+            for (int i = 0; i < m; ++i) fill[i] = tr_start_[i];
+            for (int c = 0; c < m; ++c)
+                for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e) {
+                    const int at = fill[tb_idx_[e]]++;
+                    tr_col_[at] = c, tr_val_[at] = tb_val_[e];
+                }
+            std::fill(fill.begin(), fill.end(), -1);
+        }
+        t_ccnt_.resize(m);
+        tcd_.assign(m, 0), trd_.assign(m, 0);
+        umax.assign(m, 0.0);
+        t_q_.clear();
+        for (int c = 0; c < m; ++c)
+            if ((t_ccnt_[c] = tb_start_[c + 1] - tb_start_[c]) == 1) t_q_.push_back(c);
+        for (int i = 0; i < m; ++i)
+            if (t_rcnt_[i] == 1) t_q_.push_back(m + i);
+        int done = 0;
+        auto pivot = [&](int c, int r, double a) {
+            diag_[c] = a, prow_[c] = r;
+            lpiv_.push_back(r);
+            eta_of_row_[r] = (int)lpiv_.size() - 1;
+            ord_.push_back(c);
+            tcd_[c] = 1, trd_[r] = 1, ++done;
+        };
+        for (size_t h = 0; h < t_q_.size(); ++h) {
+            const int item = t_q_[h];
+            if (item < m) {   // column singleton: U entries only
+                const int c = item;
+                if (tcd_[c] || t_ccnt_[c] != 1) continue;
+                int r = -1;
+                double a = 0.0;
+                for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e)
+                    if (!trd_[tb_idx_[e]]) r = tb_idx_[e], a = tb_val_[e];
+                if (r < 0 || std::fabs(a) <= 1e-11 || std::fabs(a) < mk_utol_ * umax[c]) continue;
+                pivot(c, r, a);
+                lstart_.push_back((int)lidx_.size());
+                for (int e = tr_start_[r]; e < tr_start_[r + 1]; ++e) {
+                    const int c2 = tr_col_[e];
+                    if (tcd_[c2]) continue;
+                    const double x = tr_val_[e];
+                    ucol_[c2].push_back({r, x}), umax[c2] = std::max(umax[c2], std::fabs(x));
+                    if (--t_ccnt_[c2] == 1) t_q_.push_back(c2);
+                }
+            } else {   // row singleton: the column's other active rows are L multipliers
+                const int r = item - m;
+                if (trd_[r] || t_rcnt_[r] != 1) continue;
+                int c = -1;
+                double a = 0.0;
+                for (int e = tr_start_[r]; e < tr_start_[r + 1]; ++e)
+                    if (!tcd_[tr_col_[e]]) c = tr_col_[e], a = tr_val_[e];
+                if (c < 0) continue;
+                double mx = 0.0;
+                for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e)
+                    if (!trd_[tb_idx_[e]]) mx = std::max(mx, std::fabs(tb_val_[e]));
+                if (std::fabs(a) <= 1e-11 || std::fabs(a) < mk_tol_ * mx || std::fabs(a) < mk_utol_ * umax[c]) continue;
+                pivot(c, r, a);
+                for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e) {
+                    const int i = tb_idx_[e];
+                    if (trd_[i]) continue;   // (r itself is done now)
+                    const double mu = tb_val_[e] / a;
+                    if (std::fabs(mu) > 1e-14) lidx_.push_back(i), lval_.push_back(mu);
+                    if (--t_rcnt_[i] == 1) t_q_.push_back(m + i);
+                }
+                lstart_.push_back((int)lidx_.size());
+            }
+        }
+        fops_ += (long long)t_q_.size();
+        return done;
     }
 
     // Right-looking Markowitz LU of the basis (as HiGHS's HFactor builds):
@@ -380,28 +498,21 @@ public:
         cr.resize(m), cv.resize(m), rc.resize(m);
         for (int i = 0; i < m; ++i) rc[i].clear();
         if ((int)mk_pos_.size() != m) mk_pos_.assign(m, -1);
+        for (int c = 0; c < m; ++c) cr[c].clear(), cv[c].clear();
+        // the triangular part, then the kernel (B's own submatrix there)
+        // into the active lists
+        const int tdone = triangular(M, head, mk_umax_);
         for (int c = 0; c < m; ++c) {
-            cr[c].clear(), cv[c].clear();
-            const int j = head[c];
-            const int* ix = M.col_idx(j);
-            const double* val = M.col_val(j);
-            // a column may hold a row twice: entries merged (a duplicate in
-            // the row lists corrupted memory on cvs16r128-89)
-            for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
-                if (val[k] == 0.0) continue;
-                const int r = ix[k];
-                if (mk_pos_[r] >= 0) {
-                    cv[c][mk_pos_[r]] += val[k];
-                } else {
-                    mk_pos_[r] = (int)cr[c].size();
-                    cr[c].push_back(r), cv[c].push_back(val[k]), rc[r].push_back(c);
-                }
+            if (tcd_[c]) continue;
+            for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e) {
+                const int r = tb_idx_[e];
+                if (trd_[r]) continue;
+                cr[c].push_back(r), cv[c].push_back(tb_val_[e]), rc[r].push_back(c);
             }
-            for (int r : cr[c]) mk_pos_[r] = -1;
         }
         Buckets& cb = mk_cb_;
         Buckets& rb = mk_rb_;
-        std::vector<char> col_done(m, 0), row_done(m, 0);
+        std::vector<char> col_done(tcd_), row_done(trd_);
         std::vector<int>& pos = mk_pos_;
         // each column's largest active entry, cached until an elimination
         // changes the column (recomputing it per candidate of a row search
@@ -448,105 +559,10 @@ public:
         // diagonal (neos-933966), and a Forrest-Tomlin update's multipliers
         // are those ratios. A pivot must also be mk_utol_ of it.
         std::vector<double>& umax = mk_umax_;
-        umax.assign(m, 0.0);
         bool ucheck = true;   // off for the last resort below
         auto u_ok = [&](double a, int c) { return !ucheck || a >= mk_utol_ * umax[c]; };
-        int done = 0;
-        // The triangular part first (HiGHS's buildSimple): column and row
-        // singletons of the active matrix by counts alone. Neither changes
-        // another active entry (a column singleton has no L multipliers, a
-        // row singleton no Schur update), so the kernel left over is the
-        // basis's own submatrix and only it is built for the search below.
-        // Rebuilding a column's position map per pivot-row entry was 81 % of
-        // toguru's LP time (106 k rows, a few long columns).
+        int done = tdone;
         {
-            auto& rv = mk_rv_;
-            rv.resize(m);
-            for (int i = 0; i < m; ++i) rv[i].clear();
-            for (int c = 0; c < m; ++c)
-                for (size_t t = 0; t < cr[c].size(); ++t) rv[cr[c][t]].push_back(cv[c][t]);
-            // rc[r] was filled in the same column order as rv[r]
-            std::vector<int> ccnt(m), rcnt(m), q;
-            q.reserve(2 * m);
-            for (int c = 0; c < m; ++c) {
-                ccnt[c] = (int)cr[c].size();
-                if (ccnt[c] == 1) q.push_back(c);
-            }
-            for (int i = 0; i < m; ++i) {
-                rcnt[i] = (int)rc[i].size();
-                if (rcnt[i] == 1) q.push_back(m + i);
-            }
-            for (size_t h = 0; h < q.size(); ++h) {
-                const int item = q[h];
-                if (item < m) {   // column singleton
-                    const int c = item;
-                    if (col_done[c] || ccnt[c] != 1) continue;
-                    int r = -1;
-                    double a = 0.0;
-                    for (size_t t = 0; t < cr[c].size(); ++t)
-                        if (!row_done[cr[c][t]]) r = cr[c][t], a = cv[c][t];
-                    if (r < 0 || std::fabs(a) <= 1e-11 || std::fabs(a) < mk_utol_ * umax[c]) continue;
-                    diag_[c] = a, prow_[c] = r;
-                    lpiv_.push_back(r);
-                    eta_of_row_[r] = (int)lpiv_.size() - 1;
-                    lstart_.push_back((int)lidx_.size());
-                    ord_.push_back(c);
-                    col_done[c] = 1, row_done[r] = 1, ++done;
-                    for (size_t t = 0; t < rc[r].size(); ++t) {
-                        const int c2 = rc[r][t];
-                        if (col_done[c2]) continue;
-                        const double x = rv[r][t];
-                        if (x != 0.0) ucol_[c2].push_back({r, x}), umax[c2] = std::max(umax[c2], std::fabs(x));
-                        if (--ccnt[c2] == 1) q.push_back(c2);
-                    }
-                } else {   // row singleton
-                    const int r = item - m;
-                    if (row_done[r] || rcnt[r] != 1) continue;
-                    int c = -1;
-                    double a = 0.0;
-                    for (size_t t = 0; t < rc[r].size(); ++t)
-                        if (!col_done[rc[r][t]]) c = rc[r][t], a = rv[r][t];
-                    if (c < 0) continue;
-                    double mx = 0.0;
-                    for (size_t t = 0; t < cr[c].size(); ++t)
-                        if (!row_done[cr[c][t]]) mx = std::max(mx, std::fabs(cv[c][t]));
-                    if (std::fabs(a) <= 1e-11 || std::fabs(a) < mk_tol_ * mx || std::fabs(a) < mk_utol_ * umax[c]) continue;
-                    diag_[c] = a, prow_[c] = r;
-                    lpiv_.push_back(r);
-                    eta_of_row_[r] = (int)lpiv_.size() - 1;
-                    for (size_t t = 0; t < cr[c].size(); ++t) {
-                        const int i = cr[c][t];
-                        if (row_done[i] || i == r) continue;
-                        const double mu = cv[c][t] / a;
-                        if (std::fabs(mu) > 1e-14) lidx_.push_back(i), lval_.push_back(mu);
-                        if (--rcnt[i] == 1) q.push_back(m + i);
-                    }
-                    lstart_.push_back((int)lidx_.size());
-                    ord_.push_back(c);
-                    col_done[c] = 1, row_done[r] = 1, ++done;
-                }
-            }
-            // the kernel: active rows of active columns
-            for (int c = 0; c < m; ++c) {
-                if (col_done[c]) {
-                    cr[c].clear(), cv[c].clear();
-                    continue;
-                }
-                size_t k = 0;
-                for (size_t t = 0; t < cr[c].size(); ++t)
-                    if (!row_done[cr[c][t]]) cr[c][k] = cr[c][t], cv[c][k] = cv[c][t], ++k;
-                cr[c].resize(k), cv[c].resize(k);
-            }
-            for (int i = 0; i < m; ++i) {
-                if (row_done[i]) {
-                    rc[i].clear();
-                    continue;
-                }
-                size_t k = 0;
-                for (size_t t = 0; t < rc[i].size(); ++t)
-                    if (!col_done[rc[i][t]]) rc[i][k++] = rc[i][t];
-                rc[i].resize(k);
-            }
             cb.init(m, m), rb.init(m, m);
             for (int c = 0; c < m; ++c)
                 if (!col_done[c]) cb.insert(c, (int)cr[c].size()), act_nz += (long long)cr[c].size();
@@ -1134,6 +1150,7 @@ private:
     const double* last_out_ = nullptr;   // ftran()'s last output buffer: zero outside out_nz_
     int last_out_m_ = -1;   // ftran_pattern's nzf_ is x's whole support
     std::vector<std::vector<std::pair<int, double>>> ucol_, urow_;
+    std::vector<int> ur_cnt_;
     std::vector<double> spike_, tmp_, rowbuf_, w_, bz_;
     std::vector<int> rowbuf_pat_;
     bool rowbuf_pat_valid_ = false;
@@ -1310,7 +1327,8 @@ private:
         have_spike_ = false;
         fu_ok_ = false;   // until finish_factor rebuilds the flat U
     }
-    static void erase_from(std::vector<std::pair<int, double>>& v, int key) {
+    template <class V>
+    static void erase_from(V&& v, int key) {
         for (size_t i = 0; i < v.size(); ++i)
             if (v[i].first == key) {
                 v[i] = v.back();
