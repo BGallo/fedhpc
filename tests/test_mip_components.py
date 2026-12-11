@@ -97,6 +97,40 @@ ENDATA
     assert P.A.toarray().tolist() == [[1, 1, 0], [1, 0, 3], [0, 1, 0], [0, 1, 2]]
 
 
+def test_read_mps_falls_back_to_fixed_format(tmp_path):
+    """Fixed-format MPS (fields by column: names may hold spaces, as
+    Netlib's forplan 'DEDO3 11'): the free-format parse fails, the fixed
+    one reads it."""
+    from fedhpc.mip import read_mps
+    def card(f1="", f2="", f3="", f4="", f5="", f6=""):
+        # columns 2-3, 5-12, 15-22, 25-36, 40-47, 50-61
+        return (" " + f1.ljust(2) + " " + f2.ljust(8) + "  " + f3.ljust(8) + "  " + f4.ljust(12)
+                + "   " + f5.ljust(8) + "  " + f6.ljust(12)).rstrip()
+    lines = [
+        "NAME          FIXED",
+        "ROWS",
+        card("N", "COST"),
+        card("L", "LIM 1"),
+        card("G", "LIM 2"),
+        "COLUMNS",
+        card("", "X ONE", "COST", "-1.0", "LIM 1", "1.0"),
+        card("", "X ONE", "LIM 2", "1.0"),
+        card("", "Y TWO", "COST", "-2.0", "LIM 1", "1.0"),
+        "RHS",
+        card("", "RHS", "LIM 1", "4.0", "LIM 2", "1.0"),
+        "BOUNDS",
+        card("UP", "BND", "Y TWO", "3.0"),
+        "ENDATA",
+    ]
+    f = tmp_path / "fixed.mps"
+    f.write_text("\n".join(lines) + "\n")
+    P = read_mps(f)
+    assert P.col_names == ["X ONE", "Y TWO"] and P.row_names == ["LIM 1", "LIM 2"]
+    assert np.allclose(P.c, [-1.0, -2.0]) and P.ub[1] == 3.0
+    assert list(P.row_hi) == [4.0, INF] and list(P.row_lo) == [-INF, 1.0]
+    assert P.A.toarray().tolist() == [[1, 1], [1, 0]]
+
+
 # ------------------------------------------------------------ propagation
 @pytest.mark.parametrize("impl", ["cpp", "py"])
 @pytest.mark.parametrize("seed", range(40))

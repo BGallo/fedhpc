@@ -38,10 +38,26 @@ def read_mps(path: str | Path, native: bool = True) -> MipProblem:
         if _fedmip is not None and hasattr(_fedmip, "parse_mps"):
             with opener(path, "rb") as f:
                 text = f.read()
-            M, cols, rows, name = _fedmip.parse_mps(text, default)
-            return problem_from_model(M, name=name, col_names=cols, row_names=rows)
+            try:
+                M, cols, rows, name = _fedmip.parse_mps(text, default)
+                return problem_from_model(M, name=name, col_names=cols, row_names=rows)
+            except (ValueError, RuntimeError):
+                pass   # perhaps fixed-format (names with spaces): below
     with opener(path, "rt") as f:
-        return parse_mps(f, default_name=default)
+        lines = f.readlines()
+    try:
+        return parse_mps(lines, default_name=default)
+    except (ValueError, KeyError, IndexError):
+        # fixed-format MPS: fields by column, names may hold spaces
+        # (Netlib's forplan: 'DEDO3 11')
+        return parse_mps(lines, default_name=default, fixed=True)
+
+
+def _fixed_tokens(line: str) -> list[str]:
+    """The fields of a fixed-format MPS data line (columns 2-3, 5-12,
+    15-22, 25-36, 40-47, 50-61), blanks dropped."""
+    fields = (line[1:3], line[4:12], line[14:22], line[24:36], line[39:47], line[49:61])
+    return [f.strip() for f in fields if f.strip()]
 
 
 def problem_from_model(M, **kw) -> MipProblem:
@@ -52,7 +68,7 @@ def problem_from_model(M, **kw) -> MipProblem:
                       offset=float(d["offset"]), maximize=bool(d["maximize"]), **kw)
 
 
-def parse_mps(lines, default_name: str = "") -> MipProblem:
+def parse_mps(lines, default_name: str = "", fixed: bool = False) -> MipProblem:
     name = default_name
     maximize = False
     section = None
@@ -109,7 +125,7 @@ def parse_mps(lines, default_name: str = "") -> MipProblem:
             else:
                 raise ValueError(f"unknown MPS section {head!r}")
             continue
-        tok = line.split()
+        tok = _fixed_tokens(line) if fixed else line.split()
         if section == "OBJSENSE":
             maximize = tok[0].upper() in ("MAX", "MAXIMIZE")
         elif section == "ROWS":

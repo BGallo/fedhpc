@@ -41,7 +41,27 @@ struct IpmOptions {
     double dense_row_factor = 10.0;
     // the normal equations' factor: 0 the one of fewer flops, 1 the profile
     // Cholesky (RCM), 2 the supernodal one (approximate minimum degree)
-    int chol = 0;   // a row of the normal matrix with this many times the median degree is dense
+    int chol = 0;
+    // starting point: 0 the least-squares x clipped inside its bounds with
+    // z = 1 + max(0, +-c); 1 Mehrotra's (1992): least-squares x and y, then
+    // shifts making every slack and dual positive and their products balanced
+    int start = 1;
+    // Gondzio's (1996) multiple centrality correctors per iteration (0: none)
+    int correctors = 2;
+    // regularisation of A D A' per iteration, relative to its largest
+    // diagonal. 0: none (dependent rows go to the tiny-pivot rule). 1e-15
+    // (the old value) is ~0.1 absolute once D spans 1e12: rows whose columns
+    // all sit at bounds got no primal direction and the primal infeasibility
+    // stalled (lotfi, greenbea, maros, pilot4, vtpbase ...: 14 Netlib LPs)
+    double reg = 0.0;
+    // dense columns (more than max(30, dense_col_mult sqrt(m)) entries, at
+    // most max(50, n / 100) of them, a block the direct factor would pay
+    // over max_flops / 10 for) stay out of the factor: it holds the sparse
+    // part (regularised 1e-10; the dense diagonal on rows it leaves
+    // uncovered) and the normal equations are solved by conjugate gradients
+    // preconditioned with it. fit2p (23 columns of 3000, refused at 4.5e9
+    // flops) runs now but does not converge: CG stalls near the end
+    double dense_col_mult = 10.0;   // a row of the normal matrix with this many times the median degree is dense
     // work units (0: none): an iteration costs kIpmWorkPerFlop x its
     // factorisation's flops (symbolic, so the cap is deterministic); a budget
     // for fewer than min_budget_iter iterations refuses after the analysis
@@ -61,6 +81,10 @@ struct IpmResult {
     double profile = 0.0, flops = 0.0;
     int dense_rows = 0;
     bool supernodal = false;
+    int correctors = 0;   // centrality correctors accepted
+    int dense_cols = 0;   // columns kept out of the factor (conjugate gradients)
+    long long cg_iterations = 0;
+    bool rel_tiny_on = false;   // the dependent-pivot test was switched on (collapsed steps)
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
 
@@ -96,7 +120,7 @@ public:
     int first(int p) const { return first_[p]; }
     // L L' in place; a pivot below tiny * scale becomes huge (its direction
     // component vanishes: a dependent row)
-    int factor(double tiny) {
+    int factor(double tiny, double rel_tiny = 0.0) {
         int bad = 0;
         for (int p = 0; p < m_; ++p) {
             double* Lp = &L_[off_[p]] - first_[p];   // Lp[q], q in [first_p, p]
@@ -107,9 +131,10 @@ public:
                 for (int k = lo; k < q; ++k) s -= Lp[k] * Lq[k];
                 Lp[q] = s / Lq[q];
             }
-            double d = Lp[p];
+            const double d0 = Lp[p];
+            double d = d0;
             for (int k = first_[p]; k < p; ++k) d -= Lp[k] * Lp[k];
-            if (!(d > tiny)) {
+            if (!(d > tiny) || !(d > rel_tiny * d0)) {
                 ++bad;
                 d = 1e128;
                 for (int k = first_[p]; k < p; ++k) Lp[k] = 0.0;
@@ -174,12 +199,30 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         const int* ix = M.col_idx(j);
         for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) rowcols[ix[t]].push_back(k);
     }
+    std::vector<char> dcol(n, 0);
+    int ndcol = 0;
+    if (o.dense_col_mult > 0) {
+        const double thr = std::max(30.0, o.dense_col_mult * std::sqrt((double)m));
+        for (int k = 0; k < n; ++k)
+            if (M.col_nnz(act[k]) > thr) dcol[k] = 1, ++ndcol;
+        // only when the dense block would cost the direct factor more than
+        // a tenth of max_flops (fit1p's 627-row block: the direct factor,
+        // 14 iterations; through CG 5.7 k CG steps)
+        int maxnz = 0;
+        for (int k = 0; k < n; ++k)
+            if (dcol[k]) maxnz = std::max(maxnz, M.col_nnz(act[k]));
+        const double dense_flops = (double)maxnz * maxnz * maxnz / 6.0;
+        if (ndcol > std::max(50, n / 100) || dense_flops <= 0.1 * o.max_flops)
+            std::fill(dcol.begin(), dcol.end(), 0), ndcol = 0;
+    }
+    res.dense_cols = ndcol;
     std::vector<std::vector<int>> adj(m);
     {
         std::vector<int> mark(m, -1);
         double work = 0.0;
         for (int i = 0; i < m; ++i) {
             for (int k : rowcols[i]) {
+                if (dcol[k]) continue;
                 const int j = act[k];
                 const int* ix = M.col_idx(j);
                 const int nz = M.col_nnz(j);
@@ -331,21 +374,157 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     if (use_sn) sn.set_columns(n, cstart, cpos, cval);
     // A D A' + reg (1 + max diag) I factorised; pivots under tiny (1 +
     // max diag) replaced (their count returned)
+    std::vector<double> dsp, edia;   // dinv without the dense columns; their diagonal by row
+    const std::vector<double>* cur_dinv = nullptr;
+    // a pivot cancelled to rel_tiny of its assembled diagonal is dependent:
+    // 0 until the steps collapse (dfl001, rank deficient: ap, ad ~1e-14
+    // from iteration 29 on, 99 iterations unsolved; with 1e-10, 40
+    // iterations). Always on it costs 8 of 89 Netlib LPs
+    double rel_tiny = 0.0;
+    int collapsed = 0;
     auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny) {
-        if (use_sn) {
-            maxdiag = sn.max_diag(dinv);
-            return sn.factor(dinv, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag));
+        cur_dinv = &dinv;
+        const std::vector<double>* d = &dinv;
+        const std::vector<double>* ed = nullptr;
+        if (ndcol) {
+            dsp = dinv;
+            edia.assign(m, 0.0);
+            std::vector<double> sdia(m, 0.0);
+            for (int k = 0; k < n; ++k) {
+                const bool dk = dcol[k];
+                if (dk) dsp[k] = 0.0;
+                for (int t = cstart[k]; t < cstart[k + 1]; ++t)
+                    (dk ? edia : sdia)[ROW(cpos[t])] += dinv[k] * cval[t] * cval[t];
+            }
+            // the preconditioner is the sparse part itself (then M^-1 N is
+            // the identity plus rank <= dense columns: that many CG steps);
+            // the dense diagonal only on rows the sparse part leaves
+            // (nearly) uncovered (all of it there broke that structure:
+            // fit2p 38 k CG steps, no convergence)
+            for (int i = 0; i < m; ++i)
+                if (sdia[i] > 1e-8 * edia[i]) edia[i] = 0.0;
+            d = &dsp, ed = &edia;
+            // a preconditioner may be regularised (CG corrects it): the
+            // sparse part alone is often singular (a transportation block
+            // once per component), and a replaced tiny pivot zeroes a
+            // direction CG then cannot reach
+            reg = std::max(reg, 1e-10);
         }
-        assemble(dinv, reg);
-        return ch.factor(tiny * (1.0 + maxdiag));
+        if (use_sn) {
+            maxdiag = sn.max_diag(*d);
+            if (ed) for (double v : *ed) maxdiag = std::max(maxdiag, v);
+            return sn.factor(*d, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag), ed, rel_tiny);
+        }
+        assemble(*d, reg);
+        if (ed)
+            for (int p = 0; p < m; ++p) ch.at(p, p) += (*ed)[ROW(p)], maxdiag = std::max(maxdiag, ch.at(p, p));
+        return ch.factor(tiny * (1.0 + maxdiag), rel_tiny);
     };
-    auto SOLVE = [&](std::vector<double>& v) {
+    auto SOLVE0 = [&](std::vector<double>& v) {
         if (use_sn) sn.solve(v);
         else ch.solve(v);
     };
+    // A D A' v = r: the factor's solve, or (dense columns) conjugate
+    // gradients on the whole matrix preconditioned with it
+    std::vector<double> cg_r, cg_z, cg_p, cg_q, cg_t, cg_x;
+    auto SOLVE = [&](std::vector<double>& v) {
+        if (!ndcol || !cur_dinv) {
+            SOLVE0(v);
+            return;
+        }
+        const std::vector<double>& dv = *cur_dinv;
+        cg_r = v;
+        cg_x.assign(m, 0.0);
+        double rn0 = 0.0;
+        for (double a : cg_r) rn0 = std::max(rn0, std::fabs(a));
+        if (rn0 == 0.0) return;
+        cg_z = cg_r;
+        SOLVE0(cg_z);
+        cg_p = cg_z;
+        double rz = 0.0;
+        for (int i = 0; i < m; ++i) rz += cg_r[i] * cg_z[i];
+        for (int it = 0; it < 10 * ndcol + 50; ++it) {
+            ATy(cg_p, cg_t);
+            for (int k = 0; k < n; ++k) cg_t[k] *= dv[k];
+            Ax(cg_t, cg_q);
+            double pq = 0.0;
+            for (int i = 0; i < m; ++i) pq += cg_p[i] * cg_q[i];
+            if (!(pq > 0.0)) break;
+            const double al = rz / pq;
+            double rn = 0.0;
+            for (int i = 0; i < m; ++i) cg_x[i] += al * cg_p[i], cg_r[i] -= al * cg_q[i], rn = std::max(rn, std::fabs(cg_r[i]));
+            ++res.cg_iterations;
+            if (rn <= 1e-12 * rn0) break;
+            cg_z = cg_r;
+            SOLVE0(cg_z);
+            double rz2 = 0.0;
+            for (int i = 0; i < m; ++i) rz2 += cg_r[i] * cg_z[i];
+            const double be = rz2 / rz;
+            rz = rz2;
+            for (int i = 0; i < m; ++i) cg_p[i] = cg_z[i] + be * cg_p[i];
+        }
+        v = cg_x;
+    };
     // ---- starting point (Mehrotra's: least squares, shifted inside)
     std::vector<double> x(n, 0.0), y(m, 0.0), zl(n, 0.0), zu(n, 0.0);
-    {
+    if (o.start == 1) {
+        std::vector<double> one(n, 1.0), w(b), ac, zt;
+        factorize(one, 1e-8, 1e-14);
+        SOLVE(w);
+        ATy(w, x);                     // min |x| s.t. A x = b
+        Ax(c, ac);
+        y = ac;
+        SOLVE(y);                      // min |c - A'y|
+        ATy(y, zt);
+        for (int k = 0; k < n; ++k) zt[k] = c[k] - zt[k];
+        // boxed columns inside their box (as the old start), the one-sided
+        // ones' slacks and every dual shifted (Mehrotra's delta_x, delta_z)
+        double minsl = INFINITY, minz = INFINITY;
+        for (int k = 0; k < n; ++k) {
+            if (hl[k] && hu[k]) {
+                const double th = std::min(1.0, 0.5 * (u[k] - l[k]));
+                double v = std::min(std::max(x[k], l[k] + th), u[k] - th);
+                if (!(v > l[k] && v < u[k])) v = 0.5 * (l[k] + u[k]);
+                x[k] = v;
+                zl[k] = std::max(zt[k], 0.0), zu[k] = std::max(-zt[k], 0.0);
+            } else if (hl[k]) {
+                minsl = std::min(minsl, x[k] - l[k]);
+                zl[k] = zt[k];
+            } else if (hu[k]) {
+                minsl = std::min(minsl, u[k] - x[k]);
+                zu[k] = -zt[k];
+            }
+            if (hl[k]) minz = std::min(minz, zl[k]);
+            if (hu[k]) minz = std::min(minz, zu[k]);
+        }
+        const double dp = std::isfinite(minsl) ? std::max(-1.5 * minsl, 0.0) : 0.0;
+        const double dd = std::isfinite(minz) ? std::max(-1.5 * minz, 0.0) : 0.0;
+        auto slack_l = [&](int k) { return x[k] - l[k]; };
+        auto slack_u = [&](int k) { return u[k] - x[k]; };
+        for (int k = 0; k < n; ++k) {
+            if (hl[k] && !hu[k]) x[k] += dp;
+            if (hu[k] && !hl[k]) x[k] -= dp;
+            if (hl[k]) zl[k] += dd;
+            if (hu[k]) zu[k] += dd;
+        }
+        double sz = 0.0, ss = 0.0, szz = 0.0;
+        for (int k = 0; k < n; ++k) {
+            if (hl[k]) sz += slack_l(k) * zl[k], ss += slack_l(k), szz += zl[k];
+            if (hu[k]) sz += slack_u(k) * zu[k], ss += slack_u(k), szz += zu[k];
+        }
+        const double hp = szz > 0 ? 0.5 * sz / szz : 0.0, hd = ss > 0 ? 0.5 * sz / ss : 0.0;
+        for (int k = 0; k < n; ++k) {
+            if (hl[k] && !hu[k]) x[k] += hp;
+            if (hu[k] && !hl[k]) x[k] -= hp;
+            if (hl[k]) zl[k] += hd;
+            if (hu[k]) zu[k] += hd;
+            // a degenerate start (all products zero): unit duals, slacks off the bounds
+            if (hl[k] && !(zl[k] > 0)) zl[k] = 1.0;
+            if (hu[k] && !(zu[k] > 0)) zu[k] = 1.0;
+            if (hl[k] && !hu[k] && !(x[k] > l[k])) x[k] = l[k] + 1.0;
+            if (hu[k] && !hl[k] && !(x[k] < u[k])) x[k] = u[k] - 1.0;
+        }
+    } else {
         std::vector<double> one(n, 1.0), w(b), ax;
         factorize(one, 1e-8, 1e-14);
         SOLVE(w);
@@ -377,10 +556,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         return nbnd ? s / nbnd : 0.0;
     };
     // the Newton direction for complementarity targets (rl, ru per column)
+    // feas: the infeasibilities rb, rc in the right-hand side (false: a
+    // pure complementarity correction)
     auto direction = [&](const std::vector<double>& rl, const std::vector<double>& ru, std::vector<double>& DX,
-                         std::vector<double>& DY, std::vector<double>& DZL, std::vector<double>& DZU) {
+                         std::vector<double>& DY, std::vector<double>& DZL, std::vector<double>& DZU, bool feas = true) {
         for (int k = 0; k < n; ++k) {
-            double gk = rc[k];
+            double gk = feas ? rc[k] : 0.0;
             if (hl[k]) gk -= rl[k] / (x[k] - l[k]);
             if (hu[k]) gk += ru[k] / (u[k] - x[k]);
             g[k] = gk;
@@ -389,7 +570,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         std::vector<double> t(n);
         for (int k = 0; k < n; ++k) t[k] = dinv[k] * g[k];
         Ax(t, rhs);
-        for (int i = 0; i < m; ++i) rhs[i] += rb[i];
+        if (feas)
+            for (int i = 0; i < m; ++i) rhs[i] += rb[i];
         DY = rhs;
         SOLVE(DY);
         // iterative refinement against the unregularised A D^-1 A': as mu
@@ -400,7 +582,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             // right-hand side, whose A D^-1 g part grows like 1/mu)
             std::vector<double> q(n), res_(m);
             double rbn = 0.0;
-            for (double v : rb) rbn = std::max(rbn, std::fabs(v));
+            if (feas)
+                for (double v : rb) rbn = std::max(rbn, std::fabs(v));
+            else
+                for (double v : rhs) rbn = std::max(rbn, 1e-5 * std::fabs(v));
             const double target = 1e-3 * rbn + 1e-13 * (1.0 + bnorm);
             for (int pass = 0; pass < 6; ++pass) {
                 ATy(DY, q);
@@ -430,7 +615,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (hu[k] && DZU[k] < 0) ad = std::min(ad, -zu[k] / DZU[k]);
         }
     };
-    std::vector<double> rl(n), ru(n);
+    std::vector<double> rl(n), ru(n), dxc_(n), dyc_(m), dzlc_(n), dzuc_(n);
     const bool log = std::getenv("FEDLP_IPM_LOG") != nullptr;
     double last_pinf = INFINITY;
     res.status = IpmResult::kIterationLimit;
@@ -471,7 +656,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (hu[k]) dk += zu[k] / (u[k] - x[k]);
             dinv[k] = 1.0 / (dk + 1e-12);
         }
-        const int nbad = factorize(dinv, 1e-15, 1e-30);
+        const int nbad = factorize(dinv, o.reg, 1e-30);
         // predictor
         for (int k = 0; k < n; ++k) {
             rl[k] = hl[k] ? -(x[k] - l[k]) * zl[k] : 0.0;
@@ -495,8 +680,39 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         direction(rl, ru, dx, dy, dzl, dzu);
         double ap, ad;
         steps(dx, dzl, dzu, ap, ad);
+        // Gondzio's centrality correctors: from the trial point a longer
+        // step would reach, pull the complementarity products outside
+        // [0.1, 10] sigma mu back to that band; kept while both step
+        // lengths grow by at least a tenth of the trial increase
+        for (int kc = 0; kc < o.correctors && (ap < 1.0 || ad < 1.0); ++kc) {
+            const double da = 0.2;
+            const double at = std::min(1.0, ap + da), adt = std::min(1.0, ad + da);
+            const double tg = sigma * mu, lo = 0.1 * tg, hi = 10.0 * tg;
+            for (int k = 0; k < n; ++k) {
+                rl[k] = ru[k] = 0.0;
+                if (hl[k]) {
+                    const double v = (x[k] - l[k] + at * dx[k]) * (zl[k] + adt * dzl[k]);
+                    rl[k] = v < lo ? lo - v : v > hi ? std::max(hi - v, -hi) : 0.0;
+                }
+                if (hu[k]) {
+                    const double v = (u[k] - x[k] - at * dx[k]) * (zu[k] + adt * dzu[k]);
+                    ru[k] = v < lo ? lo - v : v > hi ? std::max(hi - v, -hi) : 0.0;
+                }
+            }
+            direction(rl, ru, dxc_, dyc_, dzlc_, dzuc_, false);
+            for (int k = 0; k < n; ++k) dxc_[k] += dx[k], dzlc_[k] += dzl[k], dzuc_[k] += dzu[k];
+            for (int i = 0; i < m; ++i) dyc_[i] += dy[i];
+            double ap2, ad2;
+            steps(dxc_, dzlc_, dzuc_, ap2, ad2);
+            if (!(std::min(ap2, ad2) >= std::min(ap, ad) + 0.1 * da) || !std::isfinite(ap2) || !std::isfinite(ad2)) break;
+            dx.swap(dxc_), dy.swap(dyc_), dzl.swap(dzlc_), dzu.swap(dzuc_);
+            ap = ap2, ad = ad2;
+            ++res.correctors;
+        }
         ap = std::min(1.0, 0.995 * ap), ad = std::min(1.0, 0.995 * ad);
         if (log) std::fprintf(stderr, "    ap %.3e ad %.3e sigma %.2e bad %d\n", ap, ad, sigma, nbad);
+        collapsed = std::max(ap, ad) < 1e-6 ? collapsed + 1 : 0;
+        if (collapsed >= 3 && rel_tiny == 0.0) rel_tiny = 1e-10, res.rel_tiny_on = true;
         // a non-finite step (near the end, as a gap reaches a few ulps of
         // a bound) leaves the last iterate standing
         bool bad = !std::isfinite(ap) || !std::isfinite(ad);

@@ -180,6 +180,8 @@ struct Options {
     // (BasisFactor::raise_pivot_threshold). Off: neutral on Netlib (pivots
     // x1.008, refactorisations x1.003; greenbea 72 -> 41, pilot87 543 -> 903)
     bool raise_pivot_threshold = false;
+    int ipm_start = 1;        // IpmOptions::start (1 Mehrotra's)
+    int ipm_correctors = 2;   // IpmOptions::correctors (Gondzio's)
     int ipm_chol = 0;   // the barrier's normal-equations factor: IpmOptions::chol (0 auto, 1 profile, 2 supernodal)
     double perturb = 5e-7;       // relative size of anti-degeneracy perturbation
     int degenerate_trigger = 10; // degenerate pivots in a row before perturbing
@@ -1323,7 +1325,7 @@ public:
     struct PushStats {
         bool ok = false;
         long long dual_pushes = 0, dual_pivots = 0, primal_pushes = 0, primal_pivots = 0, refactors = 0;
-        long long superbasic = 0, basic_nonzero_z = 0;
+        long long superbasic = 0, basic_nonzero_z = 0, repairs = 0;
         double seconds = 0.0;
     };
     PushStats push_crossover(const std::vector<double>& x0, const std::vector<double>& zipm, const std::vector<double>& y0,
@@ -1394,12 +1396,32 @@ public:
             }
         }
         int updates = 0;
+        // a singular basis (a small pivot taken by a push) is repaired as
+        // refactor() does: each dependent position takes its uncovered row's
+        // logical. The point x stays; the column dropped is left superbasic
+        // and the install puts it at a bound for the simplex (cycle and
+        // perold gave up the whole crossover here)
         auto local_refactor = [&]() {
             ++ps.refactors;
             updates = 0;
-            if (!(++fac_version_, fac_->factorize(M_, head_))) return false;
-            for (int i = 0; i < m; ++i) pos[head_[i]] = i;
-            return true;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                if (++fac_version_, fac_->factorize(M_, head_)) {
+                    for (int i = 0; i < m; ++i) pos[head_[i]] = i;
+                    return true;
+                }
+                const auto* sg = fac_->singular();
+                if (!sg || sg->empty()) return false;
+                bool any = false;
+                for (auto [c, r] : *sg) {
+                    if (pos[r] >= 0 || c < 0 || c >= m) continue;   // the logical is basic already
+                    pos[head_[c]] = -1;
+                    head_[c] = r, pos[r] = c;
+                    any = true;
+                    ++ps.repairs;
+                }
+                if (!any) return false;
+            }
+            return false;
         };
         auto replace = [&](int r, int q) {   // q (alpha_ = B^-1 a_q current) enters at position r
             const int l = head_[r];
