@@ -184,7 +184,7 @@ public:
             }
             int p = -1;
             for (int i : nz) {
-                if (taken[i] || std::fabs(v[i]) < 0.1 * mx) continue;
+                if (taken[i] || std::fabs(v[i]) < mk_tol_ * mx) continue;
                 if (p < 0 || rcount[i] < rcount[p] ||
                     (rcount[i] == rcount[p] && std::fabs(v[i]) > std::fabs(v[p])))
                     p = i;
@@ -375,6 +375,19 @@ public:
     double mk_utol_ = 0.01;  // and >= mk_utol_ x the column's largest U entry
     std::vector<double> mk_umax_;
     void set_markowitz(bool on) { markowitz_ = on; }
+    // HiGHS's reinvertOnNumericalTrouble: an update refused (growth) or a
+    // pivot disagreement within a few updates of a fresh factor means the
+    // factor's pivots were too small: the next factorisations pivot by a
+    // stricter threshold, 0.1 -> 0.5 (kPivotThresholdChangeFactor 5,
+    // kMaxPivotThreshold 0.5). pilot87: 535 refused updates, most within
+    // 1-3 updates of a fresh factor
+    bool raise_pivot_threshold() override {
+        if (mk_tol_ >= kMaxPivotThreshold) return false;
+        mk_tol_ = std::min(kMaxPivotThreshold, mk_tol_ * 5.0);
+        return true;
+    }
+    void reset_pivot_threshold() override { mk_tol_ = 0.1; }
+    double pivot_threshold() const override { return mk_tol_; }
     void set_l_dfs(bool on) { l_dfs_ = on; }
     void set_dense(double d) { mk_dense_ = d; }
     void set_lu_auto(bool on) { lu_auto_ = on; }
@@ -1136,6 +1149,7 @@ public:
 
 private:
     static constexpr double kMaxGrowth = 1e4;
+    static constexpr double kMaxPivotThreshold = 0.5;
     int m_ = 0, updates_ = 0;
     bool have_spike_ = false;
     std::vector<int> lpiv_, lstart_, lidx_;

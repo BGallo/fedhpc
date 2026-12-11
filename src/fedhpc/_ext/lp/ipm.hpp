@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "model.hpp"
+#include "sparse_chol.hpp"
 
 namespace fedlp {
 
@@ -37,7 +38,10 @@ struct IpmOptions {
     double time_limit = 1e30;         // seconds
     double max_profile = 8e7;         // envelope entries (doubles) the factor may hold
     double max_flops = 3e9;           // per factorisation
-    double dense_row_factor = 10.0;   // a row of the normal matrix with this many times the median degree is dense
+    double dense_row_factor = 10.0;
+    // the normal equations' factor: 0 the one of fewer flops, 1 the profile
+    // Cholesky (RCM), 2 the supernodal one (approximate minimum degree)
+    int chol = 0;   // a row of the normal matrix with this many times the median degree is dense
     // work units (0: none): an iteration costs kIpmWorkPerFlop x its
     // factorisation's flops (symbolic, so the cap is deterministic); a budget
     // for fewer than min_budget_iter iterations refuses after the analysis
@@ -56,6 +60,7 @@ struct IpmResult {
     double seconds = 0.0, analyse_seconds = 0.0;
     double profile = 0.0, flops = 0.0;
     int dense_rows = 0;
+    bool supernodal = false;
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
 
@@ -247,17 +252,27 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         ch.analyse(m, adj, best_order);
     }
-    res.profile = ch.profile(), res.flops = ch.flops(), res.dense_rows = ndense;
+    SupernodalCholesky sn;
+    bool use_sn = false;
+    if (o.chol != 1) {
+        sn.analyse(m, adj, amd_order(m, adj));
+        use_sn = o.chol == 2 || sn.flops() < ch.flops();
+    }
+    const double cflops = use_sn ? sn.flops() : ch.flops(), cprofile = use_sn ? sn.nnz() : ch.profile();
+    res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
-    const double iter_work = kIpmWorkPerFlop * std::max(1.0, ch.flops());
-    if (ch.profile() > o.max_profile || ch.flops() > o.max_flops ||
+    const double iter_work = kIpmWorkPerFlop * std::max(1.0, cflops);
+    if (cprofile > o.max_profile || cflops > o.max_flops ||
         (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work)) {
         res.status = IpmResult::kRefused;
         res.seconds = secs();
         return res;
     }
     const int max_iter = o.max_work > 0.0 ? std::min<int>(o.max_iter, (int)(o.max_work / iter_work)) : o.max_iter;
-    ch.allocate();
+    if (use_sn) sn.allocate();
+    else ch.allocate();
+    auto POS = [&](int r) { return use_sn ? sn.pos(r) : ch.pos(r); };
+    auto ROW = [&](int p) { return use_sn ? sn.row_at(p) : ch.row_at(p); };
     adj.clear(), adj.shrink_to_fit(), rowcols.clear(), rowcols.shrink_to_fit();
     // columns' entries by position (sorted descending), for assembly
     std::vector<int> cstart(n + 1, 0), cpos;
@@ -268,7 +283,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         const double* v = M.col_val(j);
         const int nz = M.col_nnz(j);
         std::vector<std::pair<int, double>> e(nz);
-        for (int t = 0; t < nz; ++t) e[t] = {ch.pos(ix[t]), v[t]};
+        for (int t = 0; t < nz; ++t) e[t] = {POS(ix[t]), v[t]};
         std::sort(e.begin(), e.end(), [](auto& a, auto& c) { return a.first > c.first; });
         for (auto& [p, a] : e) cpos.push_back(p), cval.push_back(a);
         cstart[k + 1] = (int)cpos.size();
@@ -286,14 +301,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int k = 0; k < n; ++k) {
             const double xk = x[k];
             if (xk == 0.0) continue;
-            for (int t = cstart[k]; t < cstart[k + 1]; ++t) out[ch.row_at(cpos[t])] += cval[t] * xk;
+            for (int t = cstart[k]; t < cstart[k + 1]; ++t) out[ROW(cpos[t])] += cval[t] * xk;
         }
     };
     auto ATy = [&](const std::vector<double>& y, std::vector<double>& out) {
         out.resize(n);
         for (int k = 0; k < n; ++k) {
             double s = 0.0;
-            for (int t = cstart[k]; t < cstart[k + 1]; ++t) s += cval[t] * y[ch.row_at(cpos[t])];
+            for (int t = cstart[k]; t < cstart[k + 1]; ++t) s += cval[t] * y[ROW(cpos[t])];
             out[k] = s;
         }
     };
@@ -313,13 +328,27 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int p = 0; p < m; ++p) maxdiag = std::max(maxdiag, ch.at(p, p));
         for (int p = 0; p < m; ++p) ch.at(p, p) += reg * (1.0 + maxdiag);
     };
+    if (use_sn) sn.set_columns(n, cstart, cpos, cval);
+    // A D A' + reg (1 + max diag) I factorised; pivots under tiny (1 +
+    // max diag) replaced (their count returned)
+    auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny) {
+        if (use_sn) {
+            maxdiag = sn.max_diag(dinv);
+            return sn.factor(dinv, reg * (1.0 + maxdiag), tiny * (1.0 + maxdiag));
+        }
+        assemble(dinv, reg);
+        return ch.factor(tiny * (1.0 + maxdiag));
+    };
+    auto SOLVE = [&](std::vector<double>& v) {
+        if (use_sn) sn.solve(v);
+        else ch.solve(v);
+    };
     // ---- starting point (Mehrotra's: least squares, shifted inside)
     std::vector<double> x(n, 0.0), y(m, 0.0), zl(n, 0.0), zu(n, 0.0);
     {
         std::vector<double> one(n, 1.0), w(b), ax;
-        assemble(one, 1e-8);
-        ch.factor(1e-14 * (1.0 + maxdiag));
-        ch.solve(w);
+        factorize(one, 1e-8, 1e-14);
+        SOLVE(w);
         ATy(w, x);
         for (int k = 0; k < n; ++k) {
             double th = 1.0;
@@ -362,7 +391,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         Ax(t, rhs);
         for (int i = 0; i < m; ++i) rhs[i] += rb[i];
         DY = rhs;
-        ch.solve(DY);
+        SOLVE(DY);
         // iterative refinement against the unregularised A D^-1 A': as mu
         // falls D spreads over many decades and one solve leaves residuals
         // the primal infeasibility then stalls at (AF_N100_M2_R0: 8e-7)
@@ -380,7 +409,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 double rn = 0.0;
                 for (int i = 0; i < m; ++i) res_[i] = rhs[i] - res_[i], rn = std::max(rn, std::fabs(res_[i]));
                 if (!(rn > target)) break;
-                ch.solve(res_);
+                SOLVE(res_);
                 for (int i = 0; i < m; ++i) DY[i] += res_[i];
             }
         }
@@ -442,8 +471,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (hu[k]) dk += zu[k] / (u[k] - x[k]);
             dinv[k] = 1.0 / (dk + 1e-12);
         }
-        assemble(dinv, 1e-15);
-        const int nbad = ch.factor(1e-30 * (1.0 + maxdiag));
+        const int nbad = factorize(dinv, 1e-15, 1e-30);
         // predictor
         for (int k = 0; k < n; ++k) {
             rl[k] = hl[k] ? -(x[k] - l[k]) * zl[k] : 0.0;

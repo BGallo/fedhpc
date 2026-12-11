@@ -165,7 +165,7 @@ def test_excess_inequality_behind_the_eligible_mip(case):
     feasible x within the bound rows, at any sign-feasible duals. Checked
     on the optimum and the heuristic schedules, at random duals with both
     bound rows, and, non-vacuously, at the converged duals of an instance
-    with an LP gap (where the optimum's excess must be positive)."""
+    with an LP gap (where some schedule's excess is positive)."""
     inst = _gap_instance(int(case[3:])) if case.startswith("gap") else TRAP_INSTANCES[case]()
     w = (1.0, 1.0)
     ti = lpfirst._TI(inst, bpc._prepare(inst))
@@ -194,8 +194,14 @@ def test_excess_inequality_behind_the_eligible_mip(case):
         rc = lpfirst._price(ti, d, *w)
         L, mins = lpfirst._lagrangian(ti, d, rc, None, None)
         assert L == pytest.approx(m.objective(), abs=1e-6) and L < opt - 0.25
+        # obj(a) = L + excess(a) + (the capacity rows' complementary
+        # slackness, >= 0): among equally optimal schedules the gap splits
+        # either way (B&P's optimum varies with the LP path: excess 0.5 or 0
+        # on gap0), so the optimum's is only bounded; another schedule's
+        # shows the inequality is not vacuous
         ex = excess(d, rc, mins, a_opt)
-        assert 0.25 < ex <= opt - L + 1e-6
+        assert -1e-6 <= ex <= opt - L + 1e-6
+        assert max(excess(d, rc, mins, a) for a in schedules) > 0.25
 
 
 def test_infeasible_box(trap_small):

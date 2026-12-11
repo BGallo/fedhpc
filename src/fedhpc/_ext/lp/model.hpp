@@ -47,10 +47,14 @@ public:
     int structurals() const { return cols() - m_; }
     char sense(int r) const { return sense_[r]; }
     const std::vector<double>& rhs() const { return rhs_; }
+    // internal: any column's bounds (logicals too, a free pair allowed) and
+    // the right-hand side, for an auxiliary problem the solver restores after
+    // (the dual phase 1's artificial bounds)
+    void set_bounds_raw(int j, double lb, double ub) { lb_[j] = lb, ub_[j] = ub; }
+    void swap_rhs(std::vector<double>& r) { rhs_.swap(r); }
 
     // Append a structural column; returns its model index (>= rows()).
     int add_column(double c, double lb, double ub, const int* idx, const double* val, int nnz) {
-        if (!(lb > -kInf) && !(ub < kInf)) throw std::invalid_argument("free columns are not supported");
         if (lb > ub) throw std::invalid_argument("lower bound above upper bound");
         for (int k = 0; k < nnz; ++k)
             if (idx[k] < 0 || idx[k] >= m_) throw std::invalid_argument("row index out of range");
@@ -69,7 +73,6 @@ public:
     void set_bounds(int j, double lb, double ub) {
         check_structural(j);
         if (lb > ub) throw std::invalid_argument("lower bound above upper bound");
-        if (!(lb > -kInf) && !(ub < kInf)) throw std::invalid_argument("free columns are not supported");
         lb_[j] = lb, ub_[j] = ub;
     }
 

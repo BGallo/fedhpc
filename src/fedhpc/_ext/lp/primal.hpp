@@ -175,6 +175,12 @@ struct Options {
     double feas_accept = 1e-7;   // violations no pivot can repair are accepted (snapped) below this
     double dual_tol = 1e-9;      // optimality, scaled by 1 + |c_j|
     double pivot_tol = 1e-7;     // smallest acceptable pivot element
+    double trouble_tol = 1e-7;   // row/column pivot disagreement that refactorises (pivots_agree)
+    // numerical trouble within 10 updates raises the LU pivot threshold
+    // (BasisFactor::raise_pivot_threshold). Off: neutral on Netlib (pivots
+    // x1.008, refactorisations x1.003; greenbea 72 -> 41, pilot87 543 -> 903)
+    bool raise_pivot_threshold = false;
+    int ipm_chol = 0;   // the barrier's normal-equations factor: IpmOptions::chol (0 auto, 1 profile, 2 supernodal)
     double perturb = 5e-7;       // relative size of anti-degeneracy perturbation
     int degenerate_trigger = 10; // degenerate pivots in a row before perturbing
     int refactor_interval = 200; // pivots between refactorisations
@@ -352,6 +358,12 @@ struct Options {
     // costs before the primal (see solve_impl). mb6 (cls70 + 2 permuted
     // copies, 60 s): 145 vs 144 of 210, none lost. On
     bool dual_shift_after_slack = true;
+    // a cold solve (from the crash) runs the dual: a start the flips cannot
+    // make dual feasible goes through the dual phase 1 on artificial bounds
+    // (HiGHS's HEkkDual phase 1; Koberstein's subproblem approach) instead
+    // of the primal simplex. Netlib pilot / pilotnov / fit2d: 4-60x the
+    // dual's pivots in the primal
+    bool dual_phase1 = true;
     // sparse L / L' solves in depth-first topological order, not a heap of
     // eta indices. Instructions -3..-12 % on most LPs (snp 139 -> 123 G),
     // but the DFS walks every structurally reached eta where the heap
@@ -428,7 +440,7 @@ struct Stats {
     long long dual_iterations = 0, dual_solves = 0;
     long long majors = 0;   // multiple pricing's full re-pricings
     long long parallel_passes = 0;
-    long long dual_flips = 0, bfrt_flips = 0;
+    long long dual_flips = 0, bfrt_flips = 0, dual_phase1s = 0, dual_phase1_pivots = 0, threshold_raises = 0;
     long long unstable_rejects = 0;
     long long entering_shifts = 0;    // entering columns shifted to d_q = 0 (dual_shift_entering)   // dual pivots rejected for row/column disagreement (dual_reject_unstable)
     // why the last dual phase stopped short: 1 no entering column (dual
@@ -464,7 +476,10 @@ struct Stats {
 
 class PrimalSimplex {
 public:
-    enum : char { BASIC = 0, AT_LB = 1, AT_UB = 2, DEAD = 3 };
+    // FREE: a nonbasic free column, at 0 (HiGHS's nonbasicMove 0): it may
+    // enter in either direction, never flips, and once basic never leaves.
+    // Reported as AT_LB outside (var_status)
+    enum : char { BASIC = 0, AT_LB = 1, AT_UB = 2, DEAD = 3, FREE = 4 };
 
     explicit PrimalSimplex(Model& M) : M_(M) { sync_columns(); }
 
@@ -498,7 +513,7 @@ public:
         cand_valid_ = false;
         if (st_[j] == DEAD || st_[j] == BASIC) return;   // a basic one is fixed by phase 1
         const double nx = rest_value(j, st_[j]);
-        st_[j] = std::isfinite(M_.lb(j)) && nx == M_.lb(j) ? AT_LB : AT_UB;
+        st_[j] = is_free(j) ? FREE : std::isfinite(M_.lb(j)) && nx == M_.lb(j) ? AT_LB : AT_UB;
         if (basis_valid_ && nx != x_[j]) shift_basics(j, nx - x_[j]);
         x_[j] = nx;
     }
@@ -508,6 +523,9 @@ public:
         solve_start_ = t0;
         ++solves_;
         sync_columns();
+        // each solve starts from the default LU threshold (a raise is a
+        // trouble of this solve's bases)
+        if (fac_ && fac_->pivot_threshold() > 0.1) fac_->reset_pivot_threshold();
         next_valid_ = false;
         degenerate_ = 0;
         if (refresh_duals_ && basis_valid_) ensure_yd();
@@ -546,7 +564,7 @@ public:
         return true;
     }
     double reduced_cost(int j) const { return st_[j] == BASIC || st_[j] == DEAD ? 0.0 : d_[j]; }
-    char var_status(int j) const { return st_[j]; }
+    char var_status(int j) const { return st_[j] == FREE ? AT_LB : st_[j]; }
     const Stats& stats() const { return stats_; }
     void reset_stats() { stats_ = Stats(); }
     void invalidate_basis() { basis_valid_ = false; }
@@ -710,7 +728,31 @@ private:
     double rest_value(int j, char s) const {
         const double l = M_.lb(j), u = M_.ub(j);
         if (s == AT_UB && std::isfinite(u)) return u;
-        return std::isfinite(l) ? l : u;
+        return std::isfinite(l) ? l : std::isfinite(u) ? u : 0.0;
+    }
+    // the pivot from the row (BTRAN, PRICE) and from the column (FTRAN)
+    // agree. trouble_tol > 0: HiGHS's reinvertOnNumericalTrouble measure,
+    // ||a_r| - |a_c|| / min(|a_r|, |a_c|) <= trouble_tol (1e-7); 0: the old
+    // absolute |a_r - a_c| <= 1e-9 (1 + |a_c|), 50x tighter on unit pivots
+    // (pilot87: 535 stability refactorisations in 8 k dual pivots)
+    bool pivots_agree(double ar, double ac) const {
+        if (!(opt.trouble_tol > 0.0)) return std::fabs(ar - ac) <= 1e-9 * (1.0 + std::fabs(ac));
+        const double a1 = std::fabs(ar), a2 = std::fabs(ac);
+        return std::fabs(a1 - a2) <= opt.trouble_tol * std::min(a1, a2);
+    }
+    bool is_free(int j) const { return !std::isfinite(M_.lb(j)) && !std::isfinite(M_.ub(j)); }
+    // a nonbasic column's status by its bounds: at the lower if finite
+    char default_status(int j) const {
+        return std::isfinite(M_.lb(j)) ? AT_LB : std::isfinite(M_.ub(j)) ? AT_UB : FREE;
+    }
+    // the status asked for (AT_LB / AT_UB), moved to a finite bound
+    char status_for(int j, char want) const {
+        const bool fl = std::isfinite(M_.lb(j)), fu = std::isfinite(M_.ub(j));
+        if (!fl && !fu) return FREE;
+        char s = want == AT_UB ? AT_UB : AT_LB;
+        if (s == AT_UB && !fu) s = AT_LB;
+        if (s == AT_LB && !fl) s = AT_UB;
+        return s;
     }
 
     void add_var(int j) {
@@ -720,7 +762,7 @@ private:
         acc_.push_back(0.0), in_touched_.push_back(0), in_work_.push_back(0), in_cand_.push_back(0);
         if (!M_.alive(j)) return;
         admit(j);   // a new column is a candidate
-        const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+        const char s = default_status(j);
         st_[j] = s;
         x_[j] = rest_value(j, s);
         if (basis_valid_) {
@@ -918,7 +960,7 @@ private:
         const int m = M_.rows(), n = M_.cols();
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
-            const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+            const char s = default_status(j);
             st_[j] = s, x_[j] = rest_value(j, s), pos_[j] = -1, w_[j] = 1.0;
             pl_[j] = pu_[j] = 0.0;
         }
@@ -940,7 +982,7 @@ private:
             // not dual feasible (or singular): the default crash
             for (int j = 0; j < n; ++j) {
                 if (st_[j] == DEAD) continue;
-                const char s = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+                const char s = default_status(j);
                 st_[j] = s, x_[j] = rest_value(j, s), pos_[j] = -1;
             }
             head_.assign(m, -1);
@@ -1029,9 +1071,7 @@ private:
             if (st_[j] == DEAD) continue;
             pos_[j] = -1, w_[j] = 1.0, pl_[j] = pu_[j] = 0.0;
             if (want[j] == BASIC) continue;
-            char s = want[j] == AT_UB ? AT_UB : AT_LB;
-            if (s == AT_UB && !std::isfinite(M_.ub(j))) s = AT_LB;
-            if (s == AT_LB && !std::isfinite(M_.lb(j))) s = AT_UB;
+            const char s = status_for(j, want[j]);
             st_[j] = s, x_[j] = rest_value(j, s);
         }
         for (int i = 0; i < m; ++i) st_[head_[i]] = BASIC, pos_[head_[i]] = i;
@@ -1108,9 +1148,7 @@ public:
                 head_.push_back(j);
                 continue;
             }
-            char s = want[j] == AT_UB ? AT_UB : AT_LB;
-            if (s == AT_UB && !std::isfinite(M_.ub(j))) s = AT_LB;
-            if (s == AT_LB && !std::isfinite(M_.lb(j))) s = AT_UB;
+            const char s = status_for(j, want[j]);
             st_[j] = s, x_[j] = rest_value(j, s);
         }
         if ((int)head_.size() != m) {
@@ -1250,9 +1288,9 @@ public:
         long long kd = 0;
         for (int j : cols) {
             const char sj = st_[j];
-            if (sj != AT_LB && sj != AT_UB) continue;
+            if (sj != AT_LB && sj != AT_UB && sj != FREE) continue;
             const double d = M_.obj(j) - M_.dot(y_.data(), j);
-            const bool bad = (sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j));
+            const bool bad = (sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j)) || (sj == FREE && std::fabs(d) > dtol(j));
             if (!bad) continue;
             ++kd;
             const double delta = sj == AT_LB ? ubw(j) - lbw(j) : lbw(j) - ubw(j);
@@ -1559,9 +1597,9 @@ public:
             }
             for (int j = 0; j < n; ++j) {
                 const char sj = st_[j];
-                if (sj != AT_LB && sj != AT_UB || M_.lb(j) == M_.ub(j)) continue;
+                if ((sj != AT_LB && sj != AT_UB && sj != FREE) || M_.lb(j) == M_.ub(j)) continue;
                 const double d = d_[j];
-                if ((sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j))) {
+                if ((sj == AT_LB && d < -dtol(j)) || (sj == AT_UB && d > dtol(j)) || (sj == FREE && std::fabs(d) > dtol(j))) {
                     ++dinf;
                     const double e = std::fabs(d) / (1.0 + std::fabs(M_.obj(j)));
                     dmax = std::max(dmax, e);
@@ -1632,7 +1670,7 @@ private:
             if (!fine) break;
             for (auto [c, r] : *sg) {
                 const int j = head_[c];
-                const char sj = std::isfinite(M_.lb(j)) ? AT_LB : AT_UB;
+                const char sj = default_status(j);
                 st_[j] = sj, x_[j] = rest_value(j, sj), pos_[j] = -1;
                 head_[c] = r, st_[r] = BASIC;
             }
@@ -1704,19 +1742,25 @@ private:
         compute_xb();
         const int m = M_.rows(), n = M_.cols();
         res_.assign(M_.rhs().begin(), M_.rhs().end());
-        double scale = 1.0;
-        for (int i = 0; i < m; ++i) scale = std::max({scale, std::fabs(res_[i]), std::fabs(xb_[i])});
+        // each row against its own magnitude, 1 + |b_i| + sum |a_ij x_j|: a
+        // global max(|b|, |x_B|) let one huge basic slack (a loose capacity
+        // row's 1e6) excuse 3e-6 errors in the unit rows - a big-M column
+        // left basic at 1.5e-9, the objective 1.5e-3 off
+        rmag_.assign(m, 1.0);
+        for (int i = 0; i < m; ++i) rmag_[i] += std::fabs(res_[i]);
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
             const double v = value(j);
             if (v == 0.0) continue;
             const int* ix = M_.col_idx(j);
             const double* a = M_.col_val(j);
-            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) res_[ix[k]] -= a[k] * v;
+            for (int k = 0, nz = M_.col_nnz(j); k < nz; ++k) {
+                const double t = a[k] * v;
+                res_[ix[k]] -= t, rmag_[ix[k]] += std::fabs(t);
+            }
         }
-        double r = 0.0;
-        for (int i = 0; i < m; ++i) r = std::max(r, std::fabs(res_[i]));
-        const bool ok = r <= opt.residual_tol * scale;
+        bool ok = true;
+        for (int i = 0; i < m && ok; ++i) ok = std::fabs(res_[i]) <= opt.residual_tol * rmag_[i];
         ++(ok ? stats_.residual_checks : stats_.residual_refactors);
         if (ok) verified_ = key;
         return ok;
@@ -1746,7 +1790,7 @@ private:
         }
         return true;
     }
-    std::vector<double> res_;
+    std::vector<double> res_, rmag_;
 
     void compute_d_work() {
         for (int j : work_)
@@ -1840,6 +1884,8 @@ private:
             if (d >= 0.0) return false;
         } else if (s == AT_UB) {
             if (d <= 0.0) return false;
+        } else if (s == FREE) {
+            return std::fabs(d) > dtol(j);
         } else {
             return false;   // basic or removed
         }
@@ -2174,7 +2220,7 @@ private:
                 next_valid_ = true;
                 cand_valid_ = false;   // every working column was re-priced
             }
-            stable = std::fabs(arq_row - arq) <= 1e-9 * (1.0 + std::fabs(arq));
+            stable = pivots_agree(arq_row, arq);
             for (int k : rnz_) y_[k] += td * rho_[k];
             // exact: a stale (only growing) |y|_inf loosens the tolerance
             // and stops solves early (on rm_M8N40_1 the CG went 137 -> 542
@@ -2190,7 +2236,10 @@ private:
             if (!(++fac_version_, fac_->update(r, alpha_.data()))) stable = false;
         }
         head_[r] = q, pos_[q] = r, st_[q] = BASIC, xb_[r] = xq, d_[q] = 0.0;
-        if (!stable) ++stats_.stability_refactors;
+        if (!stable) {
+            ++stats_.stability_refactors;
+            if (opt.raise_pivot_threshold && since_refactor_ < 10 && fac_->raise_pivot_threshold()) ++stats_.threshold_raises;
+        }
         const int interval = refactor_interval();
         if (!stable || ++since_refactor_ >= interval) {
             next_valid_ = false;   // the reduced costs are recomputed
@@ -2226,7 +2275,7 @@ private:
         for (int j : work_) {
             if (st_[j] == DEAD) { in_work_[j] = 0; continue; }
             if (j >= m && st_[j] != BASIC && !eligible(j))
-                cand.push_back({st_[j] == AT_LB ? d_[j] : -d_[j], j});
+                cand.push_back({st_[j] == AT_LB ? d_[j] : st_[j] == AT_UB ? -d_[j] : 0.0, j});
             work_[w++] = j;
         }
         work_.resize(w);
@@ -2414,7 +2463,7 @@ private:
                     const char s = st_[jj];
                     if (s == BASIC || s == DEAD || lbw(jj) == ubw(jj)) continue;
                     const double d = -M_.dot(y1.data(), jj);
-                    if ((s == AT_LB && d < -1e-12) || (s == AT_UB && d > 1e-12)) {
+                    if ((s == AT_LB && d < -1e-12) || (s == AT_UB && d > 1e-12) || (s == FREE && std::fabs(d) > 1e-12)) {
                         const double sc = d * d / w_[jj];
                         if (sc > best) best = sc, q = jj, dq = d;
                     }
@@ -2594,7 +2643,7 @@ private:
                 const char sj = st_[j];
                 if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
                 const double dj = d_[j];
-                const bool bad = (sj == AT_LB && dj < -dtol(j)) || (sj == AT_UB && dj > dtol(j));
+                const bool bad = (sj == AT_LB && dj < -dtol(j)) || (sj == AT_UB && dj > dtol(j)) || (sj == FREE && std::fabs(dj) > dtol(j));
                 if (!bad) continue;
                 // a boxed column goes to its other bound, as HiGHS's
                 // correctDual flips it, keeping its perturbation (a shift
@@ -2617,7 +2666,7 @@ private:
         // was mixed: binkar10_1 +19 % nodes, mc11 -13 %, timtab1 -46 %)
         for (int j = M_.rows(); j < n; ++j) {   // structurals (slacks have no cost)
             const char sj = st_[j];
-            if (sj == BASIC || sj == DEAD || lbw(j) == ubw(j)) continue;
+            if (sj == BASIC || sj == DEAD || sj == FREE || lbw(j) == ubw(j)) continue;
             h ^= h << 13, h ^= h >> 7, h ^= h << 17;
             const double r = rlo + (double)(h >> 11) * (1.0 / 9007199254740992.0);
             const double c = M_.obj(j), dl = base * (1.0 + std::fabs(c)) * r;
@@ -3252,7 +3301,9 @@ private:
                         ar[j] = a;
                         oz[cnt++] = j;
                         const double as = sg * a, fa = std::fabs(a);
-                        const bool lo = sj == AT_LB, ok = (fa >= pv) & !fxc[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        // (a free column: as at its lower bound for a < 0, its upper for a > 0)
+                        const bool fr = sj == FREE, lo = (sj == AT_LB) | (fr & (as < 0));
+                        const bool ok = (fa >= pv) & !fxc[j] & ((lo & (as < 0)) | (((sj == AT_UB) | fr) & (as > 0)));
                         const double dd = lo ? dv[j] : -dv[j];
                         oj[K] = j, od[K] = dd, oa[K] = fa, ot[K] = dd > 0.0 ? dd : 0.0;
                         K += ok;
@@ -3317,7 +3368,8 @@ private:
                         const int j = zj[t];
                         const double a = ar[j], as = sgn * a, fa = std::fabs(a);
                         const char sj = st[j];
-                        const bool lo = sj == AT_LB, ok = (fa >= piv) & !fx[j] & ((lo & (as < 0)) | ((sj == AT_UB) & (as > 0)));
+                        const bool fr = sj == FREE, lo = (sj == AT_LB) | (fr & (as < 0));
+                        const bool ok = (fa >= piv) & !fx[j] & ((lo & (as < 0)) | (((sj == AT_UB) | fr) & (as > 0)));
                         oj[kb + k] = j, od[kb + k] = lo ? dv[j] : -dv[j], oa[kb + k] = fa;
                         k += ok;
                     }
@@ -3483,7 +3535,7 @@ private:
             FEDLP_LAP(t_dratio);
             ftran_alpha(q);
             const double arq = alpha_[r];
-            const bool stable = std::fabs(arow[q] - arq) <= 1e-9 * (1.0 + std::fabs(arq));
+            const bool stable = pivots_agree(arow[q], arq);
             if (std::fabs(arq) < piv) {
                 for (int j : nzj) inz[j] = 0;
                 // The row's entry passed the pivot tolerance but the column
@@ -3663,7 +3715,10 @@ private:
             const bool lu = fac_->name()[0] == 'l';
             int interval = lu ? opt.dual_refactor_interval : refactor_interval();
             if (lu && opt.dual_refactor_by_size) interval = std::max(interval, std::min(100 + M_.rows() / 100, 1000));
-            if (!stable || !ok) ++stats_.stability_refactors;
+            if (!stable || !ok) {
+                ++stats_.stability_refactors;
+                if (opt.raise_pivot_threshold && since_refactor_ < 10 && fac_->raise_pivot_threshold()) ++stats_.threshold_raises;
+            }
             bool due;
             ++since_refactor_;
             if (lu && opt.dual_refactor_adaptive && fac_->factor_cost() > 0) {
@@ -3711,6 +3766,66 @@ private:
         return true;
     }
 
+    // The dual phase 1 (artificial bounds): every column boxed - boxed and
+    // fixed ones at [0, 0], lower-bounded [0, 1], upper-bounded [-1, 0],
+    // free [-1000, 1000] - and b = 0, so the box problem is feasible (x = 0),
+    // its start dual feasible by flips, and its optimum minimises the dual
+    // infeasibility of the true problem. The dual simplex solves it; with
+    // the true bounds back, every nonbasic column goes to the bound its
+    // reduced cost asks for. True when the basis is then dual feasible.
+    bool run_dual_phase1() {
+        const int n = M_.cols(), m = M_.rows();
+        std::vector<double> lb0(n), ub0(n);
+        for (int j = 0; j < n; ++j) lb0[j] = M_.lb(j), ub0[j] = M_.ub(j);
+        std::vector<double> rhs(m, 0.0);
+        M_.swap_rhs(rhs);
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD) continue;
+            const bool fl = std::isfinite(lb0[j]), fu = std::isfinite(ub0[j]);
+            const double l = fl && fu ? 0.0 : fl ? 0.0 : fu ? -1.0 : -1000.0;
+            const double u = fl && fu ? 0.0 : fl ? 1.0 : fu ? 0.0 : 1000.0;
+            M_.set_bounds_raw(j, l, u);
+            pl_[j] = pu_[j] = 0.0;
+        }
+        perturbed_ = false;
+        cand_valid_ = false, hyp_valid_ = false;
+        ensure_yd();
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD || st_[j] == BASIC) continue;
+            if (dual_ws()) admit(j);
+            st_[j] = d_[j] < 0.0 ? AT_UB : AT_LB;
+            x_[j] = st_[j] == AT_UB ? M_.ub(j) : M_.lb(j);
+        }
+        compute_xb();
+        all_infeas();
+        ++stats_.dual_phase1s;
+        const long long it0 = stats_.iterations;
+        Status s = Status::Optimal;
+        const double olim = opt.objective_limit;
+        opt.objective_limit = 1e300;   // the box problem's value means nothing to the caller
+        if (infeasibility() > opt.primal_tol) s = dual_phase();
+        opt.objective_limit = olim;
+        stats_.dual_phase1_pivots += stats_.iterations - it0;
+        M_.swap_rhs(rhs);
+        for (int j = 0; j < n; ++j) M_.set_bounds_raw(j, lb0[j], ub0[j]);
+        for (int j = 0; j < n; ++j) pl_[j] = pu_[j] = 0.0;
+        perturbed_ = false;
+        cand_valid_ = false, hyp_valid_ = false;
+        verified_ = {-1, -1, -1, -1};   // confirmed on b = 0: not this problem's
+        if (!basis_valid_) return false;
+        ensure_yd();
+        for (int j = 0; j < n; ++j) {
+            if (st_[j] == DEAD || st_[j] == BASIC) continue;
+            const bool fl = std::isfinite(M_.lb(j)), fu = std::isfinite(M_.ub(j));
+            (void)fl, (void)fu;
+            const char want = status_for(j, d_[j] < 0.0 ? AT_UB : AT_LB);
+            st_[j] = want, x_[j] = rest_value(j, want);
+        }
+        compute_xb();
+        all_infeas();
+        return dual_feasible();
+    }
+
     bool dual_feasible() const {
         for (int j = 0, n = M_.cols(); j < n; ++j)
             if (eligible(j)) return false;
@@ -3731,10 +3846,44 @@ private:
         // (lpfirst's flip-start dual). A primal-feasible start with a few
         // dual infeasibilities is a primal phase 2's: flipping it handed
         // TI_N50_M2_R0's node LPs to long dual phases.
+        // a cold start: the dual simplex, through its phase 1 when the flips
+        // leave dual infeasibilities (free columns aside: the crash's
+        // basis-less free column has no artificial-bound answer here)
+        bool cold_dual = false;
+        if (crashed_here && opt.dual && opt.dual_phase1 && !dual_ws()) {
+            ensure_yd();
+            bool df = dual_feasible() || flip_to_dual_feasible();
+            if (!df) df = run_dual_phase1();
+            // dual infeasibilities the phase 1 left (its cost perturbation
+            // removed: pilot one column at 1.6e-7, pilot87 194): the dual on
+            // shifted costs (mode 2), the primal cleans up after (HiGHS's
+            // correctDualInfeasibilities shifts them too)
+            bool shift_left = false;
+            if (!df && opt.dual_perturb) {
+                long long k = 0;
+                for (int j = 0, n = M_.cols(); j < n; ++j) k += eligible(j);
+                if (k <= opt.dual_shift_start * M_.rows()) df = shift_left = true, ++stats_.dual_shift_starts;
+            }
+            if (df) {
+                cold_dual = true;
+                if (infeasibility() > opt.primal_tol || shift_left) {
+                    const int keep = opt.dual_perturb_mode;
+                    if (shift_left) opt.dual_perturb_mode = 2;
+                    Status s = dual_phase();
+                    opt.dual_perturb_mode = keep;
+                    dual_done = s == Status::Optimal && !shift_left;
+                    if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
+                    if (s == Status::Infeasible && certified_infeasible()) return s;
+                    if (!basis_valid_) return Status::Numerical;
+                } else {
+                    dual_done = true;
+                }
+            }
+        }
         bool infeasible_start = infeasibility() > opt.primal_tol;
         const bool try_flip = opt.dual_flip && M_.rows() >= opt.flip_min_rows() &&
                               (infeasible_start || M_.rows() >= 3000 || opt.force_flip_start);
-        if (opt.dual && (try_flip || infeasible_start)) {
+        if (!cold_dual && opt.dual && (try_flip || infeasible_start)) {
             if (opt.force_flip_start && !infeasible_start) {   // flip, then the dual on what it leaves
                 ensure_yd();
                 if (!dual_feasible()) flip_to_dual_feasible();
