@@ -53,7 +53,7 @@ namespace fedmip {
 // SearchOptions' fields, for option dictionaries: X(type, name)
 #define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
     X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
-    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(bool, sb_dual_weights) X(int, sb_highs_reliability) X(bool, branch_hybrid)                              \
+    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(int, sb_highs_reliability) X(bool, branch_hybrid)                              \
     X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(double, obj_step) X(bool, heuristics)      \
     X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
     X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
@@ -77,7 +77,8 @@ struct SearchOptions {
     bool sb_highs = false;             // HiGHS's reliability branching (budget, sliding reliability, every candidate)
     int sb_highs_reliability = 8;      // its observations a direction (mip_pscost_minreliable)
     bool branch_hybrid = false;        // HiGHS's hybrid branching score (Pseudocosts::hybrid_score)
-    bool sb_dual_weights = false;      // exact DSE weights at the parent before strong branching (LpRelaxation::ensure_dual_weights)
+    bool sb_dual_weights = false;
+    bool sb_child_domain = true;       // strong-branching children propagated and orbital-fixed (HiGHS strongBranch)      // exact DSE weights at the parent before strong branching (LpRelaxation::ensure_dual_weights)
     long long node_limit = 1000000000LL;
     double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
@@ -192,6 +193,7 @@ struct SearchStats {
     long long time_branches = 0;
     long long tree_cut_period = 0;   // the adaptive separation period at the end
     long long tree_cuts = 0, tree_cut_calls = 0;   // rows added in the tree, separation calls
+    long long sb_orbital_children = 0, sb_orbital_fixed = 0, sb_children_empty = 0;   // sb_child_domain
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
     double strong_seconds = 0.0;
@@ -587,6 +589,7 @@ private:
         }
         prop_holds_node_ = false;
         sym_seg_ = nullptr;
+        node_orbits_ = StabilizerOrbits{};
         for (; k < chain.size(); ++k) {
             const size_t lev = prop_.level();
             if (!apply(chain[k]->changes, 10)) {
@@ -611,6 +614,60 @@ private:
     // order), repeated while propagation adds fixings. The fixings form a
     // segment the node's children inherit (sym_seg_; derived: conflict
     // analysis leaves them out). false: the node is empty.
+    StabilizerOrbits node_orbits_;   // the active node's stabilizer orbits (symmetry_fixing)
+    // A strong-branching child's domain, as HiGHS's strongBranch: the
+    // branching propagated from the node's domain, then orbital fixing over
+    // the node's orbits where the branching keeps them valid (a binary
+    // branched down, or a column no permutation moves:
+    // orbitsValidInChildNode). inde_k18: HiGHS gets 3.3x fewer nodes from
+    // its symmetry handling, ours ~nothing - our children were scored on
+    // the single bound change alone.
+    bool sb_child_domain(int j, bool up, double cl, double cu, std::vector<std::tuple<int, double, double>>& extra) {
+        if (!prop_holds_node_) return true;
+        const size_t lev = prop_.level();
+        double lo = up ? cl : -INFINITY, hi = up ? INFINITY : cu;
+        bool ok = prop_.change(&j, &lo, &hi, 1, 10);
+        bool sym_fixed = false;   // orbital fixings are no implication of the bounds: no conflict from them
+        if (ok && sym_ && opt_.symmetry && !node_orbits_.orbitCols.empty()) {
+            const Symmetries& S = *sym_;
+            const bool moved = !S.columnPosition.empty() && S.columnPosition[j] >= 0;
+            const bool binary = P_.integer[j] && root_lb_[j] == 0.0 && root_ub_[j] == 1.0;
+            if (!moved || (binary && !up)) {
+                std::vector<std::pair<int, double>> fix;
+                for (int round = 0; round < 10 && ok; ++round) {
+                    fix.clear();
+                    const double* l = prop_.lb().data();
+                    const double* u = prop_.ub().data();
+                    if (!orbital_fixing(node_orbits_, l, u, fix)) {
+                        ok = false;
+                        break;
+                    }
+                    std::vector<BoundChange> ch;
+                    for (auto [c, v] : fix)
+                        if (l[c] != u[c]) ch.push_back(v >= 0.5 ? BoundChange{c, true, 1.0, true} : BoundChange{c, false, 0.0, true});
+                    if (ch.empty()) break;
+                    ++stats_.sb_orbital_children, stats_.sb_orbital_fixed += (long long)ch.size();
+                    sym_fixed = true;
+                    ok = apply(ch, 10);
+                }
+            }
+        }
+        if (ok) {
+            for (int c : prop_.changed_since(lev))
+                if (c != j) extra.emplace_back(c, prop_.lb()[c], prop_.ub()[c]);
+        } else {
+            ++stats_.sb_children_empty;
+            // (HiGHS: conflict analysis on an empty strong-branching child;
+            // brazil3 went false 'infeasible' with it after orbital fixing)
+            if (!sym_fixed) analyze_failure();
+        }
+        prop_.undo(lev);
+        return ok;
+    }
+    const ChildDomain sb_child_domain_fn_ = [this](int j, bool up, double cl, double cu,
+                                                   std::vector<std::tuple<int, double, double>>& extra) {
+        return sb_child_domain(j, up, cl, cu, extra);
+    };
     bool symmetry_fixing(const Node& node, const std::vector<SegPtr>& chain) {
         Timer t_sym(*this, "symmetry_fixing");
         const Symmetries& S = *sym_;
@@ -619,7 +676,7 @@ private:
         for (const SegPtr& sg : chain)
             if (sg->branch)
                 for (const BoundChange& b : sg->changes) brcols.push_back(b.j), brup.push_back(b.up);
-        if (brcols.empty()) return true;
+        // (no branching: the whole group's orbits, HiGHS's globalOrbits)
         for (size_t t = 0; t < brcols.size(); ++t) {
             const int c = brcols[t];
             if (S.columnPosition.empty() || S.columnPosition[c] < 0) continue;
@@ -640,6 +697,7 @@ private:
         }
         StabilizerOrbits so;
         if (S.numPerms > 0) so = stabilizer_orbits(S, stabilized, P_, root_lb_.data(), root_ub_.data());
+        node_orbits_ = so;   // the strong-branching children's (sb_child_domain)
         const size_t lev = prop_.level();
         std::vector<BoundChange> all;
         std::vector<std::pair<int, double>> fix;
@@ -1567,11 +1625,11 @@ private:
                 Timer t(*this, "branching");
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), minrel > 0 ? 1 << 30 : 0,
                                     opt_.node_cold_cap > 0 ? opt_.node_cold_cap : 0, deadline_, 1 << 30,
-                                    std::max(0LL, sbmax - sb_used));
+                                    std::max(0LL, sbmax - sb_used), opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr);
             } else {
                 Timer t(*this, "branching");
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
-                                    opt_.strong_iteration_limit, deadline_);
+                                    opt_.strong_iteration_limit, deadline_, 4, -1, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr);
             }
             stats_.strong_iterations += lp().iterations() - it0;
             stats_.strong_seconds += lp().seconds() - t0;
@@ -1592,6 +1650,12 @@ private:
                 seg->parent = parent_seg;
                 seg->changes.push_back(dec.fix_down ? BoundChange{j, true, std::ceil(v)}
                                                     : BoundChange{j, false, std::floor(v)});
+                // a branching for symmetry handling (HiGHS branches to the
+                // other side): the empty child may owe its emptiness to
+                // orbital fixing, so the bound is no implication of the
+                // node's domain and an up side must be stabilized
+                // (brazil3 went false 'infeasible' without)
+                seg->branch = true;
                 nxt = std::make_unique<Node>(Node{obj, node.depth, seq++, seg, nullptr, -1, false, 0.0, lp_obj});
                 continue;
             }

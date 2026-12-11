@@ -15,6 +15,8 @@
 // stopped there (LP_CUTOFF) is empty too, its gain at least cutoff - obj.
 #pragma once
 
+#include <functional>
+#include <tuple>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -118,13 +120,18 @@ struct BranchDecision {
     bool fix_up = false;
 };
 
+// A strong-branching child's domain: given the branching (column, up, its
+// new bounds), the other columns whose bounds change (column, lb, ub), or
+// false when the child is empty
+using ChildDomain = std::function<bool(int j, bool up, double cl, double cu, std::vector<std::tuple<int, double, double>>& extra)>;
+
 // cands: the fractional integer columns; lb, ub: the node's domain (also
 // the LP's bounds, which come back as they were, as does the basis)
 inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std::vector<double>& x,
                                     const std::vector<int>& cands, const std::vector<double>& lb,
                                     const std::vector<double>& ub, double obj, double cutoff, int max_strong,
                                     long long iteration_limit, const Budget& deadline, int lookahead = 4,
-                                    long long pivot_budget = -1) {
+                                    long long pivot_budget = -1, const ChildDomain* child_domain = nullptr) {
     const int nc = (int)cands.size();
     std::vector<double> f(nc), score(nc);
     for (int k = 0; k < nc; ++k) {
@@ -160,6 +167,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     int best_k = order[0], no_better = 0;
     double best_s = -1.0;
     const long long it_start = lp.iterations();
+    std::vector<std::tuple<int, double, double>> extra;
     for (int k : to_test) {
         // HiGHS: strong branching goes on while its pivot budget lasts
         if (pivot_budget >= 0 && lp.iterations() - it_start > pivot_budget && best_s >= 0.0) break;
@@ -177,6 +185,15 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 gains[up] = INFINITY, exact[up] = true;
                 continue;
             }
+            // the child's domain (HiGHS's strongBranch: the bound change
+            // propagated, then orbital fixing): its other bound changes go on
+            // the LP too; an empty one is an infeasible child
+            extra.clear();
+            if (child_domain && *child_domain && !(*child_domain)(j, up == 1, cl, cu, extra)) {
+                gains[up] = INFINITY, exact[up] = true;
+                continue;
+            }
+            for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
             lp.set_bound(j, cl, cu);
             const int st = lp.solve(iteration_limit, deadline);
             if (st == LP_INFEASIBLE) {
@@ -190,6 +207,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 gains[up] = std::isfinite(o) ? std::max(o - obj, 0.0) : 0.0, exact[up] = false;
             }
             lp.set_bound(j, lb[j], ub[j]);
+            for (const auto& [c, l, u] : extra) lp.set_bound(c, lb[c], ub[c]);
             lp.set_state(basis);
         }
         const double fj = v - std::floor(v);

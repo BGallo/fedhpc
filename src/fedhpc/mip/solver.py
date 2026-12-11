@@ -76,6 +76,7 @@ class MipOptions:
     sb_highs_reliability: int = 8
     branch_hybrid: bool = True          # HiGHS's hybrid branching score (pseudocost, conflict, cutoff, inference; degeneracy-weighted; mb6 gap 0.110 vs 0.117)
     sb_dual_weights: bool = False       # exact DSE weights at the parent before strong branching: children skip their O(m^2) init
+    sb_child_domain: bool = True          # strong-branching children propagated and orbital-fixed (HiGHS's strongBranch)
     sub_mip_cuts: bool = False          # RENS/RINS sub-MIPs include the LP's cut rows (HiGHS: heurlp.getLp())
     restart_cuts_lp: bool = False       # a restart's kept root cuts (any model) enter its root LP as removable cut rows, not model rows (HiGHS)
     pool_aging: bool = True              # learned propagator rows (dual proofs, conflicts) age out as in HiGHS's cut/conflict pools
