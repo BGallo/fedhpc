@@ -228,9 +228,9 @@ public:
             push_stats_ = ps;
             const bool tr = std::getenv("FEDLP_XO_TRACE") != nullptr;
             if (tr)
-                std::fprintf(stderr, "XO push ok %d basic_z %lld dual pushes %lld pivots %lld superbasic %lld primal pushes %lld pivots %lld refactors %lld %.2fs\n",
+                std::fprintf(stderr, "XO push ok %d basic_z %lld dual pushes %lld pivots %lld superbasic %lld primal pushes %lld pivots %lld refactors %lld repairs %lld %.2fs\n",
                              (int)ps.ok, ps.basic_nonzero_z, ps.dual_pushes, ps.dual_pivots, ps.superbasic, ps.primal_pushes,
-                             ps.primal_pivots, ps.refactors, ps.seconds);
+                             ps.primal_pivots, ps.refactors, ps.repairs, ps.seconds);
             if (ps.ok) {
                 crossover_fixed_ = 0, crossover_skipped_ = false;
                 const double left = time_limit - std::chrono::duration<double>(Clock::now() - t0).count();
