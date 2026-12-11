@@ -247,7 +247,7 @@ PYBIND11_MODULE(_fedlp, mod) {
             d["status"] = r.status, d["iterations"] = r.iterations, d["seconds"] = r.seconds;
             d["analyse_seconds"] = r.analyse_seconds, d["profile"] = r.profile, d["flops"] = r.flops;
             d["dense_rows"] = r.dense_rows, d["primal_obj"] = r.primal_obj, d["dual_obj"] = r.dual_obj;
-            d["supernodal"] = r.supernodal;
+            d["supernodal"] = r.supernodal, d["correctors"] = r.correctors;
             d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
             d["crossover_fixed"] = S.crossover_fixed_;
             d["crossover_skipped"] = S.crossover_skipped_;
