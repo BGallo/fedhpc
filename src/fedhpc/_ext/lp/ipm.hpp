@@ -559,6 +559,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 // basic one cannot pass the test by a factor 2 unless it does
                 if (wj * 1e6 < wbmin) break;
                 if (++tried > max_tried) break;
+                if ((tried & 63) == 0 && secs() > o.time_limit) break;
                 kb_lu.ftran(M, j, kb_alpha.data());
                 int pb = -1;
                 double best = 4.0;   // (squared ratio test against 2)
@@ -658,6 +659,9 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         const int maxit = kp_mode == 0 ? 500 : 2000;
         int it = 0;
         for (; it < maxit; ++it) {
+            // past the limit the outer loop stops at its next check (one CG
+            // solve took graph40-40 past 300 s by 380 s)
+            if ((it & 15) == 15 && secs() > o.time_limit) break;
             kkt_matvec(k_p, k_q);
             double pq = 0.0;
             for (int i = 0; i < m; ++i) pq += k_p[i] * k_q[i];
