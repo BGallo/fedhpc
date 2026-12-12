@@ -1710,6 +1710,13 @@ private:
             ++stats_.strong_branches;
             const int j = dec.var;
             const double v = dec.value;
+            {
+                static const bool btrace = std::getenv("FEDMIP_BRANCH_TRACE") != nullptr;
+                if (btrace)
+                    std::fprintf(stderr, "BTRACE node %lld depth %d col %d val %.4f nodelb %.4f lpobj %.4f down %.4f up %.4f nfrac %d fix %d%d\n",
+                                 nodes, node.depth, j, v, node.bound, lp_obj, dec.down_bound, dec.up_bound, (int)frac.size(),
+                                 (int)dec.fix_down, (int)dec.fix_up);
+            }
             if (dbg_here && (dec.fix_down || dec.fix_up)) {
                 const bool lost = (dec.fix_down && dec.fix_up) || (dec.fix_down && dbg_x[j] < std::ceil(v) - 1e-6) ||
                                   (dec.fix_up && dbg_x[j] > std::floor(v) + 1e-6);
