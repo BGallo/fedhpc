@@ -150,6 +150,15 @@ FEDMIP_OPTION(BOTH, double, strong_budget_ratio, 0.5)
 FEDMIP_OPTION(BOTH, long long, strong_budget_start, 20000)
 // relative to the incumbent gap
 FEDMIP_OPTION(BOTH, double, plunge_gap, 0.02)
+// 1: plunge while the child is within plunge_quot of the gap between the
+// global lower bound and the cutoff (SCIP's maxplungequot); plunge_gap's rule
+// before an incumbent. 0: within plunge_gap x max(1, |incumbent|) of the best
+// queued bound - an absolute scale that exceeded the whole root gap on inde,
+// mc11, kasai, neos-911970 and n2seq36q (the search never left a plunge)
+FEDMIP_OPTION(BOTH, int, plunge_rule, 0)
+FEDMIP_OPTION(BOTH, double, plunge_quot, 0.25)
+// a plunge ends after this many nodes (HiGHS: 100); 0: no limit
+FEDMIP_OPTION(BOTH, long long, plunge_max_nodes, 0)
 FEDMIP_OPTION(BOTH, long long, max_stored_bases, 4000)
 // LP: interval row blocks differenced into network rows (reformulate.py)
 FEDMIP_OPTION(SOLVER, bool, network_lp, true)
@@ -386,6 +395,10 @@ FEDMIP_OPTION(SOLVER, double, cut_max_parallelism, 0.1)
 FEDMIP_OPTION(SOLVER, int, root_cut_score_mode, 0)
 // root cut rows basic this many rounds leave the LP (HiGHS's mip_lp_age_limit); 0: never
 FEDMIP_OPTION(SOLVER, int, root_cut_age_limit, 10)
+// root cut rows that left the LP (aged, or slack at the root's end) go to
+// the tree's stash of aged rows, offered again where violated (HiGHS: they
+// stay in its cut pool; ours were dropped - 3 k of mc11's)
+FEDMIP_OPTION(SOLVER, bool, root_cuts_to_tree, false)
 // reduced-cost fixing between root cut rounds, LP re-solved (HiGHS)
 FEDMIP_OPTION(SOLVER, bool, root_cut_rc_fixing, true)
 // the cut loop's reduced-cost fixings count toward a restart (w2 neutral: off)

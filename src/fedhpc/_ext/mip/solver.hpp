@@ -502,6 +502,9 @@ private:
     int path_start_row_ = 0;   // path_rotate: where the next root round's path separation starts   // the restart's parent LP point: original space, presolved
     long long rins_work_ = 0;        // RINS sub-MIPs' work so far
     CutPool pool_;                 // the root's and the tree's: a cut is added once
+    // the root's cut rows that left its LP (aged out, or slack at its end),
+    // for the tree's stash (root_cuts_to_tree); over the current model only
+    std::vector<LpRow> root_left_;
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
     TreeSearch* tree_ = nullptr;   // while the tree search runs: it owns the incumbent
@@ -847,6 +850,7 @@ private:
     }
 
     SolveResult do_restart(double root_obj) {
+        root_left_.clear();   // (the old model's columns)
         MipModel Q = P_;
         Q.lb = root_lb_, Q.ub = root_ub_;
         int tail = cut_tail_;
@@ -1634,6 +1638,7 @@ private:
         std::vector<double> y;
         std::vector<int> age;   // LP cut rows' ages (cut_age_limit)
         std::vector<Cut> aged;
+        root_left_.clear();
         long long age_epochs = 0;
         for (int rnd = 0; rnd < (int)(ext * max_rounds) - rounds_used; ++rnd) {
             root_rounds_done_ = rnd + 1 + rounds_used;
@@ -1901,10 +1906,14 @@ private:
         if (lp.cut_count() > 0) {
             std::vector<int> slack = lp.slack_cut_rows();
             if (!slack.empty()) {
+                if (o.root_cuts_to_tree)
+                    for (int r : slack) root_left_.push_back(lp.cut_row(r));
                 lp.remove_rows(slack);
                 lp.solve(0, deadline_);
             }
         }
+        if (o.root_cuts_to_tree)
+            for (Cut& c : aged) root_left_.push_back({std::move(c.cols), std::move(c.coef), c.rhs, INFINITY, c.rank});
         return best;
     }
 
@@ -2328,6 +2337,7 @@ private:
         }
         TreeSearch tree(Pb.n ? Pb : P_, *prop_, lp_, search_options());
         tree.set_root_domain(root_lb_, root_ub_);
+        if (!root_left_.empty()) tree.seed_stash(std::move(root_left_)), root_left_.clear();
         if (have_inc_) tree.set_incumbent(inc_, inc_obj_);
         else if (std::isfinite(inc_obj_)) tree.set_cutoff(inc_obj_);
         if (opt_.time_branching) {

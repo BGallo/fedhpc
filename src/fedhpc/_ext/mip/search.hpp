@@ -456,6 +456,16 @@ private:
         stash_.pop_back(), stash_ids_.pop_back();
         return r;
     }
+public:
+    // the root's cut rows that left its LP (aged out or slack at its end):
+    // offered again where violated, as the tree's own aged rows are (HiGHS
+    // keeps them in its cut pool); ids below 0, apart from the LP's
+    void seed_stash(std::vector<LpRow>&& rows) {
+        long long id = -1 - (long long)stash_.size();
+        for (LpRow& r : rows) stash_push(std::move(r), id--);
+        stash_trim(20000);
+    }
+private:
     void stash_trim(size_t cap) {
         if (stash_.size() <= cap) return;
         const size_t drop = stash_.size() - cap;
@@ -552,6 +562,21 @@ private:
     double gap_tol() const { return rules().gap_tol(inc_obj_); }
     bool gap_closed(double bound) const { return rules().gap_closed(inc_obj_, bound); }
     double cutoff() const { return rules().cutoff(inc_obj_); }
+    // into the preferred child of a node with LP bound obj (the plunge_rule
+    // option; heap_ is the open list, best bound first)
+    long long plunge_len_ = 0;   // nodes since the last one from the queue
+    const std::vector<Node>* heap_ = nullptr;   // search()'s open list
+    bool plunge_ok(double obj) const {
+        if (opt_.plunge_max_nodes > 0 && plunge_len_ >= opt_.plunge_max_nodes) return false;
+        const double others = heap_->empty() ? INFINITY : heap_->front().bound;
+        if (obj <= others) return true;
+        if (opt_.plunge_rule == 1 && std::isfinite(inc_obj_)) {
+            const double co = cutoff();
+            return obj <= others + opt_.plunge_quot * std::max(0.0, co - others);
+        }
+        const double gap_ref = std::max(1.0, std::isfinite(inc_obj_) ? std::fabs(inc_obj_) : std::fabs(obj));
+        return obj <= others + opt_.plunge_gap * gap_ref;
+    }
     long long total_iterations() const { return opt_.iterations0 + lp_iterations(); }
 
     void poll() {
@@ -1182,6 +1207,7 @@ private:
 
     SearchResult search(double root_obj) {
         std::vector<Node> heap;
+        heap_ = &heap;
         Later later;
         auto push = [&](Node&& nd) {
             heap.push_back(std::move(nd));
@@ -1258,7 +1284,9 @@ private:
             if (nxt) {
                 node = std::move(*nxt), warm = true;
                 nxt.reset();
+                ++plunge_len_;
             } else {
+                plunge_len_ = 0;
                 std::pop_heap(heap.begin(), heap.end(), later);
                 node = std::move(heap.back());
                 heap.pop_back();
@@ -1666,9 +1694,7 @@ private:
                 Node& first = left_first ? kids[0] : kids[1];
                 Node& second = left_first ? kids[1] : kids[0];
                 push(std::move(second));
-                const double gap_ref = std::max(1.0, std::isfinite(inc_obj_) ? std::fabs(inc_obj_) : std::fabs(obj));
-                const double others = heap.empty() ? INFINITY : heap.front().bound;
-                if (obj <= others + opt_.plunge_gap * gap_ref) nxt = std::make_unique<Node>(std::move(first));
+                if (plunge_ok(obj)) nxt = std::make_unique<Node>(std::move(first));
                 else push(std::move(first));
                 stats_.nodes = nodes;
                 continue;
@@ -1778,9 +1804,7 @@ private:
             Node& second = fj >= 0.5 ? down : upn;
             push(std::move(second));
             // plunge while the child is close to the best bound
-            const double gap_ref = std::max(1.0, std::isfinite(inc_obj_) ? std::fabs(inc_obj_) : std::fabs(obj));
-            const double others = heap.empty() ? INFINITY : heap.front().bound;
-            if (obj <= others + opt_.plunge_gap * gap_ref) nxt = std::make_unique<Node>(std::move(first));
+            if (plunge_ok(obj)) nxt = std::make_unique<Node>(std::move(first));
             else push(std::move(first));
             stats_.nodes = nodes;
             log_progress(nodes, heap.size() + (nxt ? 1 : 0), best_bound);
