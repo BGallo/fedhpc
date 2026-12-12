@@ -181,6 +181,7 @@ struct Options {
     // x1.008, refactorisations x1.003; greenbea 72 -> 41, pilot87 543 -> 903)
     bool raise_pivot_threshold = false;
     int ipm_start = 1;        // IpmOptions::start (1 Mehrotra's)
+    int ipm_slacks = 0;       // IpmOptions::slacks (1: bound slacks their own variables)
     int ipm_correctors = 2;   // IpmOptions::correctors (Gondzio's)
     int ipm_chol = 0;   // the barrier's normal-equations factor: IpmOptions::chol (0 auto, 1 profile, 2 supernodal)
     double perturb = 5e-7;       // relative size of anti-degeneracy perturbation

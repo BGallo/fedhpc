@@ -46,6 +46,13 @@ struct IpmOptions {
     // z = 1 + max(0, +-c); 1 Mehrotra's (1992): least-squares x and y, then
     // shifts making every slack and dual positive and their products balanced
     int start = 1;
+    // bound slacks: 0 tied to x (x - l, u - x), 1 their own variables with
+    // the residuals l - x + xl, u - x - xu in the Newton system (ipx's
+    // form): the start keeps the least-squares x instead of clipping it
+    // into its box (s100: every [0,1] column at 0.5, rows of 1e5 entries
+    // 3e8 off, one-sided logicals 1 from a bound that had to move 8e4: the
+    // primal step stayed at 1e-5 and the dual ran away)
+    int slacks = 0;
     // Gondzio's (1996) multiple centrality correctors per iteration (0: none)
     int correctors = 2;
     // regularisation of A D A' per iteration, relative to its largest
@@ -430,7 +437,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // iterations). Always on it costs 8 of 89 Netlib LPs
     double rel_tiny = 0.0;
     int collapsed = 0;
-    auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny) {
+    std::vector<double> rowreg;
+    // row_rel: reg relative to each row's own diagonal, not the largest
+    // (the start's least squares on s100: dense rows put the largest
+    // diagonal at 1e14 and 1e-8 of it on a singleton row's 1 turned its
+    // logical's 8.1e4 into 0.85; the dual then ran away)
+    auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny, bool row_rel = false) {
         cur_dinv = &dinv;
         const std::vector<double>* d = &dinv;
         const std::vector<double>* ed = nullptr;
@@ -457,6 +469,13 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             // once per component), and a replaced tiny pivot zeroes a
             // direction CG then cannot reach
             reg = std::max(reg, 1e-10);
+        }
+        if (row_rel) {
+            rowreg.assign(m, 0.0);
+            for (int k = 0; k < n; ++k)
+                for (int t = cstart[k]; t < cstart[k + 1]; ++t) rowreg[ROW(cpos[t])] += (*d)[k] * cval[t] * cval[t];
+            for (int i = 0; i < m; ++i) rowreg[i] = reg * (1.0 + rowreg[i]) + (ed ? (*ed)[i] : 0.0);
+            ed = &rowreg, reg = 0.0;
         }
         if (use_sn) {
             maxdiag = sn.max_diag(*d);
@@ -514,10 +533,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         v = cg_x;
     };
     // ---- starting point (Mehrotra's: least squares, shifted inside)
-    std::vector<double> x(n, 0.0), y(m, 0.0), zl(n, 0.0), zu(n, 0.0);
+    std::vector<double> x(n, 0.0), y(m, 0.0), zl(n, 0.0), zu(n, 0.0), xl(n, 0.0), xu(n, 0.0);
     if (o.start == 1) {
         std::vector<double> one(n, 1.0), w(b), ac, zt;
-        factorize(one, 1e-8, 1e-14);
+        factorize(one, 1e-8, 1e-14, true);
         SOLVE(w);
         ATy(w, x);                     // min |x| s.t. A x = b
         Ax(c, ac);
@@ -529,7 +548,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         // ones' slacks and every dual shifted (Mehrotra's delta_x, delta_z)
         double minsl = INFINITY, minz = INFINITY;
         for (int k = 0; k < n; ++k) {
-            if (hl[k] && hu[k]) {
+            if (o.slacks) {
+                // every slack its own: x stays, the slacks shift
+                if (hl[k]) minsl = std::min(minsl, x[k] - l[k]);
+                if (hu[k]) minsl = std::min(minsl, u[k] - x[k]);
+                if (hl[k] && hu[k]) zl[k] = std::max(zt[k], 0.0), zu[k] = std::max(-zt[k], 0.0);
+                else if (hl[k]) zl[k] = zt[k];
+                else if (hu[k]) zu[k] = -zt[k];
+            } else if (hl[k] && hu[k]) {
                 const double th = std::min(1.0, 0.5 * (u[k] - l[k]));
                 double v = std::min(std::max(x[k], l[k] + th), u[k] - th);
                 if (!(v > l[k] && v < u[k])) v = 0.5 * (l[k] + u[k]);
@@ -547,11 +573,22 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         const double dp = std::isfinite(minsl) ? std::max(-1.5 * minsl, 0.0) : 0.0;
         const double dd = std::isfinite(minz) ? std::max(-1.5 * minz, 0.0) : 0.0;
-        auto slack_l = [&](int k) { return x[k] - l[k]; };
-        auto slack_u = [&](int k) { return u[k] - x[k]; };
         for (int k = 0; k < n; ++k) {
-            if (hl[k] && !hu[k]) x[k] += dp;
-            if (hu[k] && !hl[k]) x[k] -= dp;
+            xl[k] = hl[k] ? x[k] - l[k] : 0.0, xu[k] = hu[k] ? u[k] - x[k] : 0.0;
+        }
+        auto slack_l = [&](int k) { return xl[k]; };
+        auto slack_u = [&](int k) { return xu[k]; };
+        auto shift_x = [&](int k, double d) {   // tied: the slacks follow x
+            if (o.slacks) {
+                if (hl[k]) xl[k] += d;
+                if (hu[k]) xu[k] += d;
+            } else {
+                if (hl[k] && !hu[k]) x[k] += d, xl[k] += d;
+                if (hu[k] && !hl[k]) x[k] -= d, xu[k] += d;
+            }
+        };
+        for (int k = 0; k < n; ++k) {
+            shift_x(k, dp);
             if (hl[k]) zl[k] += dd;
             if (hu[k]) zu[k] += dd;
         }
@@ -562,19 +599,24 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         const double hp = szz > 0 ? 0.5 * sz / szz : 0.0, hd = ss > 0 ? 0.5 * sz / ss : 0.0;
         for (int k = 0; k < n; ++k) {
-            if (hl[k] && !hu[k]) x[k] += hp;
-            if (hu[k] && !hl[k]) x[k] -= hp;
+            shift_x(k, hp);
             if (hl[k]) zl[k] += hd;
             if (hu[k]) zu[k] += hd;
             // a degenerate start (all products zero): unit duals, slacks off the bounds
             if (hl[k] && !(zl[k] > 0)) zl[k] = 1.0;
             if (hu[k] && !(zu[k] > 0)) zu[k] = 1.0;
-            if (hl[k] && !hu[k] && !(x[k] > l[k])) x[k] = l[k] + 1.0;
-            if (hu[k] && !hl[k] && !(x[k] < u[k])) x[k] = u[k] - 1.0;
+            if (o.slacks) {
+                if (hl[k] && !(xl[k] > 0)) xl[k] = 1.0;
+                if (hu[k] && !(xu[k] > 0)) xu[k] = 1.0;
+            } else {
+                if (hl[k] && !hu[k] && !(x[k] > l[k])) x[k] = l[k] + 1.0;
+                if (hu[k] && !hl[k] && !(x[k] < u[k])) x[k] = u[k] - 1.0;
+                xl[k] = hl[k] ? x[k] - l[k] : 0.0, xu[k] = hu[k] ? u[k] - x[k] : 0.0;
+            }
         }
     } else {
         std::vector<double> one(n, 1.0), w(b), ax;
-        factorize(one, 1e-8, 1e-14);
+        factorize(one, 1e-8, 1e-14, true);
         SOLVE(w);
         ATy(w, x);
         for (int k = 0; k < n; ++k) {
@@ -587,8 +629,11 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             x[k] = v;
             if (hl[k]) zl[k] = 1.0 + std::max(0.0, c[k]);
             if (hu[k]) zu[k] = 1.0 + std::max(0.0, -c[k]);
+            xl[k] = hl[k] ? x[k] - l[k] : 0.0, xu[k] = hu[k] ? u[k] - x[k] : 0.0;
         }
     }
+    // the bounds' residuals l - x + xl, u - x - xu (zero when tied)
+    std::vector<double> rlb(n, 0.0), rub(n, 0.0);
     const double bnorm = [&] { double s = 0; for (double v : b) s = std::max(s, std::fabs(v)); return s; }();
     const double cnorm = [&] { double s = 0; for (double v : c) s = std::max(s, std::fabs(v)); return s; }();
     std::vector<double> rb(m), rc(n), ax, aty, dinv(n), g(n), dx(n), dy(m), dzl(n), dzu(n), rhs(m);
@@ -598,8 +643,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     auto mu_of = [&]() {
         double s = 0.0;
         for (int k = 0; k < n; ++k) {
-            if (hl[k]) s += (x[k] - l[k]) * zl[k];
-            if (hu[k]) s += (u[k] - x[k]) * zu[k];
+            if (hl[k]) s += xl[k] * zl[k];
+            if (hu[k]) s += xu[k] * zu[k];
         }
         return nbnd ? s / nbnd : 0.0;
     };
@@ -610,8 +655,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                          std::vector<double>& DY, std::vector<double>& DZL, std::vector<double>& DZU, bool feas = true) {
         for (int k = 0; k < n; ++k) {
             double gk = feas ? rc[k] : 0.0;
-            if (hl[k]) gk -= rl[k] / (x[k] - l[k]);
-            if (hu[k]) gk += ru[k] / (u[k] - x[k]);
+            if (hl[k]) gk -= (rl[k] + (feas ? zl[k] * rlb[k] : 0.0)) / xl[k];
+            if (hu[k]) gk += (ru[k] - (feas ? zu[k] * rub[k] : 0.0)) / xu[k];
             g[k] = gk;
         }
         // A D^-1 A' dy = rb + A D^-1 g
@@ -649,16 +694,22 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         ATy(DY, t);
         for (int k = 0; k < n; ++k) {
             DX[k] = dinv[k] * (t[k] - g[k]);
-            DZL[k] = hl[k] ? (rl[k] - zl[k] * DX[k]) / (x[k] - l[k]) : 0.0;
-            DZU[k] = hu[k] ? (ru[k] + zu[k] * DX[k]) / (u[k] - x[k]) : 0.0;
+            DZL[k] = hl[k] ? (rl[k] - zl[k] * (DX[k] - (feas ? rlb[k] : 0.0))) / xl[k] : 0.0;
+            DZU[k] = hu[k] ? (ru[k] + zu[k] * (DX[k] - (feas ? rub[k] : 0.0))) / xu[k] : 0.0;
         }
     };
     auto steps = [&](const std::vector<double>& DX, const std::vector<double>& DZL, const std::vector<double>& DZU,
                      double& ap, double& ad) {
         ap = 1.0, ad = 1.0;
         for (int k = 0; k < n; ++k) {
-            if (hl[k] && DX[k] < 0) ap = std::min(ap, -(x[k] - l[k]) / DX[k]);
-            if (hu[k] && DX[k] > 0) ap = std::min(ap, (u[k] - x[k]) / DX[k]);
+            if (hl[k]) {
+                const double d = DX[k] - rlb[k];
+                if (d < 0) ap = std::min(ap, -xl[k] / d);
+            }
+            if (hu[k]) {
+                const double d = rub[k] - DX[k];
+                if (d < 0) ap = std::min(ap, -xu[k] / d);
+            }
             if (hl[k] && DZL[k] < 0) ad = std::min(ad, -zl[k] / DZL[k]);
             if (hu[k] && DZU[k] < 0) ad = std::min(ad, -zu[k] / DZU[k]);
         }
@@ -672,7 +723,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // 1e-69 along |dx| 5e65 left pinf 1.4e-3) returns it for the crossover
     double best_score = INFINITY, best_pinf = 0, best_dinf = 0, best_pobj = 0, best_dobj = 0;
     int best_it = -1;
-    std::vector<double> bx, by, bzl, bzu;
+    std::vector<double> bx, by, bzl, bzu, bxl, bxu;
     res.status = IpmResult::kIterationLimit;
     for (int it = 0; it < max_iter; ++it) {
         if (secs() > o.time_limit) {
@@ -685,6 +736,11 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int k = 0; k < n; ++k) rc[k] = c[k] - aty[k] - zl[k] + zu[k];
         double pinf = 0.0, dinf = 0.0, pobj = 0.0, dobj = 0.0;
         for (int i = 0; i < m; ++i) pinf = std::max(pinf, std::fabs(rb[i])), dobj += b[i] * y[i];
+        if (o.slacks)
+            for (int k = 0; k < n; ++k) {
+                rlb[k] = hl[k] ? l[k] - x[k] + xl[k] : 0.0, rub[k] = hu[k] ? u[k] - x[k] - xu[k] : 0.0;
+                pinf = std::max(pinf, std::max(std::fabs(rlb[k]), std::fabs(rub[k])));
+            }
         for (int k = 0; k < n; ++k) {
             dinf = std::max(dinf, std::fabs(rc[k]));
             pobj += c[k] * x[k];
@@ -700,7 +756,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         if (const double sc = std::max({res.pinf, res.dinf, gap}); sc < best_score) {
             best_score = sc, best_pinf = res.pinf, best_dinf = res.dinf, best_pobj = pobj, best_dobj = dobj, best_it = it;
-            bx = x, by = y, bzl = zl, bzu = zu;
+            bx = x, by = y, bzl = zl, bzu = zu, bxl = xl, bxu = xu;
         }
         const double mu = mu_of();
         // stalled: complementarity gone and no feasibility left to win
@@ -711,30 +767,30 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                          res.dinf, mu);
         for (int k = 0; k < n; ++k) {
             double dk = 0.0;
-            if (hl[k]) dk += zl[k] / (x[k] - l[k]);
-            if (hu[k]) dk += zu[k] / (u[k] - x[k]);
+            if (hl[k]) dk += zl[k] / xl[k];
+            if (hu[k]) dk += zu[k] / xu[k];
             dinv[k] = 1.0 / (dk + 1e-12);
         }
         const int nbad = factorize(dinv, o.reg, 1e-30);
         // predictor
         for (int k = 0; k < n; ++k) {
-            rl[k] = hl[k] ? -(x[k] - l[k]) * zl[k] : 0.0;
-            ru[k] = hu[k] ? -(u[k] - x[k]) * zu[k] : 0.0;
+            rl[k] = hl[k] ? -xl[k] * zl[k] : 0.0;
+            ru[k] = hu[k] ? -xu[k] * zu[k] : 0.0;
         }
         direction(rl, ru, dxa, dy, dzla, dzua);
         double apa, ada;
         steps(dxa, dzla, dzua, apa, ada);
         double mua = 0.0;
         for (int k = 0; k < n; ++k) {
-            if (hl[k]) mua += (x[k] + apa * dxa[k] - l[k]) * (zl[k] + ada * dzla[k]);
-            if (hu[k]) mua += (u[k] - x[k] - apa * dxa[k]) * (zu[k] + ada * dzua[k]);
+            if (hl[k]) mua += (xl[k] + apa * (dxa[k] - rlb[k])) * (zl[k] + ada * dzla[k]);
+            if (hu[k]) mua += (xu[k] + apa * (rub[k] - dxa[k])) * (zu[k] + ada * dzua[k]);
         }
         mua = nbnd ? mua / nbnd : 0.0;
         const double sigma = mu > 0 ? std::pow(std::max(0.0, mua) / mu, 3.0) : 0.0;
         // corrector
         for (int k = 0; k < n; ++k) {
-            rl[k] = hl[k] ? sigma * mu - (x[k] - l[k]) * zl[k] - dxa[k] * dzla[k] : 0.0;
-            ru[k] = hu[k] ? sigma * mu - (u[k] - x[k]) * zu[k] + dxa[k] * dzua[k] : 0.0;
+            rl[k] = hl[k] ? sigma * mu - xl[k] * zl[k] - (dxa[k] - rlb[k]) * dzla[k] : 0.0;
+            ru[k] = hu[k] ? sigma * mu - xu[k] * zu[k] - (rub[k] - dxa[k]) * dzua[k] : 0.0;
         }
         direction(rl, ru, dx, dy, dzl, dzu);
         double ap, ad;
@@ -750,11 +806,11 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             for (int k = 0; k < n; ++k) {
                 rl[k] = ru[k] = 0.0;
                 if (hl[k]) {
-                    const double v = (x[k] - l[k] + at * dx[k]) * (zl[k] + adt * dzl[k]);
+                    const double v = (xl[k] + at * (dx[k] - rlb[k])) * (zl[k] + adt * dzl[k]);
                     rl[k] = v < lo ? lo - v : v > hi ? std::max(hi - v, -hi) : 0.0;
                 }
                 if (hu[k]) {
-                    const double v = (u[k] - x[k] - at * dx[k]) * (zu[k] + adt * dzu[k]);
+                    const double v = (xu[k] + at * (rub[k] - dx[k])) * (zu[k] + adt * dzu[k]);
                     ru[k] = v < lo ? lo - v : v > hi ? std::max(hi - v, -hi) : 0.0;
                 }
             }
@@ -806,9 +862,17 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int k = 0; k < n; ++k) {
             x[k] += ap * dx[k];
             zl[k] += ad * dzl[k], zu[k] += ad * dzu[k];
-            // stay strictly inside: a step of 0.995 can round onto a bound
-            if (hl[k] && !(x[k] > l[k])) x[k] = l[k] + 1e-14 * (1.0 + std::fabs(l[k]));
-            if (hu[k] && !(x[k] < u[k])) x[k] = u[k] - 1e-14 * (1.0 + std::fabs(u[k]));
+            if (o.slacks) {
+                if (hl[k]) xl[k] += ap * (dx[k] - rlb[k]);
+                if (hu[k]) xu[k] += ap * (rub[k] - dx[k]);
+                if (hl[k] && !(xl[k] > 0)) xl[k] = 1e-14 * (1.0 + std::fabs(l[k]));
+                if (hu[k] && !(xu[k] > 0)) xu[k] = 1e-14 * (1.0 + std::fabs(u[k]));
+            } else {
+                // stay strictly inside: a step of 0.995 can round onto a bound
+                if (hl[k] && !(x[k] > l[k])) x[k] = l[k] + 1e-14 * (1.0 + std::fabs(l[k]));
+                if (hu[k] && !(x[k] < u[k])) x[k] = u[k] - 1e-14 * (1.0 + std::fabs(u[k]));
+                xl[k] = hl[k] ? x[k] - l[k] : 0.0, xu[k] = hu[k] ? u[k] - x[k] : 0.0;
+            }
             if (hl[k] && !(zl[k] > 0)) zl[k] = 1e-300;
             if (hu[k] && !(zu[k] > 0)) zu[k] = 1e-300;
         }
@@ -817,7 +881,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     if (res.status != IpmResult::kOptimal && best_it >= 0 && best_it < res.iterations) {
         const double gap = std::fabs(res.primal_obj - res.dual_obj) / (1.0 + std::fabs(res.primal_obj));
         if (best_score < 0.5 * std::max({res.pinf, res.dinf, gap})) {
-            x.swap(bx), y.swap(by), zl.swap(bzl), zu.swap(bzu);
+            x.swap(bx), y.swap(by), zl.swap(bzl), zu.swap(bzu), xl.swap(bxl), xu.swap(bxu);
             res.pinf = best_pinf, res.dinf = best_dinf, res.primal_obj = best_pobj, res.dual_obj = best_dobj;
         }
     }
