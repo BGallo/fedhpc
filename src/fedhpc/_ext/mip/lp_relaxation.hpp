@@ -104,6 +104,9 @@ public:
         S_.options() = options;
         if (S_.options().scale < 0) S_.options().scale = 1;   // fedlp scales the MIP's LPs unless told not to
         if (S_.options().dual_flip_min_rows < 0) S_.options().dual_flip_min_rows = 0;   // flips at any size (primal.hpp)
+        // the MIP's root barrier keeps refusing what the direct factor
+        // cannot take (its iterative fallback has no deterministic cost)
+        S_.options().ipm_iterative = 0;
         // the structural columns, by column (rows ascending)
         Csc C;
         if (N) {

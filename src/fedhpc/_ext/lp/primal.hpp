@@ -181,6 +181,7 @@ struct Options {
     // x1.008, refactorisations x1.003; greenbea 72 -> 41, pilot87 543 -> 903)
     bool raise_pivot_threshold = false;
     int ipm_start = 1;        // IpmOptions::start (1 Mehrotra's)
+    int ipm_iterative = 1;    // IpmOptions::iterative (CG when the direct factor is refused)
     int ipm_slacks = 0;       // IpmOptions::slacks (1: bound slacks their own variables)
     int ipm_correctors = 2;   // IpmOptions::correctors (Gondzio's)
     int ipm_chol = 0;   // the barrier's normal-equations factor: IpmOptions::chol (0 auto, 1 profile, 2 supernodal)
@@ -1622,22 +1623,11 @@ public:
         }
         return 1;
         };
-        // a superbasic blocked on its way to a bound entered with its z: a
-        // second dual push zeroes those (supportcase19, stopped at gap 1e-7:
-        // 15 k such entries left 482 k dual infeasibilities and a 1.4 M
-        // column primal cleanup that ran out of time)
-        // pushed out of the basis, an interior one is superbasic again: the
-        // two pushes alternate (a few rounds; the simplex takes the rest)
-        for (int round = 0; round < 4; ++round) {
-            if (primal_push() <= 0) return ps;
-            std::vector<int> D2;
-            for (int i = 0; i < m; ++i)
-                if (z[head_[i]] != 0.0) D2.push_back(head_[i]);
-            if (D2.empty()) break;
-            ps.basic_nonzero_z2 += (long long)D2.size();
-            std::sort(D2.begin(), D2.end(), [&](int a, int b) { return w[a] < w[b]; });
-            if (dual_push(D2) <= 0) return ps;
-        }
+        // (a second dual push for the superbasics that entered blocked with
+        // their z, alternating with the primal one, was tried: datt256 then
+        // spent its time limit pushing 6.7 k basics whose z the simplex
+        // cleanup settles in 0 pivots, and supportcase19 still failed)
+        if (primal_push() <= 0) return ps;
         // ---- install
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;

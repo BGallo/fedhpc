@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "model.hpp"
+#include "lu_ft.hpp"
 #include "sparse_chol.hpp"
 
 namespace fedlp {
@@ -53,6 +54,14 @@ struct IpmOptions {
     // 3e8 off, one-sided logicals 1 from a bound that had to move 8e4: the
     // primal step stayed at 1e-5 and the dual ran away)
     int slacks = 0;
+    // a normal matrix the direct factor refuses (pattern or flops) is
+    // solved by preconditioned conjugate gradients instead (ipx's way):
+    // a diagonal preconditioner, then once CG needs many steps a basis one,
+    // B W_B^2 B' with B the m heaviest columns (LU, dependent ones
+    // repaired by logicals). Not under a work budget (the MIP's runs need
+    // deterministic costs): those keep refusing. 2: always (tests)
+    int iterative = 1;
+    double cg_tol = 1e-6;   // CG's relative residual (the direction's refinement passes go further)
     // Gondzio's (1996) multiple centrality correctors per iteration (0: none)
     int correctors = 2;
     // regularisation of A D A' per iteration, relative to its largest
@@ -91,7 +100,8 @@ struct IpmResult {
     int correctors = 0;   // centrality correctors accepted
     int dense_cols = 0;   // columns kept out of the factor (conjugate gradients)
     long long cg_iterations = 0;
-    bool rel_tiny_on = false;   // the dependent-pivot test was switched on (collapsed steps)
+    bool rel_tiny_on = false;
+    bool iterative = false;     // the normal equations went to preconditioned CG (IpmOptions::iterative)   // the dependent-pivot test was switched on (collapsed steps)
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
 
@@ -253,8 +263,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             std::fill(dcol.begin(), dcol.end(), 0), ndcol = 0;
     }
     res.dense_cols = ndcol;
+    const bool itr_ok = o.iterative && o.max_work <= 0.0;
+    bool itr = itr_ok && o.iterative == 2;   // 2: always (tests)
     std::vector<std::vector<int>> adj(m);
-    {
+    if (!itr) {
         std::vector<int> mark(m, -1);
         double work = 0.0;
         for (int i = 0; i < m; ++i) {
@@ -268,9 +280,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                     if (ix[t] != i && mark[ix[t]] != i) mark[ix[t]] = i, adj[i].push_back(ix[t]);
             }
             if (work > 5e8 || secs() > 0.25 * o.time_limit) {
-                res.status = IpmResult::kRefused;
-                res.seconds = secs();
-                return res;
+                if (!itr_ok) {
+                    res.status = IpmResult::kRefused;
+                    res.seconds = secs();
+                    return res;
+                }
+                itr = true;   // the analysis below runs on an empty pattern
+                for (auto& a : adj) a.clear();
+                break;
             }
         }
     }
@@ -360,15 +377,22 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     const double iter_work = kIpmWorkPerFlop * std::max(1.0, cflops);
     // the supernodal factor's packed kernel runs ~10x the profile factor's
     // flop rate: its cap is 10 max_flops (qap15: 1.3e10 a factorisation)
-    if (cprofile > o.max_profile || cflops > (use_sn ? 10.0 : 1.0) * o.max_flops ||
-        (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work)) {
-        res.status = IpmResult::kRefused;
-        res.seconds = secs();
-        return res;
+    if (!itr && (cprofile > o.max_profile || cflops > (use_sn ? 10.0 : 1.0) * o.max_flops ||
+                 (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work))) {
+        if (!itr_ok) {
+            res.status = IpmResult::kRefused;
+            res.seconds = secs();
+            return res;
+        }
+        itr = true;
     }
+    res.iterative = itr;
+    if (itr) std::fill(dcol.begin(), dcol.end(), 0), ndcol = 0, res.dense_cols = 0;
     const int max_iter = o.max_work > 0.0 ? std::min<int>(o.max_iter, (int)(o.max_work / iter_work)) : o.max_iter;
-    if (use_sn) sn.allocate();
-    else ch.allocate();
+    if (!itr) {
+        if (use_sn) sn.allocate();
+        else ch.allocate();
+    }
     auto POS = [&](int r) { return use_sn ? sn.pos(r) : ch.pos(r); };
     auto ROW = [&](int p) { return use_sn ? sn.row_at(p) : ch.row_at(p); };
     adj.clear(), adj.shrink_to_fit(), rowcols.clear(), rowcols.shrink_to_fit();
@@ -426,7 +450,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int p = 0; p < m; ++p) maxdiag = std::max(maxdiag, ch.at(p, p));
         for (int p = 0; p < m; ++p) ch.at(p, p) += reg * (1.0 + maxdiag);
     };
-    if (use_sn) sn.set_columns(n, cstart, cpos, cval);
+    if (use_sn && !itr) sn.set_columns(n, cstart, cpos, cval);
     // A D A' + reg (1 + max diag) I factorised; pivots under tiny (1 +
     // max diag) replaced (their count returned)
     std::vector<double> dsp, edia;   // dinv without the dense columns; their diagonal by row
@@ -442,7 +466,223 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // (the start's least squares on s100: dense rows put the largest
     // diagonal at 1e14 and 1e-8 of it on a singleton row's 1 turned its
     // logical's 8.1e4 into 0.85; the dual then ran away)
+    // ---- the iterative KKT solver (itr)
+    std::vector<int> kof(N, -1);   // model column -> active index
+    for (int k = 0; k < n; ++k) kof[act[k]] = k;
+    LuFT kb_lu;
+    kb_lu.set_lu_auto(true);
+    kb_lu.reset(m);
+    std::vector<int> kb_head;
+    std::vector<double> kb_w2, kp_diag, kreg, k_t, k_r, k_z, k_p, k_q, k_x;
+    const std::vector<double>* kd = nullptr;
+    int kp_mode = 0, k_cg_max = 0;   // 0 diagonal, 1 basis; the last iteration's most CG steps a solve
+    auto kkt_matvec = [&](const std::vector<double>& v, std::vector<double>& out) {
+        ATy(v, k_t);
+        for (int k = 0; k < n; ++k) k_t[k] *= (*kd)[k];
+        Ax(k_t, out);
+        for (int i = 0; i < m; ++i) out[i] += kreg[i] * v[i];
+    };
+    auto kkt_prec = [&](std::vector<double>& r) {
+        if (kp_mode == 0) {
+            for (int i = 0; i < m; ++i) r[i] /= kp_diag[i];
+            return;
+        }
+        kb_lu.ftran_inplace(r.data());
+        for (int p = 0; p < m; ++p) r[p] /= kb_w2[p];
+        kb_lu.btran_inplace(r.data());
+    };
+    // the basis: kept across iterations (the first one from the m heaviest
+    // columns, dependent ones repaired by logicals), refactorised on the new
+    // weights, then improved by max-volume swaps (ipx's Maxvolume): a
+    // nonbasic j enters at p when |(B^-1 a_j)_p| w_j / w_Bp > 2. An
+    // equality row's logical (no column of A D A') weighs ~nothing, so the
+    // first column with any weight through its row takes its place
+    auto kb_factor = [&]() -> bool {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (kb_lu.factorize(M, kb_head)) return true;
+            const auto* sg = kb_lu.singular();
+            if (!sg || sg->empty()) return false;
+            std::vector<char> basic(N, 0);
+            for (int j : kb_head) basic[j] = 1;
+            for (auto [c, r] : *sg)
+                if (c >= 0 && c < m && !basic[r]) basic[kb_head[c]] = 0, kb_head[c] = r, basic[r] = 1;
+        }
+        return false;
+    };
+    std::vector<double> kb_alpha;
+    auto kkt_basis = [&]() -> bool {
+        const std::vector<double>& dv = *kd;
+        if ((int)kb_head.size() != m) {
+            std::vector<int> cand(n);
+            std::iota(cand.begin(), cand.end(), 0);
+            const int take = std::min(n, m);
+            if (take > 0)
+                std::nth_element(cand.begin(), cand.begin() + (take - 1), cand.end(), [&](int a, int b2) { return dv[a] > dv[b2]; });
+            kb_head.assign(m, -1);
+            std::vector<char> inb(N, 0);
+            for (int p = 0; p < take; ++p) kb_head[p] = act[cand[p]], inb[act[cand[p]]] = 1;
+            for (int p = take, r = 0; p < m; ++p) {   // fewer columns than rows: logicals
+                while (r < m && inb[r]) ++r;
+                kb_head[p] = r < m ? r : 0, inb[kb_head[p]] = 1;
+            }
+        }
+        if (!kb_factor()) return false;
+        double wmax = 0.0;
+        for (int k = 0; k < n; ++k) wmax = std::max(wmax, dv[k]);
+        const double wart = 1e-12 * (1.0 + wmax);   // an artificial logical's weight
+        auto wof = [&](int j) { const int k = kof[j]; return k >= 0 && dv[k] > 0 ? dv[k] : wart; };
+        kb_w2.resize(m);
+        std::vector<char> basic(N, 0);
+        for (int p = 0; p < m; ++p) kb_w2[p] = wof(kb_head[p]), basic[kb_head[p]] = 1;
+        // max-volume passes over the nonbasic columns, heaviest first
+        std::vector<int> nb;
+        for (int k = 0; k < n; ++k)
+            if (!basic[act[k]]) nb.push_back(k);
+        std::sort(nb.begin(), nb.end(), [&](int a, int b2) { return dv[a] > dv[b2]; });
+        kb_alpha.assign(m, 0.0);
+        int swaps = 0, since = 0;
+        // candidates evaluated per iteration (an FTRAN each): the heaviest
+        // max(2000, m / 4); the basis carries over, later iterations go on
+        // improving it (square41, neos-5251015: all n of them took ~500 s
+        // in the first iteration)
+        long long tried = 0;
+        const long long max_tried = std::max<long long>(2000, m / 4);
+        for (int pass = 0; pass < 2; ++pass) {
+            int pass_swaps = 0;
+            double wbmin = INFINITY;
+            for (double w : kb_w2) wbmin = std::min(wbmin, w);
+            for (int k : nb) {
+                const int j = act[k];
+                if (basic[j]) continue;
+                const double wj = dv[k];
+                // |alpha| is rarely large: a column far lighter than every
+                // basic one cannot pass the test by a factor 2 unless it does
+                if (wj * 1e6 < wbmin) break;
+                if (++tried > max_tried) break;
+                kb_lu.ftran(M, j, kb_alpha.data());
+                int pb = -1;
+                double best = 4.0;   // (squared ratio test against 2)
+                auto test = [&](int p) {
+                    const double a = kb_alpha[p];
+                    if (a == 0.0) return;
+                    const double r2 = a * a * wj / kb_w2[p];
+                    if (r2 > best && std::fabs(a) > 1e-7) best = r2, pb = p;
+                };
+                if (const std::vector<int>* nzp = kb_lu.last_nz()) {   // the result's pattern, not all m
+                    for (int p : *nzp) test(p);
+                } else {
+                    for (int p = 0; p < m; ++p) test(p);
+                }
+                if (pb < 0) continue;
+                const int jl = kb_head[pb];
+                const bool ok = kb_lu.update(pb, kb_alpha.data());
+                kb_head[pb] = j, basic[j] = 1, basic[jl] = 0, kb_w2[pb] = wj;
+                ++swaps, ++pass_swaps;
+                if (!ok || ++since >= 50) {
+                    since = 0;
+                    if (!kb_factor()) return false;
+                    for (int p = 0; p < m; ++p) kb_w2[p] = wof(kb_head[p]);
+                    std::fill(basic.begin(), basic.end(), 0);
+                    for (int jj : kb_head) basic[jj] = 1;
+                }
+                wbmin = std::min(wbmin, wj);
+            }
+            if (pass_swaps == 0) break;
+        }
+        if (swaps && since) {   // a fresh factor for the solves
+            if (!kb_factor()) return false;
+            for (int p = 0; p < m; ++p) kb_w2[p] = wof(kb_head[p]);
+        }
+        if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "    kkt basis: %d max-volume swaps\n", swaps);
+        if (std::getenv("FEDLP_KKT_CHECK")) {
+            std::vector<double> xr(m), y(m), bx(m, 0.0);
+            for (int i = 0; i < m; ++i) xr[i] = std::sin(1.0 + i);
+            y = xr;
+            kb_lu.ftran_inplace(y.data());
+            for (int p = 0; p < m; ++p) {
+                const int j = kb_head[p];
+                const int* ix = M.col_idx(j);
+                const double* v = M.col_val(j);
+                for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) bx[ix[t]] += v[t] * y[p];
+            }
+            double e1 = 0;
+            for (int i = 0; i < m; ++i) e1 = std::max(e1, std::fabs(bx[i] - xr[i]));
+            // btran: B' w = c (c by position) -> check a_p' w = c_p
+            std::vector<double> w(m);
+            for (int p = 0; p < m; ++p) w[p] = std::cos(1.0 + p);
+            std::vector<double> c0 = w;
+            kb_lu.btran_inplace(w.data());
+            double e2 = 0;
+            for (int p = 0; p < m; ++p) {
+                const int j = kb_head[p];
+                const int* ix = M.col_idx(j);
+                const double* v = M.col_val(j);
+                double sdot = 0;
+                for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) sdot += v[t] * w[ix[t]];
+                e2 = std::max(e2, std::fabs(sdot - c0[p]));
+            }
+            std::fprintf(stderr, "    kkt check: ftran residual %.2e btran residual %.2e\n", e1, e2);
+        }
+        return true;
+    };
+    auto kkt_setup = [&](const std::vector<double>& dinv, double reg, bool row_rel) {
+        kd = &dinv;
+        std::vector<double> dg(m, 0.0);
+        for (int k = 0; k < n; ++k)
+            for (int t = cstart[k]; t < cstart[k + 1]; ++t) dg[ROW(cpos[t])] += dinv[k] * cval[t] * cval[t];
+        double mx = 0.0;
+        for (double v : dg) mx = std::max(mx, v);
+        kreg.resize(m), kp_diag.resize(m);
+        for (int i = 0; i < m; ++i) {
+            kreg[i] = row_rel ? reg * (1.0 + dg[i]) : std::max(reg * (1.0 + mx), 1e-12 * (1.0 + dg[i]));
+            kp_diag[i] = dg[i] + kreg[i];
+        }
+        // the basis preconditioner once the diagonal one needed many steps
+        if (kp_mode == 0 && k_cg_max > 50) kp_mode = 1;
+        if (kp_mode == 1 && !kkt_basis()) kp_mode = 0;
+        if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "    kkt: last iteration's most CG steps %d, preconditioner %s, CG total %lld\n", k_cg_max, kp_mode ? "basis" : "diagonal", (long long)res.cg_iterations);
+        k_cg_max = 0;
+        return 0;
+    };
+    auto kkt_solve = [&](std::vector<double>& v) {
+        k_r = v;
+        k_x.assign(m, 0.0);
+        double rn0 = 0.0;
+        for (double a : k_r) rn0 = std::max(rn0, std::fabs(a));
+        if (rn0 == 0.0) return;
+        k_z = k_r;
+        kkt_prec(k_z);
+        k_p = k_z;
+        double rz = 0.0;
+        for (int i = 0; i < m; ++i) rz += k_r[i] * k_z[i];
+        const int maxit = kp_mode == 0 ? 500 : 2000;
+        int it = 0;
+        for (; it < maxit; ++it) {
+            kkt_matvec(k_p, k_q);
+            double pq = 0.0;
+            for (int i = 0; i < m; ++i) pq += k_p[i] * k_q[i];
+            if (!(pq > 0.0)) break;
+            const double al = rz / pq;
+            double rn = 0.0;
+            for (int i = 0; i < m; ++i) k_x[i] += al * k_p[i], k_r[i] -= al * k_q[i], rn = std::max(rn, std::fabs(k_r[i]));
+            if (rn <= o.cg_tol * rn0) {
+                ++it;
+                break;
+            }
+            k_z = k_r;
+            kkt_prec(k_z);
+            double rz2 = 0.0;
+            for (int i = 0; i < m; ++i) rz2 += k_r[i] * k_z[i];
+            const double be = rz2 / rz;
+            rz = rz2;
+            for (int i = 0; i < m; ++i) k_p[i] = k_z[i] + be * k_p[i];
+        }
+        res.cg_iterations += it;
+        k_cg_max = std::max(k_cg_max, it);
+        v = k_x;
+    };
     auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny, bool row_rel = false) {
+        if (itr) return kkt_setup(dinv, reg, row_rel);
         cur_dinv = &dinv;
         const std::vector<double>* d = &dinv;
         const std::vector<double>* ed = nullptr;
@@ -495,6 +735,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // gradients on the whole matrix preconditioned with it
     std::vector<double> cg_r, cg_z, cg_p, cg_q, cg_t, cg_x;
     auto SOLVE = [&](std::vector<double>& v) {
+        if (itr) {
+            kkt_solve(v);
+            return;
+        }
         if (!ndcol || !cur_dinv) {
             SOLVE0(v);
             return;
