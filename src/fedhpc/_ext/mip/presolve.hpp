@@ -2864,9 +2864,12 @@ private:
                 const int la = sublit(a), lb = sublit(b);
                 if (la >= 0 && lb >= 0) T.add({la, lb}), ++st_.probe_cliques;
             }
-            // a clique table insertion merges with the literals' cliques (~4 us
-            // each on cod105's 394 k: 1.5 s of presolve that counted nothing)
-            add_work(1000LL * (long long)probe_edges_.size());
+            // an insertion: a two-literal clique pushed on both literals' lists
+            // (~0.1 us: nw04's 4 M in 0.44 s with the lifting below). The
+            // lifting's neighbour scans, which these lists feed, are metered
+            // where they happen (cod105: 1.7 s for 394 k edges was those scans;
+            // a flat 1000 an edge charged nw04 and qap10 4e9 units for 0.4 s)
+            add_work(40LL * (long long)probe_edges_.size());
         }
         auto is_bin = [&](int k) { return sub.integer[k] && sub.lb[k] == 0.0 && sub.ub[k] == 1.0; };
         // packing rows: literals (2k: x_k active, 2k+1: 1 - x_k), the side used
@@ -3118,6 +3121,9 @@ private:
             const int j = sub.cols[k];
             lb_[j] = std::max(lb_[j], fix_lb[k]), ub_[j] = std::min(ub_[j], fix_ub[k]);
         }
+        // the lifting's and subsumption's scans (entry counts) and the
+        // neighbour lists' raw entries
+        add_work(2 * work + 4 * T.visits());
         st_.clique_lifted += lifted, st_.clique_rows_removed += removed, st_.clique_fixed += fixed;
         return lifted + removed + fixed;
     }

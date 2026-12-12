@@ -48,13 +48,18 @@ public:
     const std::vector<int>& lit_cliques(int l) const { return lit_[l]; }
     // literals in order of first appearance (cliques.lit_cliques' keys)
     const std::vector<int>& literals() const { return order_; }
+    // clique entries neighbours() has scanned so far (before deduplication;
+    // the work meter's count)
+    long long visits() const { return visits_; }
 
     // the literals sharing a clique with l (sorted)
     void neighbours(int l, std::vector<int>& out) const {
         out.clear();
-        for (int k : lit_[l])
+        for (int k : lit_[l]) {
+            visits_ += (long long)cliques_[k].size();
             for (int u : cliques_[k])
                 if (u != l) out.push_back(u);
+        }
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
     }
@@ -65,6 +70,7 @@ private:
     std::vector<char> from_row_;
     std::vector<std::vector<int>> lit_;
     std::vector<int> first_seen_, order_;
+    mutable long long visits_ = 0;
 };
 
 inline double literal_value(const double* x, int l) { return l & 1 ? 1.0 - x[l >> 1] : x[l >> 1]; }
