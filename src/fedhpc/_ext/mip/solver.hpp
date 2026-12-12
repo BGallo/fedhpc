@@ -658,7 +658,7 @@ public:
         if (st != LP_OPTIMAL && past_deadline()) return result("time_limit", have_inc_, trivial);
         if (st == LP_INFEASIBLE) return result("infeasible", false, INFINITY);
         if (st == LP_UNBOUNDED) return result("unbounded", false, -INFINITY);
-        if (st != LP_OPTIMAL) return result("error", have_inc_, -INFINITY);   // numerical: keep what was found
+        if (st != LP_OPTIMAL) return result("numerical", have_inc_, -INFINITY);   // numerical: keep what was found
         double root_obj = round_bound(lp_->objective());
         sched_lb_ = std::max(sched_lb_, root_obj);
         root_lp_pivots_ = lp_->iterations();
@@ -1239,7 +1239,7 @@ private:
                               // the restarted search's counters (strong_iterations, dive_iterations were lost)
                               "strong_iterations", "dive_iterations", "degeneracy_checks", "degenerate_nodes",
                               "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
-                              "cuts_aged", "cuts_readded", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty"})
+                              "cuts_aged", "cuts_readded", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
@@ -2530,6 +2530,27 @@ private:
         so.max_stored_bases = o.max_stored_bases, so.conflicts = o.conflicts;
         so.conflict_max_depth = o.conflict_max_depth, so.conflict_max_size = o.conflict_max_size;
         so.conflict_batch = o.conflict_batch, so.rc_fixing = o.rc_fixing, so.node_rc_fixing = o.node_rc_fixing;
+        // fault injection for tests: FEDMIP_INJECT_LP_FAIL = "every:K" or
+        // "nodes:a,b,..." (the main search only, not sub-MIPs), restricted to
+        // restart depth d by FEDMIP_INJECT_LP_FAIL_DEPTH = d (-1: any restarted search)
+        if (const char* spec = std::getenv("FEDMIP_INJECT_LP_FAIL"); spec && !o.sub_mip) {
+            const char* dspec = std::getenv("FEDMIP_INJECT_LP_FAIL_DEPTH");
+            const int dwant = dspec ? std::atoi(dspec) : 0;
+            if (!dspec || dwant == o.restart_depth || (dwant < 0 && o.restart_depth >= 1)) {
+                const std::string sp(spec);
+                if (sp.rfind("every:", 0) == 0) so.inject_lp_fail_every = std::max(1LL, std::atoll(sp.c_str() + 6));
+                else if (sp.rfind("nodes:", 0) == 0) {
+                    const char* c = sp.c_str() + 6;
+                    while (*c) {
+                        char* e = nullptr;
+                        const long long v = std::strtoll(c, &e, 10);
+                        if (e == c) break;
+                        so.inject_lp_fail_nodes.push_back(v);
+                        c = *e == ',' ? e + 1 : e;
+                    }
+                }
+            }
+        }
         so.sb_child_bounds = o.sb_child_bounds;
         so.node_objective_limit = o.node_objective_limit;
         so.restart = o.restart, so.restart_min_fixed = restart_frac(), so.restart_tree_nodes = (sched_ || o.sched_hint) ? o.sched_restart_tree_nodes : o.restart_tree_nodes;
@@ -2716,6 +2737,7 @@ private:
         add("nodes", es.nodes), add("pruned_nodes", es.pruned_nodes), add("infeasible_nodes", es.infeasible_nodes);
         add("strong_branches", es.strong_branches), add("strong_iterations", es.strong_iterations);
         add("dive_iterations", es.dive_iterations), add("lp_failures", es.lp_failures);
+        add("unresolved_leaves", es.unresolved_leaves);
         add("perturb_switches", es.perturb_switches);
         add("node_lps_cold", es.node_lps_cold);
         add("degeneracy_checks", es.degeneracy_checks);

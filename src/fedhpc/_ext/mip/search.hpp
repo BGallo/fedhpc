@@ -138,6 +138,11 @@ struct SearchOptions {
     // the objective as a propagator row c'x <= cutoff (HiGHS's objective
     // propagation): every node domain gets the incumbent's deductions
     bool obj_propagation = true;
+    // fault injection (tests): node LPs reported failed (LP_NUMERICAL) at
+    // every k-th node / at the listed node numbers; set by the solver from
+    // FEDMIP_INJECT_LP_FAIL
+    long long inject_lp_fail_every = 0;
+    std::vector<long long> inject_lp_fail_nodes;
     // reduced-cost fixing at nodes from the queue also on integer columns
     // basic at a bound, by their reduced cost at another optimal dual
     // solution (HiGHS computeBasicDegenerateDuals)
@@ -185,6 +190,7 @@ inline bool set_option(SearchOptions& o, const std::string& name, double v) {
 struct SearchStats {
     long long nodes = 0, pruned_nodes = 0, infeasible_nodes = 0, strong_branches = 0;
     long long strong_iterations = 0, dive_iterations = 0, lp_failures = 0;
+    long long unresolved_leaves = 0;   // leaves the search could not resolve (failed LP / rejected integral point)
     long long lp_cutoffs = 0;   // node LPs the dual stopped at the cutoff
     long long perturb_switches = 0;   // trees whose node LPs moved to perturb_switch_mode
     long long node_lps_cold = 0;      // warm node LPs past node_cold_cap re-solved cold
@@ -339,7 +345,7 @@ public:
     // rejected and the node dropped; the search ended "optimal" at 66017).
     // A rejected rounding fixes the integers there and re-solves the LP for
     // the continuous columns; if that fails too the node's bound stays in
-    // lost_bound_ rather than vanishing.
+    // the unresolved leaves rather than vanishing.
     void integral_point(const std::vector<double>& x, double node_obj, const std::vector<double>& lb,
                         const std::vector<double>& ub) {
         if (try_solution(x, "node_lp") || no_better(x)) return;
@@ -362,7 +368,7 @@ public:
             sync_lp(prop_, lp());
         }
         ++stats_.integral_rejected;
-        if (!done) lost_bound_ = std::min(lost_bound_, node_obj);
+        if (!done) add_unresolved(node_obj);
     }
     // x rounded is feasible and no better than the incumbent: nothing lost.
     // (Feasible but better and still refused, the original model rejected
@@ -443,7 +449,32 @@ private:
     int obj_row_ = -1;          // the cutoff row in prop_ (obj_propagation)
     bool obj_dirty_ = false;    // its side moved since the base domain was propagated
     long long fixed_before_rc_ = 0;
-    double lost_bound_ = INFINITY;
+    // Unresolved leaves: nodes the search could not resolve (an LP that
+    // failed with no open integer left to split, an integral LP point that
+    // could not be turned into a solution). Each keeps its valid bound (NaN
+    // as -inf) and counts by its presence, not by a sentinel: at the end a
+    // leaf is closed only by the cutoff (bound >= cutoff()) or by a proof
+    // that the whole domain is empty under it (rc_closed_); an open one
+    // stays in the reported bound and the status is "numerical".
+    std::vector<double> unresolved_;
+    void add_unresolved(double b) {
+        unresolved_.push_back(std::isnan(b) ? -INFINITY : b);
+        ++stats_.unresolved_leaves;
+    }
+    // the unresolved leaves still open: their count and least bound
+    long long unresolved_open(double& least) const {
+        least = INFINITY;
+        if (rc_closed_) return 0;
+        const double cut = cutoff();
+        long long k = 0;
+        for (double b : unresolved_)
+            if (!(b >= cut)) ++k, least = std::min(least, b);
+        return k;
+    }
+    bool inject_lp_fail(long long node) const {
+        if (opt_.inject_lp_fail_every > 0 && node % opt_.inject_lp_fail_every == 0) return true;
+        return std::find(opt_.inject_lp_fail_nodes.begin(), opt_.inject_lp_fail_nodes.end(), node) != opt_.inject_lp_fail_nodes.end();
+    }
     std::vector<LpRow> stash_;   // cut rows the LP shed by age (they come back when violated)
 
     // the propagator: level 0 is the root domain when prop_base_ok_, and
@@ -1215,6 +1246,8 @@ private:
                 // bound stays valid
                 stats_.tree_restart_at = nodes;
                 stats_.nodes = nodes;
+                double ubound;
+                if (unresolved_open(ubound) > 0) best_bound = std::min(best_bound, ubound);
                 return {"restart", best_bound};
             }
             if (nodes >= opt_.node_limit) {
@@ -1366,6 +1399,7 @@ private:
                 }
             }
             lp().set_objective_limit(INFINITY);
+            if ((opt_.inject_lp_fail_every > 0 || !opt_.inject_lp_fail_nodes.empty()) && inject_lp_fail(nodes)) st = LP_NUMERICAL;
             if (st == LP_INFEASIBLE) {
                 leaf(3, node.depth);
                 ++stats_.infeasible_nodes;
@@ -1375,25 +1409,44 @@ private:
             }
             if (st != LP_OPTIMAL) {
                 // the LP failed (numerics): the node keeps its parent's bound,
-                // which is valid, and is split on its widest open integer
-                // column; with none open its bound is kept for the result
+                // which is valid, and is split on an open integer column -
+                // the widest of finite range, else (a chain of failures
+                // bounded by the depth) one unbounded on a side - at an
+                // integer pivot p with l <= p < u: x <= p | x >= p + 1, both
+                // strictly inside the node's domain. With none to split the
+                // node is an unresolved leaf.
                 ++stats_.lp_failures;
-                int jw = -1;
+                int jw = -1, ju = -1;
                 double wmax = -1.0;
-                for (int j : P_.int_idx)
-                    if (ub[j] > lb[j] && ub[j] - lb[j] > wmax) wmax = ub[j] - lb[j], jw = j;
+                for (int j : P_.int_idx) {
+                    if (!(ub[j] > lb[j])) continue;
+                    const double w = ub[j] - lb[j];
+                    if (std::isfinite(w)) {
+                        if (w > wmax) wmax = w, jw = j;
+                    } else if (ju < 0) {
+                        ju = j;
+                    }
+                }
+                if (jw < 0 && ju >= 0 && node.depth < 64 + 2 * (int)P_.int_idx.size()) jw = ju;
                 if (dbg_here) std::fprintf(stderr, "DEBUG_SOL: node %lld (holding it) LP failed, status %d\n", nodes, st);
                 if (jw < 0) {
-                    lost_bound_ = std::min(lost_bound_, node.bound);
+                    add_unresolved(node.bound);
                     continue;
                 }
-                const double l = lb[jw], u = ub[jw];
-                const double v = std::isfinite(u - l) ? 0.5 * (l + u) : (std::isfinite(l) ? l + 1 : u - 1);
-                const double fv = std::floor(v);
+                const double l = std::ceil(lb[jw] - 1e-9), u = std::floor(ub[jw] + 1e-9);
+                double p;
+                if (std::isfinite(l) && std::isfinite(u)) p = std::floor(0.5 * (l + u));
+                else if (std::isfinite(l)) p = l;
+                else if (std::isfinite(u)) p = u - 1;
+                else p = 0.0;   // free in both directions
+                if (!(p >= l && p < u) || !std::isfinite(p)) {   // (no integer split inside: unresolved)
+                    add_unresolved(node.bound);
+                    continue;
+                }
                 for (int side = 0; side < 2; ++side) {
                     auto seg = std::make_shared<PathSeg>();
                     seg->parent = node.path;
-                    seg->changes.push_back(side ? BoundChange{jw, true, fv + 1} : BoundChange{jw, false, fv});
+                    seg->changes.push_back(side ? BoundChange{jw, true, p + 1} : BoundChange{jw, false, p});   // x >= p + 1 | x <= p
                     seg->branch = true;
                     push(Node{node.bound, node.depth + 1, seq++, seg, nullptr, -1, false, 0.0, node.parent_obj});
                 }
@@ -1716,12 +1769,14 @@ private:
         for (const Node& nd : heap) bound = std::min(bound, nd.bound);
         if (nxt) bound = std::min(bound, nxt->bound);
         if (!open) bound = std::isfinite(inc_obj_) ? inc_obj_ : INFINITY;
+        // the unresolved leaves join the bound and the proof before any
+        // status: an open one leaves the search unproven, whatever else
+        double ubound;
+        const long long unresolved = unresolved_open(ubound);
+        if (unresolved > 0) bound = std::min(bound, ubound);
         if (status == "optimal" && open && !gap_closed(bound)) status = "time_limit";
+        if (unresolved > 0) status = "numerical";
         if (status == "optimal" && !std::isfinite(inc_obj_)) status = "infeasible";
-        if (lost_bound_ < INFINITY) {
-            bound = std::min(bound, lost_bound_);
-            if (status == "optimal" && !gap_closed(bound)) status = "time_limit";   // a node that could not be solved
-        }
         if (std::isfinite(inc_obj_)) bound = std::min(bound, inc_obj_);
         // nodes, reduced-cost fixings and propagation prune at cutoff(), the
         // incumbent less the gap tolerance: what they removed is only known to

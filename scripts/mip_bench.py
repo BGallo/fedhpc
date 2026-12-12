@@ -138,7 +138,8 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
                                                   "lp_iterations", "lp_seconds", "strong_iterations",
                                                   "heuristic_solutions", "root_lp_algorithm", "time",
                                                   "network_rows", "implied_integers",
-                                                  "lp_restores_updated", "lp_restores_refactored")}
+                                                  "lp_restores_updated", "lp_restores_refactored",
+                                                  "lp_failures", "unresolved_leaves")}
                     | {"work": st.get("work"), "work_phase": {k[5:]: v for k, v in st.items() if k.startswith("work.")},
                        "peak_rss_mb": _peak_rss_mb()})
     if solver.startswith("highs"):
