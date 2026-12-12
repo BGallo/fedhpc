@@ -513,7 +513,9 @@ private:
         if (cut_tries_ < 16) return;
         const double spent = (double)cut_work_ / (double)std::max(1LL, work_now() - work0_);
         if (4 * cut_gains_ < cut_tries_ || spent > 0.3) cut_period_ = std::min<long long>(cut_period_ * 2, 1 << 16);
-        else if (2 * cut_gains_ > cut_tries_) cut_period_ = std::max<long long>(opt_.tree_cut_frequency, cut_period_ / 2);
+        // (at least 1: a period of 0 - halved from 1 - doubled stays 0, and
+        // separation could never back off again)
+        else if (2 * cut_gains_ > cut_tries_) cut_period_ = std::max<long long>({1LL, (long long)opt_.tree_cut_frequency, cut_period_ / 2});
         stats_.tree_cut_period = cut_period_;
         cut_tries_ = cut_gains_ = 0;
     }
@@ -1595,9 +1597,17 @@ private:
                 }
                 cut_work_ += work_now() - wc0;
                 const double before = lp_obj;
+                // productive: the round closed a real share of the node's gap
+                // to the cutoff (rows that only nudge the bound slow every
+                // later LP: rmatr100-p10, 1211 tree cuts, same tree, twice the
+                // time); without a cutoff, any clear rise
+                const double rise = st2 == LP_OPTIMAL ? lp().objective() - before : 0.0;
+                const double co = cutoff();
                 const bool gained = st2 == LP_INFEASIBLE ||
-                                    (st2 == LP_OPTIMAL && (lp().objective() >= cutoff() ||
-                                                           lp().objective() - before > 1e-4 * (1.0 + std::fabs(before))));
+                                    (st2 == LP_OPTIMAL && (lp().objective() >= co ||
+                                                           (std::isfinite(co) && opt_.tree_cut_gap_close
+                                                                ? rise >= 0.01 * (co - before)
+                                                                : rise > 1e-4 * (1.0 + std::fabs(before)))));
                 adapt_cut_period(gained);
                 if (st2 == LP_INFEASIBLE) {
                     ++stats_.infeasible_nodes;
