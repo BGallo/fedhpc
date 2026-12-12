@@ -923,7 +923,7 @@ private:
                               // the restarted search's counters (strong_iterations, dive_iterations were lost)
                               "strong_iterations", "dive_iterations", "degeneracy_checks", "degenerate_nodes",
                               "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
-                              "cuts_aged", "cuts_readded", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves"})
+                              "cuts_aged", "cuts_readded", "cuts_restored", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
@@ -2419,7 +2419,7 @@ private:
         add("conflict_rows", es.conflict_rows), add("conflict_analyses", es.conflict_analyses), add("conflict_failed", es.conflict_failed), add("conflict_global", es.conflict_global), add("conflict_lits", es.conflict_lits), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
         add("sb_orbital_children", es.sb_orbital_children), add("sb_orbital_fixed", es.sb_orbital_fixed), add("sb_children_empty", es.sb_children_empty); add("degenerate_duals", es.degenerate_duals), add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
         stats_.ints["cut_pool_hits"] += pool_.store_hits(), stats_.ints["cut_pool_stored"] = (long long)pool_.stored();
-        add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
+        add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded), add("cuts_restored", es.cuts_restored);
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <memory>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 #include "../lp/solver.hpp"
@@ -507,12 +508,13 @@ public:
         // saved row -> current row (base rows map to themselves)
         std::vector<int> cur_of(m_old, -1);
         for (int r = 0; r < m0_; ++r) cur_of[r] = r;
+        // (by lookup: rows that come back keep their ids, out of order)
         const std::vector<long long>& ids = *cut_ids_;
-        for (size_t a = 0, b = 0; a < old_ids.size() && b < ids.size();) {   // both ascending
-            if (old_ids[a] == ids[b]) cur_of[m0_ + a] = m0_ + (int)b, ++a, ++b;
-            else if (old_ids[a] < ids[b]) ++a;
-            else ++b;
-        }
+        std::unordered_map<long long, int> pos;
+        pos.reserve(ids.size() * 2);
+        for (size_t b = 0; b < ids.size(); ++b) pos.emplace(ids[b], (int)b);
+        for (size_t a = 0; a < old_ids.size(); ++a)
+            if (auto it = pos.find(old_ids[a]); it != pos.end()) cur_of[m0_ + a] = m0_ + it->second;
         std::vector<char> st(m + ns, 0);   // rows not in the saved state: basic
         std::vector<char> fresh(m, 1);
         std::vector<double> wv(m + ns, 1.0);
@@ -572,7 +574,8 @@ public:
     // Cut rows aged past limit whose logical is basic now leave the LP (its
     // basis stays valid, its point unchanged); returned for a pool
     // (pinned: per cut row, kept anyway - a stored basis holds it tight)
-    std::vector<LpRow> remove_aged(int limit, const std::vector<char>* pinned = nullptr) {
+    // (ids_out: the removed rows' cut ids, in the same order)
+    std::vector<LpRow> remove_aged(int limit, const std::vector<char>* pinned = nullptr, std::vector<long long>* ids_out = nullptr) {
         std::vector<int> rows;
         for (int r = m0_; r < S_.rows(); ++r)
             if (r - m0_ < (int)ages_.size() && ages_[r - m0_] >= limit && S_.var_status(r) == 0 &&
@@ -580,6 +583,8 @@ public:
                 rows.push_back(r);
         std::vector<LpRow> out;
         for (int r : rows) out.push_back(cuts_[r - m0_]);
+        if (ids_out)
+            for (int r : rows) ids_out->push_back((*cut_ids_)[r - m0_]);
         if (!rows.empty()) remove_rows(rows);
         return out;
     }
@@ -622,8 +627,10 @@ public:
     double row_lo(int r) const { return row_lo_[r]; }
     double row_hi(int r) const { return row_hi_[r]; }
 
-    // append rows; returns the first new row's index
-    int add_rows(const std::vector<LpRow>& rows) {
+    // append rows; returns the first new row's index. ids: the rows' cut
+    // ids when they come back (a row the LP shed by age, its id kept so
+    // stored bases that had it map to it again); empty: new ids
+    int add_rows(const std::vector<LpRow>& rows, const std::vector<long long>& reuse_ids = {}) {
         if (rows.empty()) return S_.rows();
         fedlp::Solver::NewRows nr;
         for (const LpRow& r : rows) {
@@ -639,9 +646,10 @@ public:
         const int first = S_.add_rows(nr);
         ++rebuilds_;
         auto ids = std::make_shared<std::vector<long long>>(*cut_ids_);
-        for (const LpRow& r : rows) {
+        for (size_t k = 0; k < rows.size(); ++k) {
+            const LpRow& r = rows[k];
             cuts_.push_back(r), row_lo_.push_back(r.lo), row_hi_.push_back(r.hi);
-            ids->push_back(next_id_++), ages_.push_back(0);
+            ids->push_back(k < reuse_ids.size() ? reuse_ids[k] : next_id_++), ages_.push_back(0);
         }
         cut_ids_ = std::move(ids);
         return first;
@@ -772,7 +780,8 @@ private:
     bool have_rows_ = false;
     std::vector<double> row_lo_, row_hi_;   // problem-space row bounds (base rows, then cuts)
     std::vector<LpRow> cuts_;
-    // stable ids of the cut rows (ascending; a new snapshot at every change,
+    // stable ids of the cut rows (in row order: ascending but for rows that
+    // came back with their old ids; a new snapshot at every change,
     // shared with the states saved meanwhile) and their ages
     std::shared_ptr<const std::vector<long long>> cut_ids_ = std::make_shared<std::vector<long long>>();
     long long next_id_ = 0;

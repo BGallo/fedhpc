@@ -133,3 +133,33 @@ def test_forced_repairs_happen(monkeypatch):
         P, _ = random_ip(rng, rng.randint(4, 8), rng.randint(6, 12), box=rng.choice([2, 3]), mixed=True)
         n += solve(P, **Q).stats.get("repaired_postsolve", 0)
     assert n > 0
+
+
+# ------------------------------------------------ cut rows restored by id
+_RESTORE = dict(cut_age_restore=True, cut_age_limit=1, tree_cut_frequency=1, tree_cut_max_depth=100,
+                presolve=False, heuristics=False)
+
+
+def _restore_problem(seed):
+    rng = random.Random(9100 + seed)
+    P, _ = random_ip(rng, rng.randint(12, 16), rng.randint(20, 26), box=3, mixed=True)
+    return P
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_cut_age_restore_keeps_the_optimum(seed):
+    """Aged cut rows leaving the LP (age limit 1, cuts at every node) and
+    coming back under their old ids for a node's stored basis
+    (cut_age_restore): the optimum of the plain solve."""
+    P = _restore_problem(seed)
+    ref = solve(P, **Q)
+    r = solve(P, **_RESTORE, **Q)
+    assert r.status == ref.status
+    if r.status == "optimal":
+        assert r.objective == pytest.approx(ref.objective, rel=1e-6, abs=1e-6)
+        assert P.is_feasible(r.x)
+
+
+def test_cut_age_restore_is_exercised():
+    """(The test above does restore rows.)"""
+    assert sum(solve(_restore_problem(s), **_RESTORE, **Q).stats.get("cuts_restored", 0) for s in range(20)) > 0

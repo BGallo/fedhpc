@@ -166,6 +166,7 @@ struct SearchStats {
     long long sb_orbital_children = 0, sb_orbital_fixed = 0, sb_children_empty = 0;   // sb_child_domain
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
+    long long cuts_restored = 0;                    // ... took back for a node's stored basis (cut_age_restore)
     double strong_seconds = 0.0;
     // phase -> (seconds, LP pivots)
     std::map<std::string, std::pair<double, long long>> time;
@@ -434,7 +435,54 @@ private:
         if (opt_.inject_lp_fail_every > 0 && node % opt_.inject_lp_fail_every == 0) return true;
         return std::find(opt_.inject_lp_fail_nodes.begin(), opt_.inject_lp_fail_nodes.end(), node) != opt_.inject_lp_fail_nodes.end();
     }
-    std::vector<LpRow> stash_;   // cut rows the LP shed by age (they come back when violated)
+    // cut rows the LP shed by age, with their cut ids (they come back when
+    // violated, or with cut_age_restore when a node's stored basis had them tight)
+    std::vector<LpRow> stash_;
+    std::vector<long long> stash_ids_;
+    std::unordered_map<long long, size_t> stash_pos_;   // id -> index in stash_
+    void stash_push(LpRow&& r, long long id) {
+        stash_pos_[id] = stash_.size();
+        stash_.push_back(std::move(r)), stash_ids_.push_back(id);
+    }
+    // takes stash_[k] out (the last one moves into its place)
+    LpRow stash_take(size_t k, long long* id = nullptr) {
+        LpRow r = std::move(stash_[k]);
+        if (id) *id = stash_ids_[k];
+        stash_pos_.erase(stash_ids_[k]);
+        if (k + 1 != stash_.size()) {
+            stash_[k] = std::move(stash_.back()), stash_ids_[k] = stash_ids_.back();
+            stash_pos_[stash_ids_[k]] = k;
+        }
+        stash_.pop_back(), stash_ids_.pop_back();
+        return r;
+    }
+    void stash_trim(size_t cap) {
+        if (stash_.size() <= cap) return;
+        const size_t drop = stash_.size() - cap;
+        stash_.erase(stash_.begin(), stash_.begin() + drop);
+        stash_ids_.erase(stash_ids_.begin(), stash_ids_.begin() + drop);
+        stash_pos_.clear();
+        for (size_t k = 0; k < stash_ids_.size(); ++k) stash_pos_[stash_ids_[k]] = k;
+    }
+    // cut_age_restore: the stashed rows a stored basis had tight come back
+    // (their old ids) before it is installed
+    void restore_tight_rows(const LpState& s) {
+        if (!s.cut_ids || stash_.empty()) return;
+        const size_t m0 = (size_t)lp().base_rows();
+        if (m0 + s.cut_ids->size() > s.status.size()) return;
+        std::vector<LpRow> rows;
+        std::vector<long long> ids;
+        for (size_t a = 0; a < s.cut_ids->size(); ++a) {
+            if (s.status[m0 + a] == 0) continue;
+            auto it = stash_pos_.find((*s.cut_ids)[a]);
+            if (it == stash_pos_.end()) continue;   // in the LP (or gone for good)
+            long long id;
+            rows.push_back(stash_take(it->second, &id)), ids.push_back(id);
+        }
+        if (rows.empty()) return;
+        stats_.cuts_restored += (long long)rows.size();
+        lp().add_rows(rows, ids);
+    }
 
     // the propagator: level 0 is the root domain when prop_base_ok_, and
     // the segments of stack_ are applied above it (each from its level)
@@ -1258,7 +1306,10 @@ private:
                              nodes, node.depth, bad, dbg_x[bad], lb[bad], ub[bad], cutoff());
             }
             sync_lp(prop_, lp());
-            if (!warm && node.basis) lp().set_state(*node.basis);
+            if (!warm && node.basis) {
+                if (opt_.cut_age_restore) restore_tight_rows(*node.basis);
+                lp().set_state(*node.basis);
+            }
             int st;
             // the dual stops once the node's LP value provably passes the
             // cutoff (HiGHS's objective bound): the node is pruned either way
@@ -1441,21 +1492,20 @@ private:
                     // the basis no longer maps and the node starts from the
                     // current one (neos-1445765: queue nodes 239 -> 486 pivots)
                     std::vector<char> pinned;
-                    if (opt_.cut_age_pin) {
+                    const bool pin_rows = opt_.cut_age_pin && !opt_.cut_age_restore;
+                    if (pin_rows) {
                         const std::vector<long long>& ids = lp().cut_ids();
                         pinned.assign(ids.size(), 0);
                         const int m0 = lp().base_rows();
+                        std::unordered_map<long long, size_t> pos;   // (ids out of order once rows come back)
+                        for (size_t b = 0; b < ids.size(); ++b) pos.emplace(ids[b], b);
                         auto pin = [&](const Node& nd) {
                             if (!nd.basis || !nd.basis->cut_ids) return;
                             const std::vector<long long>& old = *nd.basis->cut_ids;
                             if ((size_t)m0 + old.size() > nd.basis->status.size()) return;
-                            for (size_t a = 0, b = 0; a < old.size() && b < ids.size();) {   // both ascending
-                                if (old[a] == ids[b]) {
-                                    if (nd.basis->status[m0 + a] != 0) pinned[b] = 1;
-                                    ++a, ++b;
-                                } else if (old[a] < ids[b]) ++a;
-                                else ++b;
-                            }
+                            for (size_t a = 0; a < old.size(); ++a)
+                                if (nd.basis->status[m0 + a] != 0)
+                                    if (auto it = pos.find(old[a]); it != pos.end()) pinned[it->second] = 1;
                         };
                         // every open node's basis (the default): the counts kept by
                         // store_basis, no walk over the open list
@@ -1477,10 +1527,11 @@ private:
                         if (nxt) pin(*nxt);
                         }
                     }
-                    std::vector<LpRow> gone = lp().remove_aged(opt_.cut_age_limit, opt_.cut_age_pin ? &pinned : nullptr);
+                    std::vector<long long> gone_ids;
+                    std::vector<LpRow> gone = lp().remove_aged(opt_.cut_age_limit, pin_rows ? &pinned : nullptr, &gone_ids);
                     stats_.cuts_aged += (long long)gone.size();
-                    for (LpRow& r : gone) stash_.push_back(std::move(r));
-                    if (stash_.size() > 20000) stash_.erase(stash_.begin(), stash_.begin() + (stash_.size() - 20000));
+                    for (size_t k = 0; k < gone.size(); ++k) stash_push(std::move(gone[k]), gone_ids[k]);
+                    stash_trim(20000);
                 }
             }
             // cuts in the tree: globally valid rows appended to the LP (the
@@ -1500,6 +1551,7 @@ private:
             const int sep_rounds = sep_queue ? std::max(1, opt_.tree_cut_rounds) : 1;
             for (int sr = 0; sr < sep_rounds && separate_here && (long long)lp().cut_count() < cut_cap_; ++sr) {
                 std::vector<LpRow> rows;
+                std::vector<long long> back_ids;   // (the stashed rows', first in rows)
                 const long long ws0 = work_now();
                 {
                     Timer t(*this, "tree_cuts");
@@ -1512,9 +1564,8 @@ private:
                         // their bound went out and in again every few nodes (neos5)
                         const double viol = std::max(r.lo - act, act - r.hi);
                         if (viol > 1e-5 * std::sqrt(std::max(nrm, 1e-12)) + 1e-9) {
-                            rows.push_back(std::move(stash_[k]));
-                            stash_[k] = std::move(stash_.back());
-                            stash_.pop_back();
+                            long long id;
+                            rows.push_back(stash_take(k, &id)), back_ids.push_back(id);
                             ++stats_.cuts_readded;
                         } else {
                             ++k;
@@ -1534,7 +1585,8 @@ private:
                     adapt_cut_period(false);
                     break;
                 }
-                lp().add_rows(rows);
+                if (!opt_.cut_age_restore) back_ids.clear();   // (new ids, as before)
+                lp().add_rows(rows, back_ids);
                 int st2;
                 const long long wc0 = work_now();
                 {

@@ -533,6 +533,13 @@ FEDMIP_OPTION(BOTH, int, tree_cut_rounds, 10)
 // aged tree cuts tight in a stored basis stay (search.hpp)
 FEDMIP_OPTION(BOTH, bool, cut_age_pin, true)
 // ... of this many open nodes with the best bounds
+// aged tree cut rows leave the LP even when tight in some open node's
+// stored basis (no cut_age_pin); a node taken from the queue gets back,
+// from the stash and under their old ids, the rows its own basis had
+// tight, so that basis maps exactly. Without, rows tight in any open
+// basis stayed: tree LPs reached 2.6x the model's rows (timtab1,
+// neos-911970), a third to two thirds of them slack
+FEDMIP_OPTION(BOTH, bool, cut_age_restore, false)
 FEDMIP_OPTION(BOTH, int, cut_age_pin_nodes, 1073741824)
 FEDMIP_OPTION(SOLVER, long long, tree_cut_max_rows, 1000)
 FEDMIP_OPTION(SOLVER, int, tree_cuts_per_round, 50)
