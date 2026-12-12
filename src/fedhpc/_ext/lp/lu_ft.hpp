@@ -53,6 +53,7 @@ public:
         w_.assign(m, 0.0);
         if (lu_auto_) markowitz_ = false;
         nfac_ = 0, mk_early_ = 0, mk_ban_ = false;
+        u_edges_ = 0.0, l_etas_ = 0.0;
     }
 
     // Automatic choice between the left-looking LU and the Markowitz one
@@ -775,7 +776,7 @@ public:
         const double* val = M.col_val(j);
         nzf_.clear();
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        if (l_col_dense_ >= kHyperDensity) {
+        if (l_col_dense_ >= kHyperDensity || !l_sparse_ok()) {
             // the spike (L and R applied) has been dense: plain passes, then
             // its pattern by one scan (the heap of the sparse L solve paid
             // per entry it reached: with dense cut rows in the basis it was
@@ -800,7 +801,7 @@ public:
         // ftmp_, which the solves leave all zero (clear_rows), so only the
         // spike's entries are copied
         for (int i : nzf_) ftmp_[i] = v[i];
-        if (hyper() && (int)nzf_.size() * kSparseU < m_ && col_dense_ < kHyperDensity) {
+        if (hyper() && (int)nzf_.size() * kSparseU < m_ && col_dense_ < kHyperDensity && u_sparse_ok()) {
             // the same buffer as the last call, untouched since (the simplex's
             // alpha): zero outside the last result's pattern, cleared by it
             // instead of an O(m) fill (snp-02-004-104, 78 k rows: 8 % of the dual)
@@ -844,7 +845,7 @@ public:
     // columns it reaches; nzf_ holds x's pattern on entry
     void ftran_pattern(double* x) {
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        if (hyper() && (int)nzf_.size() * kSparse < m_ && l_inplace_dense_ < kHyperDensity) {
+        if (hyper() && (int)nzf_.size() * kSparse < m_ && l_inplace_dense_ < kHyperDensity && l_sparse_ok()) {
             for (int i : nzf_) seenf_[i] = 1;
             apply_L_sparse(x, nzf_, seenf_);
             apply_R_pattern(x, nzf_, seenf_);
@@ -858,13 +859,13 @@ public:
                 // cancelled to 0 - and the second visit must not overwrite)
                 for (int i : nzf_)
                     if (x[i] != 0.0) ftmp_[i] = x[i], x[i] = 0.0;
-                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity)
+                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok())
                     solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
                 else
                     solve_U(ftmp_.data(), x, &inplace_nz_, true);
             } else {
                 std::copy(x, x + m_, tmp_.begin());
-                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity) {
+                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok()) {
                     std::fill(x, x + m_, 0.0);
                     solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
                 } else {
@@ -1313,12 +1314,14 @@ private:
             if (eta_of_row_[i] >= 0) heap.push_back(eta_of_row_[i]);
         std::make_heap(heap.begin(), heap.end(), std::greater<int>());
         int last = -1;
+        long long popped = 0;
         while (!heap.empty()) {
             std::pop_heap(heap.begin(), heap.end(), std::greater<int>());
             const int k = heap.back();
             heap.pop_back();
             if (k == last) continue;
             last = k;
+            ++popped;
             const double vp = v[lpiv_[k]];
             fops_ += 8;   // the heap
             if (vp == 0.0) continue;
@@ -1332,7 +1335,14 @@ private:
                 }
             }
         }
+        note_l_etas(popped);
     }
+    // the L etas a solve uses (running mean): the heap pays ~16x a plain
+    // pass's cost an eta, so the sparse solve only while they stay under
+    // 1/16 of the etas (datt256's crossover: apply_L_sparse 24 %)
+    mutable double l_etas_ = 0.0;
+    void note_l_etas(long long k) const { l_etas_ = 0.9 * l_etas_ + 0.1 * (double)k; }
+    bool l_sparse_ok() const { return 16.0 * l_etas_ < (double)lpiv_.size(); }
 
     void clear() {
         lpiv_.clear(), lidx_.clear(), lval_.clear(), lstart_.assign(1, 0);
@@ -1352,11 +1362,14 @@ private:
     }
 
     void apply_L(double* v) const {
+        long long used = 0;
         for (size_t k = 0; k < lpiv_.size(); ++k) {
             const double vp = v[lpiv_[k]];
             if (vp == 0.0) continue;
+            ++used;
             for (int e = lstart_[k], f = lstart_[k + 1]; e < f; ++e) v[lidx_[e]] -= lval_[e] * vp;
         }
+        note_l_etas(used);
     }
     void apply_Lt(double* z) const {
         for (int k = (int)lpiv_.size() - 1; k >= 0; --k) {
@@ -1442,6 +1455,15 @@ private:
         ops_ += 2 * edges + 2 * (long long)topo.size();   // the DFS, then the solve over the same edges
     }
     long long ops() const override { return ops_; }
+    // the U solves' entries per call (a running mean over both kinds of
+    // solve): the hyper-sparse one walks them by a DFS through per-column
+    // heap blocks, ~4x the flat pass's cost an entry, so it is taken only
+    // while they stay under m/4. woodlands09's crossover (195 k rows,
+    // results 3.4 % dense, 66 k entries a solve): the DFS was 47 % of
+    // the push and 1.45x its pivot rate went to the flat pass
+    mutable double u_edges_ = 0.0;
+    void note_u_edges(long long ne) const { u_edges_ = 0.9 * u_edges_ + 0.1 * (double)ne; }
+    bool u_sparse_ok() const { return 4.0 * u_edges_ < (double)m_; }
     long long ops_ = 0;   // the hyper-sparse U solves' edges (CountingFactor's work)
     // U x = v over the reach of v's rows (rows); x zero on entry
     // clear_rows: zero each pivot row of v once read, leaving v all zero
@@ -1451,7 +1473,9 @@ private:
         startf_.clear();
         for (int p : rows)
             if (v[p] != 0.0) startf_.push_back(rowcol_[p]);
+        const long long ops0 = ops_;
         reach(startf_, false, topo_);
+        note_u_edges((ops_ - ops0 - 2 * (long long)topo_.size()) / 2);
         for (int c : topo_) {
             const double xc = v[prow_[c]] / diag_[c];
             if (clear_rows) v[prow_[c]] = 0.0;
@@ -1468,6 +1492,7 @@ private:
             solve_U_flat(v, x, nz, clear_rows);
             return;
         }
+        long long ne = 0;
         for (int i = (int)ord_.size() - 1; i >= 0; --i) {
             const int c = ord_[i];
             if (c < 0) continue;
@@ -1481,8 +1506,10 @@ private:
             if (clear_rows) v[p] = 0.0;
             x[c] = xc;
             if (nz) nz->push_back(c);
+            ne += (long long)ucol_[c].size();
             for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
         }
+        note_u_edges(ne);
     }
 
     // U as the factorization left it, flat and in rank order (fu_*): the
@@ -1522,6 +1549,7 @@ private:
         fu_ok_ = true;
     }
     void solve_U_flat(double* v, double* x, std::vector<int>* nz, bool clear_rows) const {
+        long long ne = 0;
         for (int i = (int)ord_.size() - 1; i >= fu_m_; --i) {   // columns the updates appended
             const int c = ord_[i];
             if (c < 0) continue;
@@ -1535,6 +1563,7 @@ private:
             if (clear_rows) v[p] = 0.0;
             x[c] = xc;
             if (nz) nz->push_back(c);
+            ne += (long long)ucol_[c].size();
             for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
         }
         const int* st = fu_start_.data();
@@ -1552,10 +1581,12 @@ private:
             if (clear_rows) v[p] = 0.0;
             x[c] = xc;
             if (nz) nz->push_back(c);
+            ne += st[k + 1] - st[k];
             for (int e = st[k], f = st[k + 1]; e < f; ++e) v[fr[e]] -= fv[e] * xc;
         }
         if (clear_rows)
             for (size_t t = fu_rt0_; t < rtarget_.size(); ++t) v[rtarget_[t]] = 0.0;
+        note_u_edges(ne);
     }
 };
 

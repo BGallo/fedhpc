@@ -44,3 +44,51 @@ def test_barrier_matches_simplex(seed, fix_face, chol):
     act = P.A @ x
     assert np.all(act >= P.row_lo - 1e-6) and np.all(act <= P.row_hi + 1e-6)
     assert np.all(x >= P.lb - 1e-7) and np.all(x <= P.ub + 1e-7)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_barrier_wide_fronts(seed):
+    """Dense rows make one wide front: the supernodal factor's packed SYRK
+    runs over several 32-column blocks and 256-wide k-chunks."""
+    rng = np.random.default_rng(seed)
+    m, n = 320, 700
+    A = sp.random(m, n, density=0.25, random_state=seed, format="csr")
+    x0 = rng.random(n)
+    act = A @ x0
+    lo, hi = act - rng.random(m), act + rng.random(m)
+    eq = rng.random(m) < 0.3
+    lo[eq] = hi[eq] = act[eq]
+    c = rng.normal(size=n)
+    P = MipProblem(A, lo, hi, np.zeros(n), np.full(n, 2.0), c, np.zeros(n, bool))
+    a = LpRelaxation(P, {"threads": 1}, network=False)
+    assert a.lp.solve() == 0
+    for chol in (1, 2):
+        b = LpRelaxation(P, {"threads": 1, "ipm_chol": chol}, network=False)
+        sb = b.lp.barrier(60.0)
+        info = b.lp.ipm_info()
+        assert info["status"] == 0 and sb == 0, info
+        assert abs(a.objective - b.objective) <= 1e-6 * (1 + abs(a.objective))
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_barrier_iterative_kkt(seed):
+    """Normal equations by preconditioned CG (diagonal, then a max-volume
+    basis preconditioner), forced on: the same optimum as the simplex."""
+    rng = np.random.default_rng(seed)
+    m, n = 120, 300
+    A = sp.random(m, n, density=0.05, random_state=seed, format="csr")
+    x0 = rng.random(n)
+    act = A @ x0
+    lo, hi = act - rng.random(m), act + rng.random(m)
+    eq = rng.random(m) < 0.4
+    lo[eq] = hi[eq] = act[eq]
+    c = rng.normal(size=n)
+    P = MipProblem(A, lo, hi, np.zeros(n), np.full(n, 2.0), c, np.zeros(n, bool))
+    a = LpRelaxation(P, {"threads": 1}, network=False)
+    assert a.lp.solve() == 0
+    b = LpRelaxation(P, {"threads": 1, "ipm_iterative": 2}, network=False)
+    sb = b.lp.barrier(60.0)
+    info = b.lp.ipm_info()
+    assert info["iterative"] and info["cg_iterations"] > 0, info
+    assert sb == 0, info
+    assert abs(a.objective - b.objective) <= 1e-6 * (1 + abs(a.objective))

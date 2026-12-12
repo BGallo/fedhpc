@@ -23,8 +23,101 @@
 #include <cstdint>
 #include <numeric>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define FEDLP_CHOL_X86 1
+#endif
 
 namespace fedlp {
+
+// The dense kernel of the multifrontal factor (a lower SYRK):
+//   C[b ldc + a] -= sum_{k < nk} A[k lda + a] A[k lda + b],  b < nb, b <= a < nr
+// (A column-major; entries above the diagonal in the diagonal's 8-row
+// tile, a in [8 floor(b / 8), b), are written too: callers ignore or
+// clear them).
+// GotoBLAS-style: a k-chunk of the panel is packed into 8-row tiles
+// (contiguous, no TLB walk per k: the unpacked loop ran at 1 GFlop/s on
+// qap15's fronts), the 8 x 4 micro-kernel (AVX2/FMA by runtime dispatch;
+// the build targets baseline x86-64) streams L2-sized row chunks of it
+namespace chol_detail {
+constexpr int KC = 256, MT = 16;   // k-chunk; tiles (of 8 rows) per row chunk
+inline void kernel_scalar(const double* At, const double* Bt, int kc, double acc[4][8]) {
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 8; ++i) acc[j][i] = 0.0;
+    for (int k = 0; k < kc; ++k, At += 8, Bt += 8)
+        for (int j = 0; j < 4; ++j) {
+            const double l = Bt[j];
+            for (int i = 0; i < 8; ++i) acc[j][i] += l * At[i];
+        }
+}
+#ifdef FEDLP_CHOL_X86
+__attribute__((target("avx2,fma"))) inline void kernel_avx2(const double* At, const double* Bt, int kc, double acc[4][8]) {
+    __m256d c00 = _mm256_setzero_pd(), c01 = c00, c10 = c00, c11 = c00, c20 = c00, c21 = c00, c30 = c00, c31 = c00;
+    for (int k = 0; k < kc; ++k, At += 8, Bt += 8) {
+        const __m256d x0 = _mm256_loadu_pd(At), x1 = _mm256_loadu_pd(At + 4);
+        __m256d l = _mm256_broadcast_sd(Bt);
+        c00 = _mm256_fmadd_pd(l, x0, c00), c01 = _mm256_fmadd_pd(l, x1, c01);
+        l = _mm256_broadcast_sd(Bt + 1);
+        c10 = _mm256_fmadd_pd(l, x0, c10), c11 = _mm256_fmadd_pd(l, x1, c11);
+        l = _mm256_broadcast_sd(Bt + 2);
+        c20 = _mm256_fmadd_pd(l, x0, c20), c21 = _mm256_fmadd_pd(l, x1, c21);
+        l = _mm256_broadcast_sd(Bt + 3);
+        c30 = _mm256_fmadd_pd(l, x0, c30), c31 = _mm256_fmadd_pd(l, x1, c31);
+    }
+    _mm256_storeu_pd(acc[0], c00), _mm256_storeu_pd(acc[0] + 4, c01);
+    _mm256_storeu_pd(acc[1], c10), _mm256_storeu_pd(acc[1] + 4, c11);
+    _mm256_storeu_pd(acc[2], c20), _mm256_storeu_pd(acc[2] + 4, c21);
+    _mm256_storeu_pd(acc[3], c30), _mm256_storeu_pd(acc[3] + 4, c31);
+}
+#endif
+}  // namespace chol_detail
+inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, double* C, size_t ldc, std::vector<double>& pack) {
+    using namespace chol_detail;
+    if (nk <= 0 || nb <= 0) return;
+#ifdef FEDLP_CHOL_X86
+    static const bool fast = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+    const bool fast = false;
+#endif
+    const int nt = (nr + 7) / 8;
+    double acc[4][8];
+    for (int k0 = 0; k0 < nk; k0 += KC) {
+        const int kc = std::min(KC, nk - k0);
+        pack.resize((size_t)nt * kc * 8);
+        // pack: tile t holds rows 8t..8t+7, k-major (zeros past nr)
+        for (int t = 0; t < nt; ++t) {
+            double* P = &pack[(size_t)t * kc * 8];
+            const int a0 = 8 * t, na = std::min(8, nr - a0);
+            for (int k = 0; k < kc; ++k) {
+                const double* Ak = A + (size_t)(k0 + k) * lda + a0;
+                double* Pk = P + (size_t)k * 8;
+                int i = 0;
+                for (; i < na; ++i) Pk[i] = Ak[i];
+                for (; i < 8; ++i) Pk[i] = 0.0;
+            }
+        }
+        for (int tc = 0; tc < nt; tc += MT) {
+            const int tend = std::min(nt, tc + MT);
+            const int bend = std::min(nb, 8 * tend);
+            for (int b = 0; b < bend; b += 4) {
+                const int w = std::min(4, nb - b);
+                const double* Bt = &pack[(size_t)(b / 8) * kc * 8 + (b % 8)];
+                for (int t = std::max(tc, b / 8); t < tend; ++t) {
+#ifdef FEDLP_CHOL_X86
+                    if (fast) kernel_avx2(&pack[(size_t)t * kc * 8], Bt, kc, acc);
+                    else
+#endif
+                        kernel_scalar(&pack[(size_t)t * kc * 8], Bt, kc, acc);
+                    const int a0 = 8 * t, na = std::min(8, nr - a0);
+                    for (int j = 0; j < w; ++j) {
+                        double* Cj = C + (size_t)(b + j) * ldc + a0;
+                        for (int i = 0; i < na; ++i) Cj[i] -= acc[j][i];
+                    }
+                }
+            }
+        }
+    }
+}
 
 // Approximate minimum degree. adj[i]: i's neighbours (symmetric, no self
 // loops, no duplicates). Returns order[k] = the k-th row eliminated.
@@ -485,26 +578,35 @@ public:
                 }
                 ustk_.resize(off);
             }
-            // dense partial Cholesky of the front's first nc columns
-            for (int k = 0; k < nc; ++k) {
-                double* Fk = &F[(size_t)k * r];
-                double dg = Fk[k];
-                if (!(dg > tiny) || !(dg > rel_tiny * odg_[k])) {
-                    ++bad;
-                    Fk[k] = 1e64;
-                    for (int a = k + 1; a < r; ++a) Fk[a] = 0.0;
-                    continue;
+            // dense partial Cholesky of the front's first nc columns, left
+            // looking in blocks of 32: the block takes the columns before it
+            // through the kernel, then factors itself with rank-1 steps
+            for (int j0 = 0; j0 < nc; j0 += 32) {
+                const int w = std::min(32, nc - j0);
+                if (j0 > 0) {
+                    chol_syrk(&F[j0], r, j0, r - j0, w, &F[(size_t)j0 * r + j0], r, pack_);
+                    for (int j = 1; j < w; ++j)   // the kernel wrote above the diagonal
+                        for (int a = j0 + (j & ~7); a < j0 + j; ++a) F[(size_t)(j0 + j) * r + a] = 0.0;
                 }
-                dg = std::sqrt(dg);
-                Fk[k] = dg;
-                const double inv = 1.0 / dg;
-                for (int a = k + 1; a < r; ++a) Fk[a] *= inv;
-                // rank-1 update of the remaining columns of this supernode
-                for (int j = k + 1; j < nc; ++j) {
-                    const double lj = Fk[j];
-                    if (lj == 0.0) continue;
-                    double* Fj = &F[(size_t)j * r];
-                    for (int a = j; a < r; ++a) Fj[a] -= lj * Fk[a];
+                for (int k = j0; k < j0 + w; ++k) {
+                    double* Fk = &F[(size_t)k * r];
+                    double dg = Fk[k];
+                    if (!(dg > tiny) || !(dg > rel_tiny * odg_[k])) {
+                        ++bad;
+                        Fk[k] = 1e64;
+                        for (int a = k + 1; a < r; ++a) Fk[a] = 0.0;
+                        continue;
+                    }
+                    dg = std::sqrt(dg);
+                    Fk[k] = dg;
+                    const double inv = 1.0 / dg;
+                    for (int a = k + 1; a < r; ++a) Fk[a] *= inv;
+                    for (int j = k + 1; j < j0 + w; ++j) {
+                        const double lj = Fk[j];
+                        if (lj == 0.0) continue;
+                        double* Fj = &F[(size_t)j * r];
+                        for (int a = j; a < r; ++a) Fj[a] -= lj * Fk[a];
+                    }
                 }
             }
             // the update matrix: F22 - L21 L21' (columns nc..r-1), column
@@ -522,14 +624,11 @@ public:
                 for (int b = 0; b < ru; ++b) {
                     double* Ub = U + (size_t)b * ru;
                     const double* Fb = &F[(size_t)(nc + b) * r + nc];
-                    for (int a = b; a < ru; ++a) Ub[a] = Fb[a];
-                    for (int k = 0; k < nc; ++k) {
-                        const double* Fk = &F[(size_t)k * r + nc];
-                        const double lb = Fk[b];
-                        if (lb == 0.0) continue;
-                        for (int a = b; a < ru; ++a) Ub[a] -= lb * Fk[a];
-                    }
+                    std::copy(Fb + b, Fb + ru, Ub + b);
                 }
+                // (above the diagonal of columns b+1..b+3 the kernel writes
+                // what the extend-add never reads)
+                chol_syrk(&F[nc], r, nc, ru, ru, U, ru, pack_);
                 us.push_back({s, off});
             }
         }
@@ -579,7 +678,7 @@ private:
     const std::vector<int>* cpos_ = nullptr;
     const std::vector<double>* cval_ = nullptr;
     std::vector<int> arstart_, arcol_, artk_, loc_;
-    std::vector<double> odg_;
+    std::vector<double> odg_, pack_;
     std::vector<double> front_, ustk_;
     mutable std::vector<double> work_;
 };

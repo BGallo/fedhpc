@@ -249,7 +249,7 @@ PYBIND11_MODULE(_fedlp, mod) {
             d["dense_rows"] = r.dense_rows, d["primal_obj"] = r.primal_obj, d["dual_obj"] = r.dual_obj;
             d["supernodal"] = r.supernodal, d["correctors"] = r.correctors;
             d["dense_cols"] = r.dense_cols, d["cg_iterations"] = r.cg_iterations;
-            d["rel_tiny_on"] = r.rel_tiny_on;
+            d["rel_tiny_on"] = r.rel_tiny_on, d["iterative"] = r.iterative;
             d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
             d["crossover_fixed"] = S.crossover_fixed_;
             d["crossover_skipped"] = S.crossover_skipped_;
