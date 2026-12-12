@@ -96,13 +96,19 @@ struct MipModel {
     // |c| rhs / |a_j| or |c| bound (an equality row: exactly the row's value).
     // neos-911970: 48 slacks s >= sum a x - 6.5 (a in cents), step 0.01.
     double objective_step() const {
-        std::vector<double> cs;
+        // (value, weight): a term of the objective and the largest magnitude
+        // it is multiplied by (1 for a constant). The lattice's error bound
+        // below needs both: a value within rounding of a multiple of the
+        // step still moves the objective off the lattice by the residual
+        // times the column's value
+        std::vector<std::pair<double, double>> terms;
         std::vector<int> cnt, row_of, ent_of;
         bool counted = false;
+        auto mag = [&](int j) { return std::max(std::fabs(lb[j]), std::fabs(ub[j])); };
         for (int j = 0; j < n; ++j) {
             if (c[j] == 0) continue;
             if (integer[j]) {
-                cs.push_back(std::fabs(c[j]));
+                terms.push_back({std::fabs(c[j]), mag(j)});
                 continue;
             }
             if (!counted) {
@@ -129,21 +135,24 @@ struct MipModel {
                 else return 0.0;
                 const double bnd = below ? lb[j] : ub[j];
                 if (!std::isfinite(bnd)) return 0.0;
-                cs.push_back(std::fabs(cj * bnd));
+                terms.push_back({std::fabs(cj * bnd), 1.0});
             }
             const double r = std::fabs(cj / aj);
-            cs.push_back(r * std::fabs(rhs));
+            terms.push_back({r * std::fabs(rhs), 1.0});
             for (int f = rstart[i]; f < rstart[i + 1]; ++f) {
                 if (f == e) continue;
                 if (!integer[col[f]]) return 0.0;
-                cs.push_back(r * std::fabs(val[f]));
+                terms.push_back({r * std::fabs(val[f]), mag(col[f])});
             }
         }
-        cs.erase(std::remove(cs.begin(), cs.end(), 0.0), cs.end());
+        std::vector<double> cs;
+        for (const auto& t : terms)
+            if (t.first != 0.0) cs.push_back(t.first);
         if (cs.empty()) return 1.0;
         std::sort(cs.begin(), cs.end());
         cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
-        for (long long s = 1; s <= 1000; ++s) {
+        double step = 0.0;
+        for (long long s = 1; s <= 1000 && step == 0.0; ++s) {
             bool ok = true;
             for (double v : cs) {
                 const double w = (double)s * v;
@@ -159,17 +168,40 @@ struct MipModel {
                 while (b) a %= b, std::swap(a, b);
                 g = a;
             }
-            return g > 0 ? (double)g / (double)s : 0.0;
+            if (g <= 0) return 0.0;
+            step = (double)g / (double)s;
         }
-        return 0.0;
+        if (step == 0.0) return 0.0;
+        // the lattice is only claimed when its worst-case error over the
+        // domain - each term's residual against the nearest multiple of the
+        // step times its weight - stays far below the bound rounding's
+        // tolerance (1e-6): a cost 3 + 5e-10 on a column up to 1e7 is 5e-3
+        // off the lattice, and rounding bounds up to it would pass the optimum
+        if (!(lattice_error(terms, step) <= kLatticeTol)) return 0.0;
+        return step;
+    }
+    static constexpr double kLatticeTol = 1e-7;
+    static double lattice_error(const std::vector<std::pair<double, double>>& terms, double step) {
+        double err = 0.0;
+        for (const auto& [v, w] : terms) {
+            const double r = std::fabs(v - std::nearbyint(v / step) * step);
+            if (r == 0.0) continue;
+            if (!std::isfinite(w)) return INFINITY;   // (an unbounded column with any residual)
+            err += r * w;
+        }
+        return err;
     }
     // integer costs on integer columns only: every node bound rounds up
+    // (the costs within rounding of integers, their error over the domain
+    // bounded as in objective_step)
     bool objective_is_integral() const {
+        std::vector<std::pair<double, double>> terms;
         for (int j = 0; j < n; ++j) {
             if (c[j] == 0) continue;
             if (!integer[j] || !(std::fabs(c[j] - std::nearbyint(c[j])) < 1e-9)) return false;
+            terms.push_back({c[j], std::max(std::fabs(lb[j]), std::fabs(ub[j]))});
         }
-        return true;
+        return lattice_error(terms, 1.0) <= kLatticeTol;
     }
 
     void finish() {
@@ -193,6 +225,15 @@ struct MipModel {
         return v;
     }
     double reported(double v) const { return maximize ? -v : v; }
+    // a candidate solution as the solver and the tree search take it (one
+    // copy): integers rounded, every column clipped to its bounds, then
+    // feasible within feas_tol / int_tol
+    bool candidate(std::vector<double>& y, double feas_tol, double int_tol) const {
+        if ((int)y.size() != n) return false;
+        for (int j : int_idx) y[j] = std::nearbyint(y[j]);
+        for (int j = 0; j < n; ++j) y[j] = std::min(std::max(y[j], lb[j]), ub[j]);
+        return feasible(y.data(), feas_tol, int_tol);
+    }
 
     // MipProblem.is_feasible: every row and bound violation at most tol
     // relative to 1 + |the bound|, integrality within int_tol; NaN fails
@@ -229,6 +270,33 @@ struct MipModel {
 
 private:
     mutable std::shared_ptr<const Csc> csc_;
+};
+
+// The objective's pruning rules, shared by the solver and the tree search
+// (one copy: they must agree on bounds and cutoffs). With a lattice (the
+// objective takes offset + multiples of step: MipModel::objective_step,
+// objective_is_integral) bounds round up to it and the cutoff is the next
+// lattice value below the incumbent; otherwise the gap tolerances apply.
+struct ObjectiveRules {
+    bool lattice = false;
+    double step = 1.0, offset = 0.0;
+    double gap_abs = 1e-6, gap_rel = 1e-4;
+    // the LP value's rounding error grows with its size: an absolute 1e-6
+    // took piperout-08's 125055.000007 to a bound of 125056, above the
+    // optimum 125055 (no incumbent ever found then)
+    static double tol(double v) { return std::max(1e-6, 1e-9 * std::fabs(v)); }
+    double round_bound(double v) const {
+        if (lattice && std::isfinite(v)) return std::ceil((v - offset - tol(v)) / step) * step + offset;
+        return v;
+    }
+    double gap_tol(double inc) const { return std::max(gap_abs, gap_rel * std::max(1.0, std::fabs(inc))); }
+    bool gap_closed(double inc, double bound) const { return std::isfinite(inc) && inc - bound <= gap_tol(inc); }
+    double cutoff(double inc) const {
+        if (!std::isfinite(inc)) return INFINITY;
+        // (an incumbent off the lattice - a lattice column above its least
+        // value - rounds up to it first: a better point sits below that)
+        return lattice ? round_bound(inc) - step + tol(inc) : inc - gap_tol(inc);
+    }
 };
 
 }  // namespace fedmip

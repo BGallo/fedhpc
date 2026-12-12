@@ -234,7 +234,9 @@ struct Callbacks {
     std::function<std::vector<LpRow>(const std::vector<double>& x)> separate;
     // a last check on a candidate feasible here (the solver's: feasible in
     // the original model after postsolve); false rejects it
-    std::function<bool(const std::vector<double>& x)> accept;
+    // x acceptable as a solution; obj: the objective of the point reported
+    // for it (a repaired postsolve's may differ from x's)
+    std::function<bool(const std::vector<double>& x, double& obj)> accept;
 };
 
 // root reduced costs for reduced-cost fixing (MipSolver._save_root_duals)
@@ -325,12 +327,11 @@ public:
     bool try_solution(const std::vector<double>& x, const std::string& source) {
         if ((int)x.size() != P_.n) return false;
         std::vector<double> y(x);
-        for (int j : P_.int_idx) y[j] = std::nearbyint(y[j]);
-        for (int j = 0; j < P_.n; ++j) y[j] = std::min(std::max(y[j], P_.lb[j]), P_.ub[j]);
-        if (!P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol)) return false;
-        const double v = P_.objective(y.data());
+        if (!P_.candidate(y, opt_.feas_tol, opt_.int_tol)) return false;
+        double v = P_.objective(y.data());
         if (!(v < inc_obj_ - 1e-9)) return false;
-        if (cb_.accept && !cb_.accept(y)) return false;
+        if (cb_.accept && !cb_.accept(y, v)) return false;
+        if (!(v < inc_obj_ - 1e-9)) return false;   // (a repaired point's own objective)
         inc_obj_ = v, inc_ = std::move(y);
         ++stats_.solutions[source];
         if (cb_.incumbent) cb_.incumbent(inc_, inc_obj_, source);
@@ -535,24 +536,14 @@ private:
         const long long w = opt_.work_limit > 0 ? (long long)(share * opt_.work_limit) : (long long)(share * opt_.time_limit * opt_.work_rate);
         return Budget(std::min(deadline_, safety), work_now() + w);
     }
-    static double int_obj_tol(double v) { return std::max(1e-6, 1e-9 * std::fabs(v)); }
-    double round_bound(double v) const {
-        // the LP value's rounding error grows with its size: an absolute
-        // 1e-6 took piperout-08's 125055.000007 to a bound of 125056, above
-        // the optimum 125055 (no incumbent ever found then)
-        if (opt_.int_obj && std::isfinite(v)) {
-            const double st = opt_.obj_step > 0 ? opt_.obj_step : 1.0;
-            return std::ceil((v - P_.offset - int_obj_tol(v)) / st) * st + P_.offset;
-        }
-        return v;
+    // (model.hpp ObjectiveRules: the same rules as the solver's)
+    ObjectiveRules rules() const {
+        return ObjectiveRules{opt_.int_obj, opt_.obj_step > 0 ? opt_.obj_step : 1.0, P_.offset, opt_.gap_abs, opt_.gap_rel};
     }
-    double gap_tol() const { return std::max(opt_.gap_abs, opt_.gap_rel * std::max(1.0, std::fabs(inc_obj_))); }
-    bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
-    double cutoff() const {
-        if (!std::isfinite(inc_obj_)) return INFINITY;
-        // (an incumbent off the step's lattice rounds up to it first)
-        return opt_.int_obj ? round_bound(inc_obj_) - (opt_.obj_step > 0 ? opt_.obj_step : 1.0) + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
-    }
+    double round_bound(double v) const { return rules().round_bound(v); }
+    double gap_tol() const { return rules().gap_tol(inc_obj_); }
+    bool gap_closed(double bound) const { return rules().gap_closed(inc_obj_, bound); }
+    double cutoff() const { return rules().cutoff(inc_obj_); }
     long long total_iterations() const { return opt_.iterations0 + lp_iterations(); }
 
     void poll() {

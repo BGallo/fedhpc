@@ -505,6 +505,7 @@ public:
             }
             stats_.have_presolve = true, stats_.presolve = pr.stats;
             post_ = std::move(pr.post);
+            if (pr.stats.status == "unbounded") return unbounded_if_feasible();
             if (pr.stats.status != "reduced")
                 return result(pr.stats.status, false, pr.stats.status == "infeasible" ? INFINITY : -INFINITY);
             P_ = std::move(pr.reduced);
@@ -558,6 +559,7 @@ public:
             const double st = P.objective_step();
             if (st > 0) int_obj_ = true, obj_step_ = st;
         }
+        stats_.reals["objective_step"] = int_obj_ ? obj_step_ : 0.0;   // (0: no objective lattice)
         prop_ = std::make_unique<Propagator>(P.m, P.n, P.rstart, P.col, P.val, P.row_lo, P.row_hi, P.integer);
         prop_->opt.feas_tol = o.feas_tol;
         prop_->reset(P.lb.data(), P.ub.data());
@@ -657,7 +659,7 @@ public:
         // validated incumbents were dropped on root-LP timeouts)
         if (st != LP_OPTIMAL && past_deadline()) return result("time_limit", have_inc_, trivial);
         if (st == LP_INFEASIBLE) return result("infeasible", false, INFINITY);
-        if (st == LP_UNBOUNDED) return result("unbounded", false, -INFINITY);
+        if (st == LP_UNBOUNDED) return unbounded_if_feasible();
         if (st != LP_OPTIMAL) return result("numerical", have_inc_, -INFINITY);   // numerical: keep what was found
         double root_obj = round_bound(lp_->objective());
         sched_lb_ = std::max(sched_lb_, root_obj);
@@ -917,22 +919,12 @@ private:
         }
     };
 
-    static double int_obj_tol(double v) { return std::max(1e-6, 1e-9 * std::fabs(v)); }
-    double round_bound(double v) const {
-        // the LP value's rounding error grows with its size: an absolute
-        // 1e-6 took piperout-08's 125055.000007 to a bound of 125056, above
-        // the optimum 125055 (no incumbent ever found then)
-        if (int_obj_ && std::isfinite(v)) return std::ceil((v - P_.offset - int_obj_tol(v)) / obj_step_) * obj_step_ + P_.offset;
-        return v;
-    }
-    double gap_tol() const { return std::max(opt_.gap_abs, opt_.gap_rel * std::max(1.0, std::fabs(inc_obj_))); }
-    bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
-    double cutoff() const {
-        if (!std::isfinite(inc_obj_)) return INFINITY;
-        // (an incumbent off the step's lattice - a lattice column above its
-        // least value - rounds up to it first: a better point sits below that)
-        return int_obj_ ? round_bound(inc_obj_) - obj_step_ + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
-    }
+    // (model.hpp ObjectiveRules: the same rules as the tree search's)
+    ObjectiveRules rules() const { return ObjectiveRules{int_obj_, obj_step_, P_.offset, opt_.gap_abs, opt_.gap_rel}; }
+    double round_bound(double v) const { return rules().round_bound(v); }
+    double gap_tol() const { return rules().gap_tol(inc_obj_); }
+    bool gap_closed(double bound) const { return rules().gap_closed(inc_obj_, bound); }
+    double cutoff() const { return rules().cutoff(inc_obj_); }
 
     // ------------------------------------------------------- incumbents
     // MipSolver._try: rounded on the integers, clipped to the bounds, taken
@@ -940,17 +932,30 @@ private:
     // A point feasible in the presolved model can violate the original by
     // more than feas_tol once postsolve expands it (substitutions scale the
     // error: sp150x300d's incumbent was 2.4e-6 off a row): checked there
-    bool feasible_in_original(const std::vector<double>& y) {
+    // y feasible in the original model (postsolved), or repaired there; obj
+    // becomes the objective of the point that will be reported - a repaired
+    // one re-solves the continuous columns and its objective differs from
+    // y's, so pruning and the reported objective must use it (in P_'s
+    // minimisation sense: P0_'s value less the offset presolve folded away)
+    bool feasible_in_original(const std::vector<double>& y, double& obj) {
         std::vector<double> x0 = post_.expand(y);
-        if (P0_.feasible(x0.data(), opt_.feas_tol, opt_.int_tol)) return true;
+        obj = P_.objective(y.data());
+        // (tests: FEDMIP_FORCE_REPAIR sends every point through the repair)
+        const bool force_repair = std::getenv("FEDMIP_FORCE_REPAIR") != nullptr;
+        if (!force_repair && P0_.feasible(x0.data(), opt_.feas_tol, opt_.int_tol)) return true;
         ++stats_.ints["rejected_postsolve"];
         if (repair_in_original(y, x0)) {
             ++stats_.ints["repaired_postsolve"];
+            obj = original_objective(x0);
             inc_key_ = y, inc_orig_ = std::move(x0);
             return true;
         }
         return false;
     }
+    // an original-space point's objective in P_'s (minimisation) terms: P0_'s
+    // objective is its own; presolve keeps values (P_.objective(y) ==
+    // P0_.objective(expand(y)) for an exact postsolve), maximisation shared
+    double original_objective(const std::vector<double>& x0) const { return P0_.objective(x0.data()); }
     // HiGHS's repair (HighsMipSolverData::transformNewIntegerFeasibleSolution):
     // y's integers fixed and the continuous columns re-solved, x0 becoming
     // the point the original takes. First over the presolved model, its LP
@@ -994,12 +999,11 @@ private:
         if ((int)x.size() != P_.n) return false;
         if (tree_) return tree_->try_solution(x, source);
         std::vector<double> y(x);
-        for (int j : P_.int_idx) y[j] = std::nearbyint(y[j]);
-        for (int j = 0; j < P_.n; ++j) y[j] = std::min(std::max(y[j], P_.lb[j]), P_.ub[j]);
-        if (!P_.feasible(y.data(), opt_.feas_tol, opt_.int_tol)) return false;
-        const double v = P_.objective(y.data());
-        if (!(v < inc_obj_ - 1e-9)) return false;
-        if (!feasible_in_original(y)) return false;
+        if (!P_.candidate(y, opt_.feas_tol, opt_.int_tol)) return false;
+        if (!(P_.objective(y.data()) < inc_obj_ - 1e-9)) return false;
+        double v;
+        if (!feasible_in_original(y, v)) return false;
+        if (!(v < inc_obj_ - 1e-9)) return false;   // (a repaired point's own objective)
         inc_obj_ = v, inc_ = std::move(y), have_inc_ = true, start_inc_ = false;
         ++stats_.heuristic_solutions[source];
         char buf[160];
@@ -1162,6 +1166,36 @@ private:
 
     // MipSolver._restart: the problem restricted to the root domain solved
     // again from presolve, with the incumbent's value as cutoff
+    // An unbounded LP relaxation (or presolve's unbounded column) makes the
+    // MIP unbounded only if it has a feasible point (rational data: a
+    // feasible MIP with an unbounded relaxation is unbounded); without one it
+    // is infeasible. The original model with a zero objective decides it:
+    // a point - "unbounded" (that point returned); infeasible - "infeasible";
+    // neither within the limits - "infeasible_or_unbounded". (A zero
+    // objective cannot be unbounded: no recursion.)
+    SolveResult unbounded_if_feasible() {
+        MipModel F = P0_;
+        std::fill(F.c.begin(), F.c.end(), 0.0);
+        F.offset = 0.0;
+        SolverOptions so = opt_;
+        const double left = std::chrono::duration<double>(deadline_ - Clock::now()).count();
+        so.time_limit = std::max(1.0, left);
+        if (work_limit_ > 0) so.work_limit = std::max(0.05 * work_limit_, work_limit_ - (double)work());
+        so.cutoff = INFINITY;
+        so.verbose = false;
+        log("unbounded relaxation: checking feasibility", true);
+        MipSolver sub(F, so, cb_);
+        SolveResult r = sub.solve();
+        stats_.ints["unbounded_check_nodes"] = r.nodes;
+        SolveResult out = result(r.status == "infeasible" ? "infeasible" : r.have_x ? "unbounded" : "infeasible_or_unbounded", false,
+                                 r.status == "infeasible" ? INFINITY : -INFINITY);
+        if (r.have_x && r.status != "infeasible") {
+            out.x = r.x, out.have_x = true;
+            out.objective = out.bound = P0_.maximize ? INFINITY : -INFINITY;   // (unbounded along the relaxation's ray)
+        }
+        return out;
+    }
+
     SolveResult do_restart(double root_obj) {
         MipModel Q = P_;
         Q.lb = root_lb_, Q.ub = root_ub_;
@@ -2714,7 +2748,7 @@ private:
         cb.log = [this](const std::string& msg) { log(msg, true); };
         cb.poll = cb_.poll;
         if (opt_.tree_cut_frequency > 0 || opt_.tree_cut_queue) cb.separate = [this](const std::vector<double>& x) { return separate_in_tree(x); };
-        cb.accept = [this](const std::vector<double>& x) { return feasible_in_original(x); };
+        cb.accept = [this](const std::vector<double>& x, double& obj) { return feasible_in_original(x, obj); };
         tree_ = &tree;
         SearchResult sr;
         try {
