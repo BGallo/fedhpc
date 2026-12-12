@@ -683,6 +683,11 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         res.cg_iterations += it;
         k_cg_max = std::max(k_cg_max, it);
+        if (std::getenv("FEDLP_CG_LOG")) {
+            double rn = 0.0;
+            for (double a2 : k_r) rn = std::max(rn, std::fabs(a2));
+            std::fprintf(stderr, "      cg %d steps, rel residual %.2e, prec %d, %.1fs\n", it, rn / rn0, kp_mode, secs());
+        }
         v = k_x;
     };
     auto factorize = [&](const std::vector<double>& dinv, double reg, double tiny, bool row_rel = false) {
