@@ -2549,7 +2549,10 @@ private:
         so.tree_cut_max_rows = queue ? std::min(o.tree_cut_max_rows, o.tree_cut_queue_rows) : o.tree_cut_max_rows;
         so.cut_age_limit = queue && o.cut_age_limit <= 0 ? 10 : o.cut_age_limit;
         if (queue) so.tree_cut_max_depth = std::max(so.tree_cut_max_depth, 1 << 20);   // every depth (HiGHS)
-        so.tree_cut_adaptive = o.tree_cut_adaptive, so.cut_cap_root = o.cut_cap_root, so.degenerate_duals = o.degenerate_duals;
+        so.tree_cut_adaptive = o.tree_cut_adaptive, so.cut_cap_root = o.cut_cap_root;
+        // not on schedule structure: the extra fixings changed AF_N50_M2_R4's
+        // tree for the worse (754 -> 1295 nodes, 47 -> 77 s; kh22 lost it)
+        so.degenerate_duals = o.degenerate_duals && !sched_struct;
         so.obj_propagation = o.obj_propagation;
         so.dual_proofs = o.dual_proofs;
         return so;
