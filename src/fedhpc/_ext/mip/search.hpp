@@ -48,96 +48,55 @@
 #include "mps.hpp"
 #include "tableau_cuts.hpp"
 
+#include "options_scope.hpp"
+
 namespace fedmip {
 
-// SearchOptions' fields, for option dictionaries: X(type, name)
-#define FEDMIP_SEARCH_OPTION_FIELDS(X)                                                                  \
-    X(double, time_limit) X(double, elapsed0) X(long long, node_limit) X(double, gap_rel)               \
-    X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(bool, stop_at_work_limit) X(long long, node_cold_cap) X(double, sb_degeneracy) X(bool, sb_highs) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(int, sb_highs_reliability) X(bool, branch_hybrid)                              \
-    X(double, gap_abs) X(double, int_tol) X(double, feas_tol) X(bool, int_obj) X(double, obj_step) X(bool, heuristics)      \
-    X(int, dive_frequency) X(double, dive_budget_ratio) X(long long, dive_budget_start)                 \
-    X(int, rins_frequency) X(int, schedule_frequency) X(int, reliability) X(int, strong_candidates)     \
-    X(long long, strong_iteration_limit) X(double, strong_budget_ratio)                                 \
-    X(long long, strong_budget_start) X(double, plunge_gap) X(long long, max_stored_bases)              \
-    X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
-    X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, sb_child_bounds) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
-    X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(bool, degenerate_duals) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
-    X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, pool_aging) X(int, pool_age_limit) X(int, pool_soft_limit) X(bool, symmetry)
+// SearchOptions' own fields (the shared ones come from options.def), for
+// option dictionaries: X(type, name)
+#define FEDMIP_SEARCH_OWN_OPTION_FIELDS(X) \
+    X(double, elapsed0) X(double, work_limit) X(bool, stop_at_work_limit) \
+    X(long long, node_cold_cap) X(bool, int_obj) X(double, obj_step) X(int, rins_frequency) \
+    X(int, schedule_frequency) X(double, restart_min_fixed) X(long long, restart_tree_nodes) X(bool, verbose) \
+    X(long long, iterations0) X(int, user_frequency) X(bool, degenerate_duals) X(int, tree_cut_max_depth) \
+    X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_queue) X(double, proof_max_share) \
+    X(long long, proof_max_rows) X(int, pool_age_limit) X(int, pool_soft_limit) X(bool, symmetry)
 
 struct SearchOptions {
-    double time_limit = 3600.0;      // of the whole solve (elapsed0 counts against it)
+    // the MipOptions fields the search takes as they are (options.def BOTH;
+    // MipSolver::search_options copies them)
+#define FEDMIP_OPTION(scope, T, name, def) FEDMIP_IF_BOTH_##scope(T name = def;)
+#include "options.def"
+#undef FEDMIP_OPTION
+    // the search's own, set by MipSolver::search_options from the solver's state
     double elapsed0 = 0.0;           // seconds the solve had used when the search started
     // the solve's work limit (work.hpp; the thread's meter counts the whole
     // solve's work), its nominal rate and the phases' wall safety factor
-    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
+    double work_limit = 0.0;
     bool stop_at_work_limit = false;   // the tree stops at work_limit (sub-MIPs: their budget)
     long long node_cold_cap = 0;       // a warm node LP past this many pivots goes on cold (0: never)
-    double sb_degeneracy = 0.0;        // no strong branching at a node LP this degenerate (HiGHS's 10; 0: off)
-    bool sb_highs = false;             // HiGHS's reliability branching (budget, sliding reliability, every candidate)
-    int sb_highs_reliability = 8;      // its observations a direction (mip_pscost_minreliable)
-    bool branch_hybrid = false;        // HiGHS's hybrid branching score (Pseudocosts::hybrid_score)
-    bool sb_dual_weights = false;
-    bool sb_child_domain = true;       // strong-branching children propagated and orbital-fixed (HiGHS strongBranch)      // exact DSE weights at the parent before strong branching (LpRelaxation::ensure_dual_weights)
-    long long node_limit = 1000000000LL;
-    double gap_rel = 1e-4, gap_abs = 1e-6;
     // a node LP past this many pivots (0: never) switches the tree's dual
     // perturbation to perturb_switch_mode and goes on from where it is
     long long perturb_switch_its = 0;
     int perturb_switch_mode = 2;
-    double int_tol = 1e-6, feas_tol = 1e-6;
     bool int_obj = false;            // integer costs on integer columns only: bounds round up
     double obj_step = 1.0;           // ... to a multiple of this (MipModel::objective_step)
-    bool heuristics = true;
-    int dive_frequency = 25;
-    double dive_budget_ratio = 0.1;
-    long long dive_budget_start = 5000;
     int rins_frequency = 0;          // 0: no RINS callback
     int schedule_frequency = 0;      // 0: no list-scheduling callback
-    int reliability = 4;
-    int strong_candidates = 6;
-    long long strong_iteration_limit = 100;
-    double strong_budget_ratio = 0.5;
-    long long strong_budget_start = 20000;
-    double plunge_gap = 0.02;
-    long long max_stored_bases = 4000;
-    bool conflicts = true;
-    int conflict_max_depth = 40, conflict_max_size = 12, conflict_batch = 25;
-    bool rc_fixing = true;
-    // reduced-cost fixing from every node LP, for its subtree (integer
-    // columns; an incumbent needed). Off: mixed A/B (general_v9, k50_v14)
-    bool node_rc_fixing = false;
-    bool sb_child_bounds = true;   // strong-branching child LP values as the children's bounds
-    bool node_objective_limit = true;   // node LPs stop at the cutoff (LP_CUTOFF)
-    bool restart = true;
     double restart_min_fixed = 0.3;
     long long restart_tree_nodes = 500;
     bool verbose = false;
-    double log_interval = 5.0;
     long long iterations0 = 0;       // LP pivots before the search (the root's), for the budgets
-    double time_branch_min_spread = 0.1;   // (with set_time_branching)
     int user_frequency = 0;                // nodes between "user" heuristic callbacks (0: never)
-    // cuts in the tree (with Callbacks::separate): every tree_cut_frequency
-    // nodes (0: never) at depth <= tree_cut_max_depth, until the LP holds
-    // tree_cut_max_rows of them; the node LP is re-solved with them
-    int tree_cut_frequency = 0;
     // HiGHS's node separation (HighsMipSolver's separateAndStoreBasis): at
     // every node taken from the queue (not a plunge child), rounds while
     // the last one raised the bound by over 1 % of what the rounds have
     // (HighsSeparation::separate), at most tree_cut_rounds
     bool tree_cut_queue = false;
-    int tree_cut_rounds = 10;
-    bool cut_age_pin = true;   // aged rows tight in an open node's stored basis stay in the LP
-    int cut_age_pin_nodes = 1 << 30;   // ... of the open nodes with the best bounds (pinning all won cls70)
     // cut rows slack at this many node LPs in a row leave the LP (0: never)
     int cut_age_limit = 0;
-    bool tree_cut_adaptive = true;
     int tree_cut_max_depth = 10;
     long long tree_cut_max_rows = 1000;
-    bool cut_cap_root = true;   // ... counted beyond the cut rows the search starts with
-    // the objective as a propagator row c'x <= cutoff (HiGHS's objective
-    // propagation): every node domain gets the incumbent's deductions
-    bool obj_propagation = true;
     // fault injection (tests): node LPs reported failed (LP_NUMERICAL) at
     // every k-th node / at the listed node numbers; set by the solver from
     // FEDMIP_INJECT_LP_FAIL
@@ -147,18 +106,8 @@ struct SearchOptions {
     // basic at a bound, by their reduced cost at another optimal dual
     // solution (HiGHS computeBasicDegenerateDuals)
     bool degenerate_duals = true;
-    // dual proofs of node LPs as propagator rows (HiGHS's conflict pool):
-    // 0 none, 1 infeasible nodes (Farkas), 2 also cut-off nodes (objective);
-    // at most 10 + proof_max_share n entries, proof_max_rows in all
-    int dual_proofs = 2;
     double proof_max_share = 0.1;
     long long proof_max_rows = 20000;
-    // learned rows (dual proofs, conflicts) age out of the propagator as in
-    // HiGHS's pools (Propagator::age_pool): proofs at pool_age_limit nodes
-    // from the queue without a deduction, conflicts at 5x that once more than
-    // pool_soft_limit live. Without, every proof stayed (markshare_4_0: 2.4 k
-    // proof rows over 4 model rows cut its nodes per second 3.4x)
-    bool pool_aging = false;
     int pool_age_limit = 30, pool_soft_limit = 10000;
     // symmetry handling (with set_symmetries): orbitopal and orbital fixing
     // at every node (HiGHS's)
@@ -182,8 +131,17 @@ inline bool set_option(SearchOptions& o, const std::string& name, double v) {
         o.f = static_cast<T>(v); \
         return true;             \
     }
-    FEDMIP_SEARCH_OPTION_FIELDS(FEDMIP_SET)
+    FEDMIP_SEARCH_OWN_OPTION_FIELDS(FEDMIP_SET)
 #undef FEDMIP_SET
+#define FEDMIP_OPTION(scope, T, f, def) FEDMIP_IF_BOTH_##scope(FEDMIP_SET(T, f))
+#define FEDMIP_SET(T, f)         \
+    if (name == #f) {            \
+        o.f = static_cast<T>(v); \
+        return true;             \
+    }
+#include "options.def"
+#undef FEDMIP_SET
+#undef FEDMIP_OPTION
     return false;
 }
 

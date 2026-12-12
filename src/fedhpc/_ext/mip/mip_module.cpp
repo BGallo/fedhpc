@@ -872,6 +872,20 @@ void bind_search(py::module_& mod) {
 }  // namespace
 
 PYBIND11_MODULE(_fedmip, mod) {
+    // options.def's public entries (MipOptions fields): (name, kind, default)
+    // in table order; kind "float", "int" or "bool"
+    mod.def("option_table", []() {
+        py::list out;
+        auto kind = [](const char* t) {
+            const std::string s(t);
+            return s == "bool" ? "bool" : s == "double" ? "float" : "int";
+        };
+#define FEDMIP_OPTION(scope, T, name, def) \
+    FEDMIP_IF_PUBLIC_##scope(out.append(py::make_tuple(#name, kind(#T), py::cast(static_cast<T>(def))));)
+#include "options.def"
+#undef FEDMIP_OPTION
+        return out;
+    });
     mod.def(
         "feasibility_jump",
         [](int m, int n, arr<int> indptr, arr<int> indices, arr<double> data, arr<double> row_lo, arr<double> row_hi,

@@ -45,364 +45,12 @@
 
 namespace fedmip {
 
-// MipOptions' numeric and boolean fields: X(type, name)
-#define FEDMIP_SOLVER_OPTION_FIELDS(X)                                                                         \
-    X(double, time_limit) X(double, work_limit) X(double, work_rate) X(double, work_wall_factor) X(int, threads)  \
-    X(long long, node_limit) X(double, gap_rel) X(double, gap_abs) X(double, int_tol)     \
-    X(double, feas_tol) X(bool, presolve) X(int, cut_rounds) X(int, cuts_per_round) X(bool, gomory)             \
-    X(bool, covers) X(bool, cmir) X(bool, path_cuts) X(bool, zerohalf) X(bool, fj) X(long long, fj_work) X(int, fj_engine) X(bool, time_branching)   \
-    X(double, time_branch_min_spread) X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size)   \
-    X(int, conflict_batch) X(bool, cliques) X(long long, clique_probe_budget) X(bool, clique_propagation)       \
-    X(int, cut_stall_rounds) X(int, cut_stall_rounds_cheap) X(double, cut_gain_share) X(double, cut_frac_drop)  \
-    X(double, cut_move) X(double, cut_cheap_lp_seconds) X(int, cut_rounds_expensive) X(long long, cut_cheap_max_nnz) \
-    X(double, cut_min_improvement) X(double, cut_time_share) X(bool, heuristics) X(bool, rens)                  \
-    X(long long, rens_node_limit) X(double, rens_time_share) X(bool, rens_rounded) X(double, rens_rounded_target) X(bool, rins) X(bool, rins_before_rens) X(int, rins_frequency)               \
-    X(long long, rins_node_limit) X(double, rins_total_share) X(int, dive_frequency) X(double, fp_time_share)   \
-    X(bool, schedule_heuristic) X(bool, schedule_before_cuts) X(double, schedule_root_share) X(int, schedule_frequency)                       \
-    X(double, dive_budget_ratio) X(long long, dive_budget_start) X(int, reliability) X(int, strong_candidates)  \
-    X(long long, strong_iteration_limit) X(double, strong_budget_ratio) X(long long, strong_budget_start)       \
-    X(double, plunge_gap) X(long long, max_stored_bases) X(bool, network_lp) X(double, root_primal_ratio)       \
-    X(double, root_phase1_cap) X(double, root_phase1_cap_network) X(double, root_wide_ratio)                    \
-    X(double, root_phase1_time_share) X(double, root_dual_first_cap) X(double, root_dual_first_time_share) X(int, root_barrier) X(double, root_barrier_flow_share) X(bool, root_barrier_network) X(double, root_barrier_time_share) X(double, root_barrier_probe_pivots) X(double, root_barrier_probe_share) X(bool, root_barrier_work_cap) X(bool, node_dual_perturb) X(int, root_dual_perturb_mode) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(double, root_phase1_cap_wide) X(bool, verbose) X(double, log_interval)  \
-    X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(bool, work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, sb_child_bounds) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(bool, restart_count_cut_fixings) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill) X(bool, restart_cap_rounds) X(bool, recut_continue) X(bool, branch_hybrid) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(bool, sub_heuristics) X(int, sub_depth) X(bool, sub_mip_cuts) X(bool, restart_cuts_lp) X(bool, pool_aging) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(bool, dominated_parallel) X(bool, dual_worst)   \
-    X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
-    X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
-    X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows) X(bool, dual_implied) X(bool, degenerate_duals)
-
 struct SolverOptions {
-    double time_limit = 3600.0;
-    // Phases' budgets are shares of the work limit (work.hpp: deterministic
-    // units), time_limit x work_rate unless work_limit is set; each phase
-    // also stops at work_wall_factor x its share of the time (a safety net
-    // for components whose work is underestimated). The time limit alone
-    // ends the solve.
-    double work_limit = 0.0, work_rate = 4e8, work_wall_factor = 4.0;
-    // threads for the solve (work.hpp Worker tasks; 1: all inline). The
-    // result depends on the count, never on the scheduling.
-    int threads = 1;
-    long long node_limit = 1000000000LL;
-    double gap_rel = 1e-4, gap_abs = 1e-6, int_tol = 1e-6, feas_tol = 1e-6;
-    bool presolve = true;
-    int cut_rounds = 200, cuts_per_round = 50;   // v39: 50 near-orthogonal cuts a round beat 200 (31 vs 28 solved)
-    // gomory: the GMI separator; off by default, tableau_cuts (HiGHS) takes
-    // its place (MIPLIB v46: 31 vs 29 solved, 54 vs 38 better objectives)
-    bool gomory = false, covers = true, cmir = true, zerohalf = true;
-    // HiGHS's path aggregation with lifted covers and c-MIR (cutgen.hpp)
-    bool path_cuts = true;
-    bool path_cut_rows = true;   // path cuts aggregate the LP's cut rows too (HiGHS's)
-    bool fj = true;
-    long long fj_work = 20000000;
-    // 0: fj.hpp (violated-row sampling); 1: fj_jump.hpp, the reference Feasibility
-    // Jump as HiGHS runs it (ns1116954: HiGHS's finds the zero-cost point at 1.6 s)
-    int fj_engine = 1;
-    bool time_branching = false;
-    double time_branch_min_spread = 0.1;
-    bool conflicts = true;
-    int conflict_max_depth = 40, conflict_max_size = 12, conflict_batch = 25;
-    bool cliques = true;
-    long long clique_probe_budget = 2000000;
-    bool clique_propagation = true;
-    int cut_stall_rounds = 4, cut_stall_rounds_cheap = 10;
-    double cut_gain_share = 0.02, cut_frac_drop = 0.05, cut_move = 0.1, cut_cheap_lp_seconds = 0.5;
-    int cut_rounds_expensive = 20;
-    long long cut_cheap_max_nnz = 50000;
-    double cut_min_improvement = 1e-4, cut_time_share = 0.1;
-    double cut_extend = 3.0;   // the root cut loop's budget and round cap stretch up to this while the bound rises (1: off)
-    // tableau rows past (10000 + n) / 10 structural entries (HiGHS skips
-    // them): 0 tried, 1 skipped, 2 tried until two root rounds in a row get
-    // under 10 % of their bound gain (dual x violation) from their cuts
-    int tableau_dense = 2;
-    bool heuristics = true, rens = true;
-    long long rens_node_limit = 300;
-    double rens_time_share = 0.2;
-    // RENS with too few integral LP values rounds the least fractional
-    // ones until this share is fixed (heuristics.hpp rens_bounds_rounded)
-    bool rens_rounded = true;
-    // HiGHS's RENS neighbourhood: an LP-guided dive narrowing integers to
-    // [floor, ceil] with backtracking (heuristics.hpp rens_bounds_dive), after
-    // the rounded attempts found nothing. Off: MIPLIB v52 better objective 13
-    // vs 25, no incumbent on toguru, proteindesign121/122, traininstance2 (its
-    // LP solves eat the root's heuristic time); timtab1 first incumbent 33 -> 3 s
-    bool rens_dive = false;
-    double rens_rounded_target = 0.6;   // HiGHS's first target
-    bool rins = true;
-    // root RINS around an incumbent found before RENS runs first: RINS after a
-    // RENS incumbent searches a neighbourhood inside the one RENS just searched
-    // (drayage-100-23: FJ incumbent, then RINS 110097 vs a RENS 114727 and a stuck tree)
-    bool rins_before_rens = true;
-    int rins_frequency = 50;
-    long long rins_node_limit = 500;
-    double rins_total_share = 0.15;
-    int dive_frequency = 25;
-    double fp_time_share = 0.05;
-    bool schedule_heuristic = true;
-    bool schedule_before_cuts = true;   // list scheduling from the root LP before the cut loop, restart at once if it fixes enough (schedfirst: Kramer +1)
-    double schedule_root_share = 0.03;
-    int schedule_frequency = 10;
-    double dive_budget_ratio = 0.1;
-    long long dive_budget_start = 5000;
-    int reliability = 4, strong_candidates = 6;
-    long long strong_iteration_limit = 100;
-    double strong_budget_ratio = 0.5;
-    long long strong_budget_start = 20000;
-    double plunge_gap = 0.02;
-    long long max_stored_bases = 4000;
-    bool network_lp = true;
-    double root_primal_ratio = 20.0, root_phase1_cap = 3.0, root_phase1_cap_network = 10.0;
-    double root_wide_ratio = 60.0, root_phase1_time_share = 0.1, root_phase1_cap_wide = 12.0;
-    double root_dual_first_cap = 5.0;   // the wide root LP races the dual first (root_lp)
-    double root_dual_first_time_share = 0.03;   // ... for at most this share of the time limit
-    // wide roots try the barrier after a dual probe (root_lp): 0 never, 1
-    // always, 2 when a scheduling structure (time-indexed or arc-flow) was
-    // found. Kramer (kr_v26/27): gap 2.8e-2 -> 5e-4 / 5.6e-2 -> 2.8e-2,
-    // solved even; MIPLIB 240 (v11/v12): 2 fewer solved when always on.
-    // 3: also when root_barrier_flow_share of the rows are flow conservation
-    // (arc-flow bin packing: BPP Hard28 root LP 79 s simplex, 3.9 s barrier)
-    int root_barrier = 3;
-    double root_barrier_flow_share = 0.3;
-    bool root_barrier_network = true;        // also on a network-form LP (time-indexed blocks)
-    double root_barrier_time_share = 0.3;      // ... for at most this share of the time limit
-    double root_barrier_probe_pivots = 3.0;    // the dual's probe first: rows x this many pivots
-    double root_barrier_probe_share = 0.03;    // ... and this share of the time limit
-    bool root_barrier_work_cap = true;         // the interior point within its share's work (false: its wall safety net only)
-    bool node_dual_perturb = true;      // the tree's LPs perturb costs in the dual as the root's do
-    // the dual's cost perturbation at the root (until the tree; -1: lp_options'):
-    // HiGHS's size (fedlp mode 1) took comp07-2idx's root LP from 50 k pivots
-    // to 4.1 k, mzzv11's 2.5 -> 1.0 s, but MIPLIB v22 lost 4 and gained 1
-    // (25 vs 28 solved): off
-    int root_dual_perturb_mode = 2;   // HiGHS initialiseCost + boxed flips, x10 (MIPLIB v48: 34 vs 31 with lp_options' mode 0)
-    bool tree_cut_adaptive = true;      // tree separation's period adapts to its success (search.hpp)
-    int cut_age_limit = 0;              // cut rows slack at this many node LPs in a row leave the tree's LP (0: never)
-    bool verbose = true;
-    double log_interval = 5.0;
-    bool sub_mip = false, rc_fixing = true, node_rc_fixing = true, restart = true;  // node_rc_fixing: mb8 151 vs 146
-    bool sb_child_bounds = true;   // strong-branching child LP values bound the children (HiGHS downNodeLb/upNodeLb)
-    bool lurking_bounds = true;   // reduced-cost fixing from every root LP (record_lurking)
-    // node LPs stop once their value provably passes the cutoff (fedlp's
-    // objective_limit, HiGHS's objective bound) instead of solving to optimality
-    bool node_objective_limit = true;
-    // on a schedule, an incumbent this close to the root bound (relative) skips
-    // the root dive and RENS (proof first)
-    double sched_proof_gap = 0.01;
-    // the root's LPs (root LP, cut rounds) restart cold under this perturbation
-    // mode when the dual stalls (fedlp dual_stall_mode; -1: never). comp07-2idx's
-    // cut LP 20.8 -> 4.5 s, neos-933966's root >30 -> 6.4 s; in the tree's warm
-    // solves it lost (v34, load-contaminated); root only, clean v35: comp07-2idx and
-    // fastxgemm-n2r6s0t2 incumbents worse (A/B), so
-    int root_dual_stall_mode = -1;  // 2 (HiGHS exact perturbation, cold restart on stall): v35 +1 solved, objectives 12 better vs 20 worse; off
-    bool cut_resolve_cold = false;   // a cut round's stalled warm re-solve restarts cold (fedlp's crash basis); off: the round budget ran out first on comp07-2idx
-    bool node_lp_cold = true;   // a warm node LP past 3x the cold root LP's pivots goes on cold (search.hpp)
-    bool cut_warm_perturb = true;  // the root cut loop's re-solves under the tree's dual perturbation mode
-    bool implied_int_round = true; // implied integers need no integral bounds: theirs are rounded in
-    bool cut_pool_store = true;    // unselected cuts stay in a pool, offered again while violated (HiGHS's cut pool)
-    int cut_pool_age_limit = 30;   // ... until this many calls without a violation
-    bool crash_in_solve = true;    // cold LP starts crash inside fedlp's solve (its slack-basis fallback applies)
-    // tableau rows scored from their B^-1 rows and tried best first, as
-    // HiGHS (tableau_cuts.hpp); false: every candidate, by fractionality
-    bool tableau_score = true;
-    bool tree_tableau_cuts = false; // tableau cuts in the tree's separation too (HiGHS; A/B pool1: cls70 49 -> 47 solved)
-    bool sb_highs = false;        // HiGHS's reliability branching scheme (search.hpp)
-    int sb_highs_reliability = 8;
-    // HiGHS's hybrid branching score: pseudocosts, then conflict, cutoff and
-    // inference scores weighted by the node LP's degeneracy (branching.hpp).
-    // neos-2978193-inde (proof only, cutoff = optimum): 15.6 k -> 25-29 k
-    // nodes in 90 s; that instance's gap is node separation (HiGHS with
-    // tableau + path off at nodes stalls at our -2.391033). mb6: 145 vs 144
-    // of 210 (ns1208400 2 copies won, mik 2 lost), mean gap 0.1100 vs
-    // 0.1172. On
-    bool branch_hybrid = true;
-    bool sb_dual_weights = false;   // strong branching's children reuse the parent's exact DSE weights
-    // RENS and RINS inside sub-MIPs too, to depth 16 (HiGHS: its sub-MIPs run
-    // their own, h80x6320d's optimum came from depth > 1); each level's budget
-    // is a share of its parent's
-    bool sub_heuristics = false;
-    int sub_depth = 0;             // sub-MIP nesting (set by sub_mip)
-    bool sb_child_domain = true;   // strong-branching children propagated and orbital-fixed (HiGHS's strongBranch; search.hpp)
-    bool sub_mip_cuts = false;      // RENS/RINS sub-MIPs get the LP's cut rows (HiGHS)
-    // a restart's kept cuts (on any model, not only schedules) go through its
-    // presolve as model rows, then leave the model and enter the root LP as
-    // cut rows the loop can age out (HiGHS: appendCutsToModel, then
-    // separateLpCutsAfterRestart); without, they stay model rows for good
-    bool restart_cuts_lp = false;
-    bool pool_aging = true;       // learned propagator rows (dual proofs, conflicts) age out as in HiGHS's pools
-    bool eq_probe = true;         // presolve: simple probing on single equations (PresolveOptions::eq_probe)
-    bool near_parallel = true;    // presolve: rows parallel but for singleton columns (PresolveOptions::near_parallel)
-    bool clique_subsume = true;   // presolve: HiGHS's clique merging (PresolveOptions::clique_subsume)
-    bool dominated_parallel = true;   // presolve: identical columns of different cost (PresolveOptions::dominated_parallel)
-    bool dual_worst = true;   // presolve: worst-case dual bounds (PresolveOptions::dual_worst)
-    double sb_degeneracy = 0.0;   // no strong branching at a node LP this dual degenerate (HiGHS's 10; 0: off - treeq2 neutral-negative)
-    // the tree stops at work_limit too (deterministic benches: the result does
-    // not depend on the machine's load; time_limit stays as a safety net)
-    bool work_stop = false;
-    bool sub_work_stop = true;  // a sub-MIP's tree stops at its work limit (its budget), not only the wall clock
-    // the dual's cost perturbation in every LP of a schedule (-1: lp_options').
-    // HiGHS's size (fedlp mode 1) on Kramer: node LPs of AF_N100_M5_R0 stalled
-    // 7-23 k pivots after one bound change; kr_v45 14.7 vs 15.4 s, AF_N50_M2_R4
-    // proven at 102 s. Everywhere it lost MIPLIB v28 (26 vs 29): schedules only
-    int sched_dual_perturb_mode = 1;
-    // the GMI rows' least fractionality. HiGHS's tableau separator takes 1e-3
-    // (1000 feastol); at 0.01 neos17's root, all at 0.002, gives no Gomory cut,
-    // but 1e-3 lost MIPLIB v24 (28 vs 29 solved, 22 vs 25 better objectives)
-    double gomory_min_frac = 0.01;
-    bool root_recut = true;       // another root cut loop over the domain the root heuristics fixed
-    // randomized rounding (HiGHS's) on the root LP's point before the cut
-    // loop (general MIP, no incumbent yet): HiGHS rounds the first root LP (randomized
-    // rounding) before separating, and the incumbent fixes by reduced cost
-    // between the rounds (nu25-pr12: HiGHS's first at 0.1 s, ours at 5.3 s)
-    // (erf1, MIPLIB cls70 60 s + 1 permutation: 100 vs 99 of 140, same
-    // gaps, flips both ways: off)
-    bool early_fixprop = false;
-    // tableau cuts also from basic logicals of integral rows at a
-    // fractional activity (HiGHS's isRowIntegral candidates). nu25-pr12
-    // root 53720 -> 53732 in half the rounds, but tsl1 (60 s + 1 perm):
-    // MIPLIB 97 vs 99 of 140, sgm 24.4 vs 23.3 (slower roots: ex10, irp,
-    // neos17), Kramer 88 = 88 with AF_N100_M2_R0_1#c1 left at bound 0: off
-    bool tableau_slacks = false;
-    // on a schedule, list scheduling from its priority orders (no LP point)
-    // before the root LP: an incumbent even when the root LP does not
-    // finish (TI_N100_M2_R0_1#c2 under bench load: root LP past 60 s, no
-    // incumbent and bound 0, where the root-LP schedule gives 471309 and
-    // Gurobi 802170). sbl1 (Kramer, 60 s + 2 col-permuted copies): 132 =
-    // 132 of 162; rescues TI_N100_M2_R0_1#c2 and AF_N100_M2_R0_1#c1 (no
-    // incumbent -> one) but AF_N100_M2_R0_1#c2's root LP then misses the
-    // limit (bound 468704 -> 0): those roots sit at the limit under load. Off
-    bool schedule_before_lp = false;
-    // cut_extend goes on past the budget also while the last round passed
-    // CutProgress (HiGHS's stall test: the LP point still moves or turns
-    // less fractional), not only while the bound rises 0.1 %/round.
-    // snp-02-004-104 under a cutoff: rounds 4-5 moved the point but not the
-    // bound, the loop stopped at 5.8038e8 where rounds 6-8 reach 5.8678e8.
-    // cem1 (cls70 + Kramer, 60 s + 2 permuted copies): MIPLIB 139 vs 141 of
-    // 210 (hypothyroid-k1 3/3 -> 1/3: the longer loop eats its time), pd gap
-    // 0.320 -> 0.293, snp 1.1e-2 -> 1.2e-4; Kramer 132 = 132. Off
-    bool cut_extend_moving = false;
-    // the root's path separation (capped at 400 cuts a round, rows in index
-    // order) starts each round where the last one stopped: unitcal_7 hit the
-    // cap every round, its later rows never separated. mb4: 141 = 141 of
-    // 210, pd gap 0.312 -> 0.322. Off
-    bool path_rotate = false;
-    // a root restart once reduced-cost fixing has fixed this share of the
-    // integer columns. HiGHS restarts at 2.5 % (evaluateRootNode); 0.3 before:
-    // MIPLIB v35 objectives 28 better vs 16 worse at 0.025 (neos-860300 proven,
-    // HiGHS restarts there 8 times), 29 vs 30 solved within noise. On schedules
-    // it cost Kramer time (kr_v52 16.7 vs 16.1 s): 0.3 there
-    double restart_min_fixed = 0.025;
-    double sched_restart_min_fixed = 0.3;
-    double cut_max_parallelism = 0.1;    // a cut is skipped past this |cos| with one chosen (HiGHS: 0.1)
-    int root_cut_score_mode = 0;    // 1: HiGHS's pool score (violation / (active entries x their norm)), adaptive threshold
-    int root_cut_age_limit = 10;     // root cut rows basic this many rounds leave the LP (HiGHS's mip_lp_age_limit); 0: never
-    bool root_cut_rc_fixing = true;
-    bool restart_count_cut_fixings = false;   // the cut loop's reduced-cost fixings count toward a restart (w2 neutral: off)
-    // HiGHS's implied-bound cuts from lazy probing of fractional binaries
-    // (HighsImplications::separateImpliedBounds); probing within impl_probe_work
-    // propagator entry visits per nonzero over the root
-    bool implied_bound_cuts = true;
-    double impl_probe_work = 2000.0;
-    // symmetry handling in the tree (symmetry.hpp: HiGHS's detection,
-    // orbitopal and orbital fixing), detection within symmetry_time_share
-    // of the time limit
-    bool symmetry = true;
-    double symmetry_time_share = 0.05;
-    bool impl_probe_cutoff = true;    // root probing propagates the incumbent's cutoff (HiGHS)
-    bool impl_probe_tighten = true;   // a column's bounds over both sides of a probe become global (HiGHS)
-    // arc-flow bin packing / cutting stock (arcflow.hpp): a pure circulation
-    // with one costed back arc and covering rows gets the pattern
-    // column-generation bound and pattern rounding / diving before the root
-    // LP, within arcflow_time_share of the time limit
-    bool arcflow = true;
-    bool tree_root_basis = true;
-    // a node LP past this share of the root LP's pivots (at least 2000) moves the
-    // tree's dual perturbation to mode 2 (0: never)
-    double node_perturb_switch = 0.0;    // off: MIPLIB v50 neutral (6 vs 8 better objectives)
-    int fj_restarts = 8;            // Feasibility Jump runs (new seeds) until one is feasible
-    double arcflow_time_share = 0.1;
-    // HiGHS's machine-scheduling separator (machine_sched.hpp): big-M
-    // ordering rows -> single-machine release-date cuts and equal-binary cliques
-    bool machine_sched = false;
-    // HiGHS's tableau separator (tableau_cuts.hpp): tableau rows of fractional
-    // integer basics through the c-MIR / lifted-cover generator
-    bool tableau_cuts = true;
-    int clique_sep = 1;             // clique separation: 0 greedy, 1 HiGHS's Bron-Kerbosch, 2 both
-    int dual_proofs = 2;            // node LP dual proofs as propagator rows: 0 none, 1 infeasible, 2 and cut-off
-    bool obj_propagation = true;    // the tree propagates c'x <= cutoff (HiGHS's objective propagation)
-    int root_cut_propagation = 0;   // 1: root cuts join the propagator (HiGHS's cut pool propagation); 2: only short ones   // reduced-cost fixing between root cut rounds (HiGHS)
-    // a restart's problem takes the root's cut rows (HiGHS keeps its cut
-    // pool across restarts; without them AF_N50_M2_R4's second restart
-    // rooted at 155524 where the first root's cuts had reached 155673)
-    bool restart_warm = false;  // a restart's root LP from its parent's LP point (restartwarm A/B: Kramer 3.84 -> 4.22 s, neos17 lost; off)
-    bool restart_keep_cuts = true;
-    // ... also off schedules. mik-250-20-75-4: the first root's 200 rounds
-    // ended with 1-4 cuts a round; kept as model rows they put the restart's
-    // LP back on that vertex and every separator came back empty (bound
-    // -53674, unsolved at 60 s); separated afresh over the restart's
-    // presolved problem: -53153 after round 1, solved in 50 s. mb4 (cls70,
-    // 60 s + 2 permuted copies): 143 vs 141 of 210 (originals 51 vs 49: mik,
-    // nu25-pr12), pd gap 0.312 -> 0.308. Off: cuts kept on schedules only
-    bool restart_keep_cuts_general = false;
-    // bounds round up to, and the cutoff steps down by, the objective's step
-    // (MipModel::objective_step, HiGHS's objintscale) instead of 1.
-    // mb4: 141 = 141 of 210, gaps the same. Off
-    bool objective_step = true;
-    // RINS when the LP point and the incumbent agree on under half the open
-    // integers: the rest of its half fixed at the LP point's rounding through
-    // propagation (rins_fill_bounds; HiGHS's RINS dives to its fixing rate).
-    // timtab1: 17 k nodes, RINS never ran (general integers rarely agree);
-    // with it 955025 -> 798938. mb4: 140 vs 141 of 210, primal gap 0.223 ->
-    // 0.214, bound gap 0.121 -> 0.125. Off
-    bool rins_fill = false;
-    // a restart's root cut loop runs at most as many rounds as its parent's
-    // (HiGHS: maxSepaRounds = min(maxSepaRounds, nseparounds) before
-    // performRestart). h80x6320d: the root's ~51 rounds, the restart's 145
-    // (0.2 s each) took 6344 -> 6350 in 28 s; HiGHS's ends at 5.8 s.
-    // mb5 (cls70 + 2 permuted copies, 60 s): 145 vs 144 of 210 (neos-911970
-    // 2/3 -> 3/3, nw04; nubu, pg#p2 lost), mean gap 0.1173 vs 0.1175. On
-    bool restart_cap_rounds = true;
-    // root_recut's cut loop continues the first loop's progress test (its
-    // reference bound and round count) and round cap instead of starting
-    // afresh. h80x6320d: the recut ran 145 rounds of +0.04 each (6344 ->
-    // 6350, 28 s), each "progress" against its own small total. mb5: 145 vs
-    // 144 of 210 (nw04#p2 won, none lost), mean gap 0.1172 vs 0.1175. On
-    bool recut_continue = true;
-    int restart_cut_filter = 0;   // kr_v57: 1 27 vs 26 solved (noise); MIPLIB v40/v41 1 loses air05, ex9, n2seq36q; 2 weaker
-    bool branch_implied = false;   // the tree branches on implied integers too
-    // (internal) the original's last cut_rows_tail rows are a restart's cut
-    // rows: structure detection leaves them out
-    int cut_rows_tail = 0;
-    // (internal) RENS's lower-target retries; a restart of a schedule turns them off
-    bool rens_retry = true;
-    // a point the original model refuses after postsolve (long rows add up
-    // the reduced point's error) gets HiGHS's repair: its integers fixed in
-    // the original model and that LP solved; within this share of the time limit
-    double repair_time_share = 0.05;
-    // dual implied integers (cuts.hpp implied_integers' dual rule) for
-    // separation and bound rounding
-    bool dual_implied = true;
-    // node reduced-cost fixing with degenerate duals (search.hpp)
-    bool degenerate_duals = true;
-    // (internal) the problem a restart came from had a schedule structure (a
-    // restart does not re-detect it): sched_dual_perturb_mode holds there too
-    bool sched_hint = false;
-    int restart_max = 3, restart_depth = 0;
-    long long restart_tree_nodes = 500;
-    // on a schedule no tree restart (kr_v57: 27 vs 26 solved, AF_N50_M2_R0's second
-    // restart's root LP took 90k iterations)
-    long long sched_restart_tree_nodes = 0;
-    double cutoff = INFINITY;
-    int callback_frequency = 0;   // nodes between user-heuristic calls (0: never)
-    // cuts in the tree (search.hpp): globally valid separators (cover,
-    // clique, zero-half, c-MIR over the root domain) every
-    // tree_cut_frequency nodes (0: off) at depth <= tree_cut_max_depth,
-    // tree_cuts_per_round at a time, tree_cut_max_rows in all
-    int tree_cut_frequency = 0, tree_cut_max_depth = 10;
-    bool tree_cut_queue = true;    // separation at every node from the queue (HiGHS; search.hpp)
-    bool tree_cut_queue_sched = false;   // ... on schedule structure too (off: treeq2 lost Kramer)
-    bool cut_cap_root = true;      // the tree's cut-row cap counts beyond the root's cut rows (kasai: never separated)
-    long long tree_cut_queue_rows = 300;      // ... with at most this many cut rows in the LP (aged at 10)
-    int tree_cut_rounds = 10;
-    bool cut_age_pin = true;       // aged tree cuts tight in a stored basis stay (search.hpp)
-    int cut_age_pin_nodes = 1 << 30;
-    long long tree_cut_max_rows = 1000;
-    int tree_cuts_per_round = 50;
+    // the numeric and boolean options: options.def (one table for these,
+    // SearchOptions' shared fields and Python's MipOptions)
+#define FEDMIP_OPTION(scope, T, name, def) T name = def;
+#include "options.def"
+#undef FEDMIP_OPTION
     // not numbers
     std::string root_lp = "auto";   // "auto", "dual", "primal"
     PresolveOptions presolve_options;
@@ -416,7 +64,9 @@ inline bool set_option(SolverOptions& o, const std::string& name, double v) {
         o.f = static_cast<T>(v); \
         return true;             \
     }
-    FEDMIP_SOLVER_OPTION_FIELDS(FEDMIP_SET)
+#define FEDMIP_OPTION(scope, T, f, def) FEDMIP_IF_PUBLIC_##scope(FEDMIP_SET(T, f))
+#include "options.def"
+#undef FEDMIP_OPTION
 #undef FEDMIP_SET
     return false;
 }
@@ -2546,24 +2196,19 @@ private:
     SearchOptions search_options() const {
         const SolverOptions& o = opt_;
         SearchOptions so;
-        so.time_limit = o.time_limit, so.elapsed0 = elapsed(), so.node_limit = o.node_limit;
-        so.work_limit = work_limit_, so.work_rate = o.work_rate, so.work_wall_factor = o.work_wall_factor;
+        // the shared options as they are (options.def BOTH), then the search's own
+#define FEDMIP_OPTION(scope, T, f, def) FEDMIP_IF_BOTH_##scope(so.f = o.f;)
+#include "options.def"
+#undef FEDMIP_OPTION
+        so.elapsed0 = elapsed();
+        so.work_limit = work_limit_;
         so.stop_at_work_limit = (o.sub_mip && o.sub_work_stop) || o.work_stop;
-        so.sb_degeneracy = o.sb_degeneracy, so.sb_highs = o.sb_highs, so.sb_highs_reliability = o.sb_highs_reliability, so.branch_hybrid = o.branch_hybrid; so.pool_aging = o.pool_aging; so.sb_dual_weights = o.sb_dual_weights; so.sb_child_domain = o.sb_child_domain;
         so.node_cold_cap = o.node_lp_cold ? std::max(5000LL, 3 * root_lp_pivots_) : 0;
-        so.gap_rel = o.gap_rel, so.gap_abs = o.gap_abs, so.int_tol = o.int_tol, so.feas_tol = o.feas_tol;
-        so.int_obj = int_obj_, so.obj_step = obj_step_, so.heuristics = o.heuristics, so.dive_frequency = o.dive_frequency;
-        so.dive_budget_ratio = o.dive_budget_ratio, so.dive_budget_start = o.dive_budget_start;
+        so.int_obj = int_obj_, so.obj_step = obj_step_;
         so.rins_frequency = (o.rins && !o.sub_mip) ? o.rins_frequency : 0;
         so.schedule_frequency = (sched_ && o.schedule_heuristic) ? o.schedule_frequency : 0;
-        so.reliability = o.reliability, so.strong_candidates = o.strong_candidates;
-        so.strong_iteration_limit = o.strong_iteration_limit, so.strong_budget_ratio = o.strong_budget_ratio;
-        so.strong_budget_start = o.strong_budget_start, so.plunge_gap = o.plunge_gap;
         if (o.node_perturb_switch > 0 && !sched_lp_ && o.lp_options.dual_perturb_mode != 2)
             so.perturb_switch_its = std::max<long long>(2000, (long long)(o.node_perturb_switch * root_lp_pivots_));
-        so.max_stored_bases = o.max_stored_bases, so.conflicts = o.conflicts;
-        so.conflict_max_depth = o.conflict_max_depth, so.conflict_max_size = o.conflict_max_size;
-        so.conflict_batch = o.conflict_batch, so.rc_fixing = o.rc_fixing, so.node_rc_fixing = o.node_rc_fixing;
         // fault injection for tests: FEDMIP_INJECT_LP_FAIL = "every:K" or
         // "nodes:a,b,..." (the main search only, not sub-MIPs), restricted to
         // restart depth d by FEDMIP_INJECT_LP_FAIL_DEPTH = d (-1: any restarted search)
@@ -2585,13 +2230,11 @@ private:
                 }
             }
         }
-        so.sb_child_bounds = o.sb_child_bounds;
-        so.node_objective_limit = o.node_objective_limit;
-        so.restart = o.restart, so.restart_min_fixed = restart_frac(), so.restart_tree_nodes = (sched_ || o.sched_hint) ? o.sched_restart_tree_nodes : o.restart_tree_nodes;
-        so.verbose = o.verbose && !o.sub_mip, so.log_interval = o.log_interval;
-        so.iterations0 = lp_->iterations(), so.time_branch_min_spread = o.time_branch_min_spread;
+        so.restart_min_fixed = restart_frac(), so.restart_tree_nodes = (sched_ || o.sched_hint) ? o.sched_restart_tree_nodes : o.restart_tree_nodes;
+        so.verbose = o.verbose && !o.sub_mip;
+        so.iterations0 = lp_->iterations();
         so.user_frequency = cb_.user_heuristic ? o.callback_frequency : 0;
-        so.tree_cut_frequency = o.tree_cut_frequency, so.tree_cut_max_depth = o.tree_cut_max_depth;
+        so.tree_cut_max_depth = o.tree_cut_max_depth;
         // (gating it on the share of the gap the root's cuts closed failed:
         // after a restart the kept cuts are in the root LP, and against an
         // early incumbent the share is tiny where it helps - 2026-12-04)
@@ -2600,16 +2243,13 @@ private:
         // LPs cost hundreds of pivots and the root's cuts close little there)
         const bool sched_struct = (bool)sched_ || o.sched_hint;
         const bool queue = o.tree_cut_queue && !o.sub_mip && (o.tree_cut_queue_sched || !sched_struct);
-        so.tree_cut_queue = queue, so.tree_cut_rounds = o.tree_cut_rounds, so.cut_age_pin = o.cut_age_pin, so.cut_age_pin_nodes = o.cut_age_pin_nodes;
+        so.tree_cut_queue = queue;
         so.tree_cut_max_rows = queue ? std::min(o.tree_cut_max_rows, o.tree_cut_queue_rows) : o.tree_cut_max_rows;
         so.cut_age_limit = queue && o.cut_age_limit <= 0 ? 10 : o.cut_age_limit;
         if (queue) so.tree_cut_max_depth = std::max(so.tree_cut_max_depth, 1 << 20);   // every depth (HiGHS)
-        so.tree_cut_adaptive = o.tree_cut_adaptive, so.cut_cap_root = o.cut_cap_root;
         // not on schedule structure: the extra fixings changed AF_N50_M2_R4's
         // tree for the worse (754 -> 1295 nodes, 47 -> 77 s; kh22 lost it)
         so.degenerate_duals = o.degenerate_duals && !sched_struct;
-        so.obj_propagation = o.obj_propagation;
-        so.dual_proofs = o.dual_proofs;
         return so;
     }
 
