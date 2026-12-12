@@ -95,6 +95,12 @@ public:
         return std::max(f * value(0, j), eps) * std::max((1 - f) * value(1, j), eps);
     }
     bool unreliable(int j) const { return std::min(cnt_[0][j], cnt_[1][j]) < reliability_; }
+    // observations of j in direction d (0 down, 1 up)
+    long long count(int d, int j) const { return cnt_[d][j]; }
+    double avg_inferences(int j, bool up) const {
+        const int d = up ? 1 : 0;
+        return ninf_[d][j] > 0 ? inf_[d][j] : inf_tot_;
+    }
     void set_reliability(int r) { reliability_ = r; }
     int reliability() const { return reliability_; }
 
@@ -247,6 +253,175 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     dec.var = cands[best_k], dec.value = x[dec.var];
     dec.down_bound = sb_lo[best_k], dec.up_bound = sb_hi[best_k];
     return dec;
+}
+
+
+// Counters of the adaptive selector (H1/H2 measurements)
+struct SbAdaptiveStats {
+    long long calls = 0, trials = 0, trial_pivots = 0, cross_learned = 0, cross_bounded = 0, cross_rejected = 0,
+              winner_changes = 0, dead_sides = 0, trial_unfinished = 0, budget_stops = 0;
+};
+
+// HiGHS's strong branching (HighsSearch::selectBranchingCandidate): every
+// fractional candidate starts with a score per direction - its pseudocost
+// estimate where that direction is reliable, otherwise unknown (+inf). The
+// best candidate by hybrid score is re-picked after every single trial; it
+// is returned once both its directions are known (or the pivot budget is
+// spent: then unknown directions fall back to pseudocosts). One direction is
+// solved at a time - the unknown one, or the larger of the two estimates -
+// to optimality (no per-child iteration cap; only the budget and the
+// deadline stop it). A trial LP point x* also bounds other candidates'
+// children: if x*_k <= floor(v_k) (or >= ceil) and x* satisfies every bound
+// that propagating that side implies, x* lies in that child's LP, so the
+// child's LP value is at most the trial's: its gain is <= the trial's gain
+// (an upper bound only - never a pruning certificate). A zero gain is then
+// exact (a child's LP value never falls below its parent's) and marks that
+// direction known at this node.
+inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, const std::vector<double>& x,
+                                             const std::vector<int>& cands, const std::vector<double>& lb,
+                                             const std::vector<double>& ub, double obj, double cutoff,
+                                             long long pivot_budget, const Budget& deadline,
+                                             const ChildDomain* child_domain, SbAdaptiveStats& st) {
+    constexpr double tol = 1e-6;
+    const int nc = (int)cands.size();
+    const int rel = pc.reliability();
+    ++st.calls;
+    std::vector<double> f(nc), up(nc, INFINITY), down(nc, INFINITY), upb(nc, -INFINITY), downb(nc, -INFINITY);
+    std::vector<char> uprel(nc, 0), downrel(nc, 0);
+    for (int k = 0; k < nc; ++k) {
+        const int j = cands[k];
+        f[k] = x[j] - std::floor(x[j]);
+        if (pc.count(1, j) >= rel) up[k] = (1 - f[k]) * pc.value(1, j), uprel[k] = 1;
+        if (pc.count(0, j) >= rel) down[k] = f[k] * pc.value(0, j), downrel[k] = 1;
+    }
+    auto hscore = [&](int k, double d, double u) {
+        return pc.hybrid() ? pc.hybrid_score(cands[k], d, u) : std::max(d, 1e-6) * std::max(u, 1e-6);
+    };
+    double min_score = tol;
+    auto select_best = [&](bool final_sel) {
+        int best = -1;
+        double bests = -1.0;
+        const double old_min = min_score;
+        for (int k = 0; k < nc; ++k) {
+            if (up[k] <= old_min) uprel[k] = 1;
+            if (down[k] <= old_min) downrel[k] = 1;
+            const double sm = 1e-3 * std::min(uprel[k] ? up[k] : 0.0, downrel[k] ? down[k] : 0.0);
+            min_score = std::max(min_score, sm);
+            double sc;
+            if (up[k] <= old_min || down[k] <= old_min)
+                sc = hscore(k, std::min(down[k], old_min), std::min(up[k], old_min));
+            else if (!std::isfinite(up[k]) || !std::isfinite(down[k]))
+                sc = final_sel ? pc.score(cands[k], f[k]) : INFINITY;
+            else
+                sc = hscore(k, down[k], up[k]);
+            if (sc > bests) bests = sc, best = k;
+        }
+        return best;
+    };
+    const LpState basis = lp.state();
+    struct LimitGuard {
+        LpRelaxation& lp;
+        ~LimitGuard() { lp.set_objective_limit(INFINITY); }
+    } guard{lp};
+    if (std::isfinite(cutoff)) lp.set_objective_limit(cutoff);
+    const long long it_start = lp.iterations();
+    std::vector<std::tuple<int, double, double>> extra, extra2;
+    std::vector<double> sol;
+    int last_best = -1;
+    BranchDecision dec;
+    while (true) {
+        const bool must_stop = (pivot_budget >= 0 && lp.iterations() - it_start >= pivot_budget) || deadline.over();
+        const int k = select_best(must_stop);
+        if (last_best >= 0 && k != last_best) ++st.winner_changes;
+        last_best = k;
+        if ((uprel[k] && downrel[k]) || must_stop) {
+            if (must_stop && !(uprel[k] && downrel[k])) ++st.budget_stops;
+            dec.var = cands[k], dec.value = x[cands[k]];
+            dec.down_bound = downb[k], dec.up_bound = upb[k];
+            return dec;
+        }
+        const int j = cands[k];
+        const double v = x[j];
+        // the unknown direction; both unknown: the larger estimate (score, then inferences)
+        const bool go_down = !downrel[k] && (uprel[k] || std::make_pair(down[k], pc.avg_inferences(j, false)) >=
+                                                             std::make_pair(up[k], pc.avg_inferences(j, true)));
+        const int d = go_down ? 0 : 1;
+        const double cl = d ? std::ceil(v) : lb[j], cu = d ? ub[j] : std::floor(v);
+        auto dead_side = [&](double child_bound) {
+            ++st.dead_sides;
+            if (pc.hybrid()) pc.add_cutoff(j, d == 1);
+            dec.var = j, dec.value = v;
+            (d ? dec.fix_up : dec.fix_down) = true;
+            dec.down_bound = d ? downb[k] : child_bound;
+            dec.up_bound = d ? child_bound : upb[k];
+            return dec;
+        };
+        extra.clear();
+        if (cl > cu || (child_domain && *child_domain && !(*child_domain)(j, d == 1, cl, cu, extra)))
+            return dead_side(INFINITY);
+        if (pc.hybrid()) pc.add_inference(j, d == 1, (double)extra.size());
+        for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
+        lp.set_bound(j, cl, cu);
+        const long long i0 = lp.iterations();
+        const int stl = lp.solve(0, deadline);
+        st.trial_pivots += lp.iterations() - i0;
+        ++st.trials;
+        bool dead = false;
+        double child = -INFINITY;
+        if (stl == LP_OPTIMAL) {
+            child = lp.objective();
+            double gain = std::max(child - obj, 0.0);
+            if (gain <= 1e-9 * (1.0 + std::fabs(obj))) gain = 0.0;
+            (d ? up : down)[k] = gain, (d ? uprel : downrel)[k] = 1;
+            (d ? upb : downb)[k] = child;
+            pc.update(j, d == 1, gain, d ? 1 - f[k] : f[k]);
+            if (child >= cutoff) dead = true;
+            else {
+                // cross-candidate information from this LP point
+                lp.x(sol);
+                for (int q = 0; q < nc; ++q) {
+                    if (q == k) continue;
+                    const int jq = cands[q];
+                    const double vq = x[jq], fl = std::floor(vq), ce = std::ceil(vq);
+                    int side = -1;
+                    if (sol[jq] <= fl + tol) side = 0;
+                    else if (sol[jq] >= ce - tol) side = 1;
+                    if (side < 0) continue;
+                    if (side == 0 ? downrel[q] && down[q] <= gain : uprel[q] && up[q] <= gain) continue;
+                    // x* must lie in that child's (propagated) domain
+                    extra2.clear();
+                    const double ql = side ? ce : lb[jq], qu = side ? ub[jq] : fl;
+                    if (child_domain && *child_domain) {
+                        if (!(*child_domain)(jq, side == 1, ql, qu, extra2)) { ++st.cross_rejected; continue; }
+                        bool valid = true;
+                        for (const auto& [c, l, u] : extra2)
+                            if (sol[c] < l - tol || sol[c] > u + tol) { valid = false; break; }
+                        if (!valid) { ++st.cross_rejected; continue; }
+                    }
+                    ++st.cross_bounded;
+                    double& sc = side ? up[q] : down[q];
+                    sc = std::min(sc, gain);
+                    if (gain == 0.0 && !(side ? uprel[q] : downrel[q])) {
+                        (side ? uprel : downrel)[q] = 1;
+                        pc.update(jq, side == 1, 0.0, side ? 1 - (vq - fl) : vq - fl);
+                        ++st.cross_learned;
+                    }
+                }
+            }
+        } else if (stl == LP_INFEASIBLE || stl == LP_CUTOFF) {
+            dead = true;
+            child = INFINITY;
+        } else {
+            // unfinished (deadline, numerics): HiGHS sets both scores to 0 so
+            // this candidate is chosen only if nothing else is
+            ++st.trial_unfinished;
+            up[k] = down[k] = 0.0, uprel[k] = downrel[k] = 1;
+        }
+        lp.set_bound(j, lb[j], ub[j]);
+        for (const auto& [c, l, u] : extra) lp.set_bound(c, lb[c], ub[c]);
+        lp.set_state(basis);
+        if (dead) return dead_side(child);
+    }
 }
 
 }  // namespace fedmip

@@ -166,6 +166,7 @@ struct SearchStats {
     long long sb_orbital_children = 0, sb_orbital_fixed = 0, sb_children_empty = 0;   // sb_child_domain
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
+    SbAdaptiveStats sb;                             // select_branch_adaptive's counters
     long long cuts_restored = 0;                    // ... took back for a node's stored basis (cut_age_restore)
     double strong_seconds = 0.0;
     // phase -> (seconds, LP pivots)
@@ -1679,7 +1680,7 @@ private:
                 if (sb_ok && opt_.sb_degeneracy > 0 && fac >= opt_.sb_degeneracy) sb_ok = false, ++stats_.degenerate_nodes;
             }
             BranchDecision dec;
-            if (opt_.sb_highs) {
+            if (opt_.sb_highs || opt_.sb_adaptive) {
                 // HiGHS's reliability scheme (HighsSearch::branch): reliable
                 // at 8 observations a direction, every unreliable candidate
                 // strong-branched to optimality while the budget lasts
@@ -1697,9 +1698,13 @@ private:
                 if (!sb_ok) minrel = 0;   // a degenerate node LP
                 pc_.set_reliability(minrel);
                 Timer t(*this, "branching");
-                dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), minrel > 0 ? 1 << 30 : 0,
-                                    opt_.node_cold_cap > 0 ? opt_.node_cold_cap : 0, deadline_, 1 << 30,
-                                    std::max(0LL, sbmax - sb_used), opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr);
+                if (opt_.sb_adaptive)
+                    dec = select_branch_adaptive(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), std::max(0LL, sbmax - sb_used),
+                                                 deadline_, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr, stats_.sb);
+                else
+                    dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), minrel > 0 ? 1 << 30 : 0,
+                                        opt_.node_cold_cap > 0 ? opt_.node_cold_cap : 0, deadline_, 1 << 30,
+                                        std::max(0LL, sbmax - sb_used), opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr);
             } else {
                 Timer t(*this, "branching");
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,

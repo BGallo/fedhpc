@@ -262,6 +262,11 @@ FEDMIP_OPTION(SOLVER, bool, tree_tableau_cuts, false)
 // HiGHS's reliability branching scheme (search.hpp)
 // HiGHS's reliability branching: 8 observations, sliding budget, every unreliable candidate
 FEDMIP_OPTION(BOTH, bool, sb_highs, false)
+// HiGHS's adaptive strong branching (select_branch_adaptive): one direction a
+// trial, solved to optimality, the best candidate re-picked after each, trial
+// LP points bounding other candidates' children (zero gains marked known);
+// uses sb_highs's budget and reliability schedule
+FEDMIP_OPTION(BOTH, bool, sb_adaptive, false)
 FEDMIP_OPTION(BOTH, int, sb_highs_reliability, 8)
 // HiGHS's hybrid branching score: pseudocosts, then conflict, cutoff and
 // inference scores weighted by the node LP's degeneracy (branching.hpp).

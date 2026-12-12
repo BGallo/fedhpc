@@ -923,7 +923,9 @@ private:
                               // the restarted search's counters (strong_iterations, dive_iterations were lost)
                               "strong_iterations", "dive_iterations", "degeneracy_checks", "degenerate_nodes",
                               "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
-                              "cuts_aged", "cuts_readded", "cuts_restored", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves"})
+                              "cuts_aged", "cuts_readded", "cuts_restored", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves",
+                              "sb_calls", "sb_trials", "sb_trial_pivots", "sb_cross_learned", "sb_cross_bounded", "sb_cross_rejected",
+                              "sb_winner_changes", "sb_dead_sides", "sb_trial_unfinished", "sb_budget_stops"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
@@ -2420,6 +2422,12 @@ private:
         add("sb_orbital_children", es.sb_orbital_children), add("sb_orbital_fixed", es.sb_orbital_fixed), add("sb_children_empty", es.sb_children_empty); add("degenerate_duals", es.degenerate_duals), add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
         stats_.ints["cut_pool_hits"] += pool_.store_hits(), stats_.ints["cut_pool_stored"] = (long long)pool_.stored();
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded), add("cuts_restored", es.cuts_restored);
+        if (es.sb.calls) {
+            add("sb_calls", es.sb.calls), add("sb_trials", es.sb.trials), add("sb_trial_pivots", es.sb.trial_pivots);
+            add("sb_cross_learned", es.sb.cross_learned), add("sb_cross_bounded", es.sb.cross_bounded);
+            add("sb_cross_rejected", es.sb.cross_rejected), add("sb_winner_changes", es.sb.winner_changes);
+            add("sb_dead_sides", es.sb.dead_sides), add("sb_trial_unfinished", es.sb.trial_unfinished), add("sb_budget_stops", es.sb.budget_stops);
+        }
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;
