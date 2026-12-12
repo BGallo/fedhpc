@@ -432,6 +432,9 @@ private:
         double fmin = 0.0, fmax = 0.0, span = 0.0;   // span: max |a| (u - l) over finite ranges
         int nmin = 0, nmax = 0;
         bool inf_span = false;
+        // fmin / fmax recomputed from scratch and not moved since (no
+        // rounding drift: examine()'s O(1) test needs no margin there)
+        bool exact_min = false, exact_max = false;
     };
 
     int m_, n_;
@@ -470,10 +473,14 @@ private:
     }
     std::vector<double> cval_;
     std::vector<Act> act_;       // the rows' activity bounds under the current domain (empty before reset)
-    std::vector<double> span_;   // max |a| (u - l) at reset(): bounds every later span
+    std::vector<double> span_;   // an upper bound on the row's max |a| (u - l) under the current domain
     // the activities of column j's rows as its bound moves from old to nw
     void move_act(int j, bool upper, double old, double nw) {
         if ((int)act_.size() != m_ || old == nw) return;
+        // a loosened bound widens the column's range: its new |a| (u - l)
+        // (the other bound is current; NaN-free: inf * |a| stays inf)
+        const bool loosen = upper ? nw > old : nw < old;
+        const double w = loosen ? (upper ? nw - lb_[j] : ub_[j] - nw) : 0.0;
         for (int e = cstart_[j]; e < cstart_[j + 1]; ++e) {
             const double v = cval_[e];
             Act& a = act_[crow_[e]];
@@ -481,9 +488,14 @@ private:
             const bool to_min = (v > 0) != upper;
             double& f = to_min ? a.fmin : a.fmax;
             int& cnt = to_min ? a.nmin : a.nmax;
+            (to_min ? a.exact_min : a.exact_max) = false;
             const double co = v * old, cn = v * nw;
             if (std::isfinite(co)) f -= co; else --cnt;
             if (std::isfinite(cn)) f += cn; else ++cnt;
+            if (loosen) {   // span_ stays an upper bound on the row's span
+                double& sp = span_[crow_[e]];
+                sp = std::max(sp, std::fabs(v) * w);
+            }
         }
     }
     int bad_row_ = -1, rounds_ = 0;
@@ -574,6 +586,7 @@ private:
             const double w = std::fabs(v) * (u - l);
             if (std::isfinite(w)) a.span = std::max(a.span, w); else a.inf_span = true;
         }
+        a.exact_min = a.exact_max = true;
         return a;
     }
 
@@ -627,8 +640,11 @@ private:
             const double mg = 1e-9 * (1.0 + std::fabs(q.fmin) + std::fabs(q.fmax));
             const bool inf_hi = std::isfinite(hi) && q.nmin == 0 && q.fmin - mg > hi + opt.feas_tol * (1.0 + std::fabs(hi));
             const bool inf_lo = std::isfinite(lo) && q.nmax == 0 && q.fmax + mg < lo - opt.feas_tol * (1.0 + std::fabs(lo));
-            const bool may_hi = std::isfinite(hi) && q.nmin <= 1 && (!std::isfinite(sp) || q.nmin == 1 || hi - q.fmin < sp + mg);
-            const bool may_lo = std::isfinite(lo) && q.nmax <= 1 && (!std::isfinite(sp) || q.nmax == 1 || q.fmax - lo < sp + mg);
+            // (an exact side: no margin, so the tie hi - fmin == span of a
+            // set-partitioning row, which can tighten nothing, is skipped;
+            // 99% of air05's row scans were such ties)
+            const bool may_hi = std::isfinite(hi) && q.nmin <= 1 && (!std::isfinite(sp) || q.nmin == 1 || hi - q.fmin < sp + (q.exact_min ? 0.0 : mg));
+            const bool may_lo = std::isfinite(lo) && q.nmax <= 1 && (!std::isfinite(sp) || q.nmax == 1 || q.fmax - lo < sp + (q.exact_max ? 0.0 : mg));
             work_ += 1;
             if (!inf_hi && !inf_lo && !may_hi && !may_lo) return true;
         }
@@ -641,7 +657,14 @@ private:
     bool examine_rows(int i, int s, int f, double hi, double lo) {
         work_ += f - s;
         const Act a = activity(i);
-        if ((int)act_.size() == m_) act_[i].fmin = a.fmin, act_[i].fmax = a.fmax, act_[i].nmin = a.nmin, act_[i].nmax = a.nmax;
+        if ((int)act_.size() == m_) {
+            act_[i].fmin = a.fmin, act_[i].fmax = a.fmax, act_[i].nmin = a.nmin, act_[i].nmax = a.nmax;
+            act_[i].exact_min = act_[i].exact_max = true;
+            // the exact span now; move_act raises it again when undo loosens
+            // a bound (a tightening only shrinks it), so examine()'s O(1)
+            // test stops rescanning rows whose columns are all fixed
+            span_[i] = a.inf_span ? kInf : a.span;
+        }
         const double minact = a.nmin ? -kInf : a.fmin, maxact = a.nmax ? kInf : a.fmax;
         if (minact > hi + opt.feas_tol * (1.0 + std::fabs(hi)) || maxact < lo - opt.feas_tol * (1.0 + std::fabs(lo))) {
             bad_row_ = i;
