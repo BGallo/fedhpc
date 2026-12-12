@@ -67,7 +67,7 @@ namespace fedmip {
     X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(bool, work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, sb_child_bounds) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(bool, restart_count_cut_fixings) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill) X(bool, restart_cap_rounds) X(bool, recut_continue) X(bool, branch_hybrid) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(bool, sub_heuristics) X(int, sub_depth) X(bool, sub_mip_cuts) X(bool, restart_cuts_lp) X(bool, pool_aging) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(bool, dominated_parallel) X(bool, dual_worst)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
-    X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows)
+    X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows) X(bool, dual_implied)
 
 struct SolverOptions {
     double time_limit = 3600.0;
@@ -342,7 +342,7 @@ struct SolverOptions {
     // bounds round up to, and the cutoff steps down by, the objective's step
     // (MipModel::objective_step, HiGHS's objintscale) instead of 1.
     // mb4: 141 = 141 of 210, gaps the same. Off
-    bool objective_step = false;
+    bool objective_step = true;
     // RINS when the LP point and the incumbent agree on under half the open
     // integers: the rest of its half fixed at the LP point's rounding through
     // propagation (rins_fill_bounds; HiGHS's RINS dives to its fixing rate).
@@ -374,6 +374,9 @@ struct SolverOptions {
     // the reduced point's error) gets HiGHS's repair: its integers fixed in
     // the original model and that LP solved; within this share of the time limit
     double repair_time_share = 0.05;
+    // dual implied integers (cuts.hpp implied_integers' dual rule) for
+    // separation and bound rounding
+    bool dual_implied = true;
     // (internal) the problem a restart came from had a schedule structure (a
     // restart does not re-detect it): sched_dual_perturb_mode holds there too
     bool sched_hint = false;
@@ -924,7 +927,9 @@ private:
     bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
     double cutoff() const {
         if (!std::isfinite(inc_obj_)) return INFINITY;
-        return int_obj_ ? inc_obj_ - obj_step_ + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
+        // (an incumbent off the step's lattice - a lattice column above its
+        // least value - rounds up to it first: a better point sits below that)
+        return int_obj_ ? round_bound(inc_obj_) - obj_step_ + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
     }
 
     // ------------------------------------------------------- incumbents
@@ -1862,7 +1867,7 @@ private:
         const bool cheap = lp_secs < o.cut_cheap_lp_seconds && P.nnz() < o.cut_cheap_max_nnz && !sched_;
         const int patience = cheap ? o.cut_stall_rounds_cheap : o.cut_stall_rounds;
         const int max_rounds = cheap ? o.cut_rounds : std::min(o.cut_rounds, o.cut_rounds_expensive);
-        impint_ = implied_integers(P, 5, !o.implied_int_round);
+        impint_ = implied_integers(P, 5, !o.implied_int_round, o.dual_implied);
         if (o.implied_int_round) {
             // implied integers with fractional bounds: rounded in (they take
             // integral values at every feasible point)

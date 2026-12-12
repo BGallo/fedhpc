@@ -514,7 +514,8 @@ private:
     bool gap_closed(double bound) const { return std::isfinite(inc_obj_) && inc_obj_ - bound <= gap_tol(); }
     double cutoff() const {
         if (!std::isfinite(inc_obj_)) return INFINITY;
-        return opt_.int_obj ? inc_obj_ - (opt_.obj_step > 0 ? opt_.obj_step : 1.0) + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
+        // (an incumbent off the step's lattice rounds up to it first)
+        return opt_.int_obj ? round_bound(inc_obj_) - (opt_.obj_step > 0 ? opt_.obj_step : 1.0) + int_obj_tol(inc_obj_) : inc_obj_ - gap_tol();
     }
     long long total_iterations() const { return opt_.iterations0 + lp_iterations(); }
 

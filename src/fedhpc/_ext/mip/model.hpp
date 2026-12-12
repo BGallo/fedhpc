@@ -86,13 +86,60 @@ struct MipModel {
     // such step. n2seq36q's costs are multiples of 200: with a 52200
     // incumbent only 52000 is left to rule out, a step of 1 left every node
     // whose LP bound was above 52000
+    // The objective's step: every value it takes at some optimal point of
+    // the node is P.offset + a multiple of it (0: none known). Its terms:
+    // costs on integer columns, and lattice columns - a continuous column
+    // with a cost, in one row only, an inequality that bounds it on the side
+    // its cost pushes towards (the other side free), the row's other
+    // columns integer: some optimum has it at max(its bound, what the row
+    // forces), so its cost term moves in steps of |c| a_k / |a_j| from
+    // |c| rhs / |a_j| or |c| bound (an equality row: exactly the row's value).
+    // neos-911970: 48 slacks s >= sum a x - 6.5 (a in cents), step 0.01.
     double objective_step() const {
         std::vector<double> cs;
+        std::vector<int> cnt, row_of, ent_of;
+        bool counted = false;
         for (int j = 0; j < n; ++j) {
             if (c[j] == 0) continue;
-            if (!integer[j]) return 0.0;
-            cs.push_back(std::fabs(c[j]));
+            if (integer[j]) {
+                cs.push_back(std::fabs(c[j]));
+                continue;
+            }
+            if (!counted) {
+                counted = true;
+                cnt.assign(n, 0), row_of.assign(n, -1), ent_of.assign(n, -1);
+                for (int i = 0; i < m; ++i)
+                    for (int e = rstart[i]; e < rstart[i + 1]; ++e) ++cnt[col[e]], row_of[col[e]] = i, ent_of[col[e]] = e;
+            }
+            if (cnt[j] != 1) return 0.0;
+            const int e = ent_of[j], i = row_of[j];
+            const double aj = val[e], cj = c[j];
+            const bool eq = row_lo[i] == row_hi[i] && std::isfinite(row_hi[i]);
+            double rhs = 0.0;
+            if (eq) {
+                rhs = row_hi[i];
+            } else {
+                // a minimised term (c > 0) needs the row to bound x_j below:
+                // a_j < 0 on a <= side, a_j > 0 on a >= side (c < 0: above)
+                const bool below = cj > 0;
+                const bool le = std::isfinite(row_hi[i]) && !std::isfinite(row_lo[i]);
+                const bool ge = std::isfinite(row_lo[i]) && !std::isfinite(row_hi[i]);
+                if (le && ((aj < 0) == below)) rhs = row_hi[i];
+                else if (ge && ((aj > 0) == below)) rhs = row_lo[i];
+                else return 0.0;
+                const double bnd = below ? lb[j] : ub[j];
+                if (!std::isfinite(bnd)) return 0.0;
+                cs.push_back(std::fabs(cj * bnd));
+            }
+            const double r = std::fabs(cj / aj);
+            cs.push_back(r * std::fabs(rhs));
+            for (int f = rstart[i]; f < rstart[i + 1]; ++f) {
+                if (f == e) continue;
+                if (!integer[col[f]]) return 0.0;
+                cs.push_back(r * std::fabs(val[f]));
+            }
         }
+        cs.erase(std::remove(cs.begin(), cs.end(), 0.0), cs.end());
         if (cs.empty()) return 1.0;
         std::sort(cs.begin(), cs.end());
         cs.erase(std::unique(cs.begin(), cs.end()), cs.end());

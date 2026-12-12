@@ -328,7 +328,8 @@ inline std::vector<Cut> zerohalf_cuts(int m, int n, const int* rstart, const int
 // integral bounds that sits in an equality row with an integral right-hand
 // side whose other entries are integral coefficients on such columns, its
 // own coefficient +-1; repeated, as one detection can enable another
-inline std::vector<char> implied_integers(const MipModel& P, int rounds = 5, bool require_int_bounds = true) {
+inline std::vector<char> implied_integers(const MipModel& P, int rounds = 5, bool require_int_bounds = true, bool dual = false) {
+    std::vector<int> cnt, ent, row;
     std::vector<char> imp(P.integer);
     auto integral = [](double v) { return std::fabs(v - std::nearbyint(v)) < 1e-9; };
     std::vector<char> eq(P.m), int_bounds(P.n);
@@ -350,6 +351,40 @@ inline std::vector<char> implied_integers(const MipModel& P, int rounds = 5, boo
             // presolve left 600 such columns at ub 1.76 on AF_N50_M2_R4,
             // and every row with one was lost to zero-half)
             if (std::fabs(std::fabs(P.val[bad_e]) - 1.0) < 1e-12 && !imp[j] && (int_bounds[j] || !require_int_bounds)) fresh.push_back(j);
+        }
+        // the dual rule (HiGHS's dual implied integers): a continuous column
+        // with a cost, in one row only, an inequality bounding it on the side
+        // its cost pushes towards, coefficient +-1, the other entries
+        // integral on such columns, the right-hand side and that bound
+        // integral: some optimum has it at max(bound, the row's value), an
+        // integer. Valid for separation (each cut keeps that optimum) and
+        // for rounding its bounds, not as a feasibility test
+        // (neos-911970: 24 slacks s >= sum a x - 65)
+        if (dual) {
+            if (cnt.empty()) {
+                cnt.assign(P.n, 0), ent.assign(P.n, -1), row.assign(P.n, -1);
+                for (int i = 0; i < P.m; ++i)
+                    for (int e = P.rstart[i]; e < P.rstart[i + 1]; ++e) ++cnt[P.col[e]], ent[P.col[e]] = e, row[P.col[e]] = i;
+            }
+            for (int j = 0; j < P.n; ++j) {
+                if (imp[j] || P.c[j] == 0 || cnt[j] != 1) continue;
+                const int e = ent[j], i = row[j];
+                const double aj = P.val[e];
+                if (std::fabs(std::fabs(aj) - 1.0) > 1e-12) continue;
+                const bool below = P.c[j] > 0;
+                const bool le = std::isfinite(P.row_hi[i]) && !std::isfinite(P.row_lo[i]);
+                const bool ge = std::isfinite(P.row_lo[i]) && !std::isfinite(P.row_hi[i]);
+                double rhs;
+                if (le && ((aj < 0) == below)) rhs = P.row_hi[i];
+                else if (ge && ((aj > 0) == below)) rhs = P.row_lo[i];
+                else continue;
+                const double bnd = below ? P.lb[j] : P.ub[j];
+                if (!std::isfinite(bnd) || !integral(bnd) || !integral(rhs)) continue;
+                bool ok = true;
+                for (int f = P.rstart[i]; f < P.rstart[i + 1] && ok; ++f)
+                    if (f != e && !(integral(P.val[f]) && imp[P.col[f]])) ok = false;
+                if (ok) fresh.push_back(j);
+            }
         }
         if (fresh.empty()) break;
         for (int j : fresh) imp[j] = 1;

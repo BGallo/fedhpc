@@ -238,7 +238,7 @@ class MipOptions:
     cut_extend_moving: bool = False       # cut_extend also while the root's last cut round passed the HiGHS stall test
     path_rotate: bool = False             # root path separation resumes each round at the row where the last stopped
     restart_keep_cuts_general: bool = False  # restart_keep_cuts off schedules too (mb4: on schedules only, 143 vs 141)
-    objective_step: bool = False          # integral objectives round to their step (gcd of the costs, HiGHS objintscale), not 1
+    objective_step: bool = True           # objectives round to their step (gcd of integer costs and lattice slack columns, HiGHS objintscale), not 1
     rins_fill: bool = False               # RINS with too little LP/incumbent agreement fixes LP roundings (propagated) up to half the integers
     restart_cap_rounds: bool = True    # a restart's root cut loop at most its parent's rounds (HiGHS; mb5 145 vs 144)
     recut_continue: bool = True    # root_recut's loop continues the first loop's progress test and round cap (mb5 145 vs 144)
@@ -319,6 +319,9 @@ class MipOptions:
     repair_time_share: float = 0.05
     # root path cuts aggregate the LP's cut rows as well as the model's
     path_cut_rows: bool = True
+    # dual implied integers (a costed continuous slack column in one
+    # inequality with integral data: integral at some optimum) for cuts
+    dual_implied: bool = True
     # root probing of fractional binaries: bounds a column has whichever side
     # the probe takes become global
     impl_probe_tighten: bool = True
