@@ -457,6 +457,15 @@ public:
     double value(int id) const { return S_->value(col(id)) * cs_[id]; }      // a structural's value
     double logical(int r) const { return S_->value(r) / rs_[r]; }            // row r's logical s_r
     double reduced_cost(int id) const { return S_->reduced_cost(col(id)) / cs_[id]; }
+    // basis position i's structural, basic at a bound (side +1 lower, -1
+    // upper): its reduced cost at another optimal dual solution
+    // (PrimalSimplex::degenerate_dual), unscaled; 0 none, INFINITY fixed
+    double degenerate_reduced_cost(int i, int side) {
+        const int h = S_->head(i), m = M_->rows();
+        if (h < m) return 0.0;
+        const double t = S_->degenerate_dual(i, side);
+        return std::isfinite(t) ? t / cs_[h - m] : t;
+    }
     std::vector<double> duals() const {
         std::vector<double> y = S_->duals();
         if (scaled_)

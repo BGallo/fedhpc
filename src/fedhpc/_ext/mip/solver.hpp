@@ -67,7 +67,7 @@ namespace fedmip {
     X(bool, sub_mip) X(double, gomory_min_frac) X(bool, rc_fixing) X(int, root_dual_stall_mode) X(bool, cut_resolve_cold) X(bool, node_lp_cold) X(bool, sub_work_stop) X(bool, work_stop) X(double, sb_degeneracy) X(bool, cut_warm_perturb) X(bool, implied_int_round) X(bool, cut_pool_store) X(int, cut_pool_age_limit) X(bool, crash_in_solve) X(bool, tree_tableau_cuts) X(bool, tableau_score) X(int, tableau_dense) X(double, cut_extend) X(bool, sb_highs) X(int, sb_highs_reliability) X(double, sched_proof_gap) X(int, sched_dual_perturb_mode) X(bool, node_objective_limit) X(bool, lurking_bounds) X(bool, root_recut) X(bool, node_rc_fixing) X(bool, sb_child_bounds) X(bool, restart) X(bool, restart_warm) X(bool, restart_keep_cuts) X(int, restart_cut_filter) X(bool, branch_implied) X(double, restart_min_fixed) X(double, sched_restart_min_fixed) X(bool, root_cut_rc_fixing) X(bool, restart_count_cut_fixings) X(int, root_cut_age_limit) X(int, root_cut_score_mode) X(int, root_cut_propagation) X(double, cut_max_parallelism) X(bool, obj_propagation) X(int, dual_proofs) X(int, clique_sep) X(bool, implied_bound_cuts) X(double, impl_probe_work) X(bool, impl_probe_tighten) X(bool, impl_probe_cutoff) X(bool, symmetry) X(double, symmetry_time_share) X(int, fj_restarts) X(bool, arcflow) X(double, arcflow_time_share) X(bool, machine_sched) X(bool, tableau_cuts) X(bool, tree_root_basis) X(double, node_perturb_switch) X(bool, rens_dive) X(bool, early_fixprop) X(bool, tableau_slacks) X(bool, schedule_before_lp) X(bool, cut_extend_moving) X(bool, path_rotate) X(bool, restart_keep_cuts_general) X(bool, objective_step) X(bool, rins_fill) X(bool, restart_cap_rounds) X(bool, recut_continue) X(bool, branch_hybrid) X(bool, sb_dual_weights) X(bool, sb_child_domain) X(bool, sub_heuristics) X(int, sub_depth) X(bool, sub_mip_cuts) X(bool, restart_cuts_lp) X(bool, pool_aging) X(bool, eq_probe) X(bool, near_parallel) X(bool, clique_subsume) X(bool, dominated_parallel) X(bool, dual_worst)   \
     X(int, restart_max) X(int, restart_depth) X(long long, restart_tree_nodes) X(long long, sched_restart_tree_nodes) X(double, cutoff)                \
     X(int, callback_frequency) X(bool, tree_cut_queue) X(bool, tree_cut_queue_sched) X(long long, tree_cut_queue_rows) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) \
-    X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows) X(bool, dual_implied)
+    X(int, tree_cuts_per_round) X(double, repair_time_share) X(bool, path_cut_rows) X(bool, dual_implied) X(bool, degenerate_duals)
 
 struct SolverOptions {
     double time_limit = 3600.0;
@@ -377,6 +377,8 @@ struct SolverOptions {
     // dual implied integers (cuts.hpp implied_integers' dual rule) for
     // separation and bound rounding
     bool dual_implied = true;
+    // node reduced-cost fixing with degenerate duals (search.hpp)
+    bool degenerate_duals = true;
     // (internal) the problem a restart came from had a schedule structure (a
     // restart does not re-detect it): sched_dual_perturb_mode holds there too
     bool sched_hint = false;
@@ -2547,7 +2549,7 @@ private:
         so.tree_cut_max_rows = queue ? std::min(o.tree_cut_max_rows, o.tree_cut_queue_rows) : o.tree_cut_max_rows;
         so.cut_age_limit = queue && o.cut_age_limit <= 0 ? 10 : o.cut_age_limit;
         if (queue) so.tree_cut_max_depth = std::max(so.tree_cut_max_depth, 1 << 20);   // every depth (HiGHS)
-        so.tree_cut_adaptive = o.tree_cut_adaptive, so.cut_cap_root = o.cut_cap_root;
+        so.tree_cut_adaptive = o.tree_cut_adaptive, so.cut_cap_root = o.cut_cap_root, so.degenerate_duals = o.degenerate_duals;
         so.obj_propagation = o.obj_propagation;
         so.dual_proofs = o.dual_proofs;
         return so;
@@ -2716,7 +2718,7 @@ private:
         add("degeneracy_checks", es.degeneracy_checks);
         add("degenerate_nodes", es.degenerate_nodes);
         add("conflict_rows", es.conflict_rows), add("conflict_analyses", es.conflict_analyses), add("conflict_failed", es.conflict_failed), add("conflict_global", es.conflict_global), add("conflict_lits", es.conflict_lits), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
-        add("sb_orbital_children", es.sb_orbital_children), add("sb_orbital_fixed", es.sb_orbital_fixed), add("sb_children_empty", es.sb_children_empty); add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
+        add("sb_orbital_children", es.sb_orbital_children), add("sb_orbital_fixed", es.sb_orbital_fixed), add("sb_children_empty", es.sb_children_empty); add("degenerate_duals", es.degenerate_duals), add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
         stats_.ints["cut_pool_hits"] += pool_.store_hits(), stats_.ints["cut_pool_stored"] = (long long)pool_.stored();
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded);
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;

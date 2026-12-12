@@ -356,6 +356,36 @@ public:
             d[j] = split ? 0.0 : S_.reduced_cost(j);
         }
     }
+    // reduced_costs, and for integer columns basic at a bound the reduced
+    // cost they have at another optimal dual solution (HiGHS's
+    // computeBasicDegenerateDuals; fedlp::Solver::degenerate_reduced_cost),
+    // their status read as the bound they sit at: reduced-cost fixing sees
+    // the dual degenerate LP's basic columns too. Returns how many it set.
+    int degenerate_reduced_costs(const std::vector<char>& integer, std::vector<double>& d, std::vector<char>& status) {
+        reduced_costs(d, status);
+        if (!have_rows_ || net_) return 0;
+        const int m = S_.rows();
+        std::vector<std::pair<int, int>> cand;   // (position, side)
+        for (int i = 0; i < m; ++i) {
+            const int h = S_.basic_head(i);
+            if (h < 0 || h >= n_ || free_[h] || neg_[h] >= 0 || !integer[h]) continue;
+            const double v = S_.value(h), l = S_.lbound(h), u = S_.ubound(h);
+            if (!(u - l > 1e-9)) continue;
+            const double tol = 1e-9 * (1.0 + std::fabs(v));
+            const int side = v - l <= tol ? 1 : (u - v <= tol ? -1 : 0);
+            if (side) cand.push_back({i, side});
+        }
+        if (cand.empty() || !S_.refresh_factor()) return 0;
+        int set = 0;
+        for (auto [i, side] : cand) {
+            const int h = S_.basic_head(i);
+            if (h < 0 || h >= n_) continue;
+            const double t = S_.degenerate_reduced_cost(i, side);
+            if (!(t > 0)) continue;
+            d[h] = side > 0 ? t : -t, status[h] = side > 0 ? 1 : 2, ++set;
+        }
+        return set;
+    }
     // lp.py's reduced_costs(): fedlp's reduced cost of each problem column
     // (the positive part for a split column) and its status as get_basis reads it
     void raw_reduced_costs(std::vector<double>& d, std::vector<char>& status) const {

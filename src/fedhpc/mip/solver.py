@@ -322,6 +322,9 @@ class MipOptions:
     # dual implied integers (a costed continuous slack column in one
     # inequality with integral data: integral at some optimum) for cuts
     dual_implied: bool = True
+    # node reduced-cost fixing also on integer columns basic at a bound, by
+    # their degenerate dual (HiGHS computeBasicDegenerateDuals), at queue nodes
+    degenerate_duals: bool = True
     # root probing of fractional binaries: bounds a column has whichever side
     # the probe takes become global
     impl_probe_tighten: bool = True

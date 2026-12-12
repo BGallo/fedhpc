@@ -1676,6 +1676,33 @@ public:
         if (!basis_valid_) return nullptr;
         return fac_->row(i);
     }
+    // The reduced cost the basic variable head(i), sitting at a bound (side
+    // +1 lower, -1 upper), has at another optimal dual solution (HiGHS's
+    // computeBasicDegenerateDuals): the largest theta with
+    // z >= z* + theta |x_h - bound| over the current box, from row i of
+    // B^-1 A: x_h = beta - sum a_k x_k, and z = z* + sum d_k (x_k - bound_k)
+    // needs d_k + theta s a_k >= 0 at lower (<= 0 at upper). 0: none (a
+    // free nonbasic, a reduced cost of the wrong sign, a zero ratio);
+    // INFINITY: x_h cannot leave its bound. Model scale; O(nnz) a call.
+    double degenerate_dual(int i, int side) {
+        if (!basis_valid_) return 0.0;
+        const int m = M_.rows(), n = M_.cols();
+        const double* rr = fac_->row(i);
+        rho_.assign(rr, rr + m);
+        rho_dense_ = true;
+        double theta = INFINITY;
+        for (int j = 0; j < n; ++j) {
+            const char sj = st_[j];
+            if (sj == BASIC || sj == DEAD || M_.lb(j) == M_.ub(j)) continue;
+            const double a = side * M_.dot(rho_.data(), j);
+            if (std::fabs(a) <= 1e-9) continue;
+            if (sj == FREE) return 0.0;
+            if (sj == AT_LB && a < 0) theta = std::min(theta, std::max(0.0, d_[j]) / -a);
+            else if (sj == AT_UB && a > 0) theta = std::min(theta, std::max(0.0, -d_[j]) / a);
+            if (theta <= 1e-12) return 0.0;
+        }
+        return theta;
+    }
     // The nonbasic part of row i of B^-1 A (logicals included), for cut
     // separation: x_head(i) + sum_j abar_j x_j = xbar_i.
     void tableau_row(int i, std::vector<int>& cols, std::vector<double>& vals) {

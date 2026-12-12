@@ -62,7 +62,7 @@ namespace fedmip {
     X(bool, conflicts) X(int, conflict_max_depth) X(int, conflict_max_size) X(int, conflict_batch)      \
     X(bool, rc_fixing) X(bool, node_rc_fixing) X(bool, sb_child_bounds) X(bool, node_objective_limit) X(bool, restart) X(double, restart_min_fixed) X(long long, restart_tree_nodes)   \
     X(bool, verbose) X(double, log_interval) X(long long, iterations0) X(double, time_branch_min_spread) X(int, user_frequency)   \
-    X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
+    X(bool, degenerate_duals) X(int, tree_cut_frequency) X(int, tree_cut_max_depth) X(long long, tree_cut_max_rows) X(bool, cut_cap_root) X(int, cut_age_limit) X(bool, tree_cut_adaptive) X(bool, tree_cut_queue) X(int, tree_cut_rounds) X(bool, cut_age_pin) X(int, cut_age_pin_nodes) \
     X(bool, obj_propagation) X(int, dual_proofs) X(double, proof_max_share) X(long long, proof_max_rows) X(bool, pool_aging) X(int, pool_age_limit) X(int, pool_soft_limit) X(bool, symmetry)
 
 struct SearchOptions {
@@ -138,6 +138,10 @@ struct SearchOptions {
     // the objective as a propagator row c'x <= cutoff (HiGHS's objective
     // propagation): every node domain gets the incumbent's deductions
     bool obj_propagation = true;
+    // reduced-cost fixing at nodes from the queue also on integer columns
+    // basic at a bound, by their reduced cost at another optimal dual
+    // solution (HiGHS computeBasicDegenerateDuals)
+    bool degenerate_duals = true;
     // dual proofs of node LPs as propagator rows (HiGHS's conflict pool):
     // 0 none, 1 infeasible nodes (Farkas), 2 also cut-off nodes (objective);
     // at most 10 + proof_max_share n entries, proof_max_rows in all
@@ -193,7 +197,8 @@ struct SearchStats {
     long long integral_rejected = 0;   // integral node LP points whose rounding broke a row (integral_point)
     long long time_branches = 0;
     long long tree_cut_period = 0;   // the adaptive separation period at the end
-    long long tree_cuts = 0, tree_cut_calls = 0;   // rows added in the tree, separation calls
+    long long tree_cuts = 0, tree_cut_calls = 0;
+    long long degenerate_duals = 0;   // basic columns given a degenerate dual for reduced-cost fixing   // rows added in the tree, separation calls
     long long sb_orbital_children = 0, sb_orbital_fixed = 0, sb_children_empty = 0;   // sb_child_domain
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
@@ -839,10 +844,19 @@ private:
     // The tightenings as a path segment below parent, or null when none.
     std::shared_ptr<const Symmetries> sym_;
     SegPtr sym_seg_;   // the activated node's symmetry fixings (null: none)
-    SegPtr node_rc_fix(const SegPtr& parent, double z, const std::vector<double>& lb, const std::vector<double>& ub) {
+    SegPtr node_rc_fix(const SegPtr& parent, double z, const std::vector<double>& lb, const std::vector<double>& ub,
+                       bool degenerate = false) {
         const double gap = cutoff() - z;
         if (!(gap >= 0)) return nullptr;
-        lp().reduced_costs(rcd_, rcs_);
+        if (degenerate) {
+            if (int_mask_.size() != (size_t)P_.n) {
+                int_mask_.assign(P_.n, 0);
+                for (int j : P_.int_idx) int_mask_[j] = 1;
+            }
+            stats_.degenerate_duals += lp().degenerate_reduced_costs(int_mask_, rcd_, rcs_);
+        } else {
+            lp().reduced_costs(rcd_, rcs_);
+        }
         const double tol = 1e-9;
         std::vector<BoundChange> ch;
         for (int j : P_.int_idx) {
@@ -864,7 +878,7 @@ private:
         return seg;
     }
     std::vector<double> rcd_;
-    std::vector<char> rcs_;
+    std::vector<char> rcs_, int_mask_;
 
     bool restart_due() const {
         // (reduced-cost fixing with an incumbent, or conflicts' root fixings without one)
@@ -1561,7 +1575,9 @@ private:
             // move the LP: a segment both children share
             SegPtr parent_seg = sym_seg_ ? sym_seg_ : node.path;
             if (opt_.node_rc_fixing && std::isfinite(inc_obj_)) {
-                auto fixes = node_rc_fix(parent_seg, lp_obj, lb, ub);
+                // at nodes from the queue also the basic columns at a bound
+                // (HiGHS's separate() at those nodes): their degenerate duals
+                auto fixes = node_rc_fix(parent_seg, lp_obj, lb, ub, opt_.degenerate_duals && !warm);
                 if (fixes) parent_seg = std::move(fixes);
             }
             if (opt_.heuristics) node_heuristics(nodes, x, lb, ub, y);
