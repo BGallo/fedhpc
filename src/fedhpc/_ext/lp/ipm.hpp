@@ -340,7 +340,13 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         ch.analyse(m, adj, best_order);
         ch_done = true;
     }
-    const bool use_sn = o.chol == 2 || (o.chol == 0 && (!ch_done || sn.flops() < ch.flops()));
+    // the supernodal factor's kernel runs ~10x the profile one's flop rate:
+    // it is kept unless it needs over 4x the flops (scpm1, set-cover-model:
+    // dense normal matrices, equal flops, the profile one taken and refused)
+    const bool use_sn = o.chol == 2 || (o.chol == 0 && (!ch_done || sn.flops() < 4.0 * ch.flops()));
+    if (std::getenv("FEDLP_IPM_LOG"))
+        std::fprintf(stderr, "ipm analysis: supernodal flops %.3e nnz %.3e (%.2fs), profile flops %.3e (%s), %s\n", sn.flops(), sn.nnz(), sn_secs,
+                     ch_done ? ch.flops() : 0.0, ch_done ? "done" : "skipped", use_sn ? "supernodal" : "profile");
     const double cflops = use_sn ? sn.flops() : ch.flops(), cprofile = use_sn ? sn.nnz() : ch.profile();
     res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
@@ -660,6 +666,13 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     std::vector<double> rl(n), ru(n), dxc_(n), dyc_(m), dzlc_(n), dzuc_(n);
     const bool log = std::getenv("FEDLP_IPM_LOG") != nullptr;
     double last_pinf = INFINITY;
+    // the best iterate seen (by max of the relative infeasibilities and
+    // gap): a run that ends worse (a garbage direction from replaced tiny
+    // pivots, supportcase19: gap 1e-7 at iteration 27, then one step of
+    // 1e-69 along |dx| 5e65 left pinf 1.4e-3) returns it for the crossover
+    double best_score = INFINITY, best_pinf = 0, best_dinf = 0, best_pobj = 0, best_dobj = 0;
+    int best_it = -1;
+    std::vector<double> bx, by, bzl, bzu;
     res.status = IpmResult::kIterationLimit;
     for (int it = 0; it < max_iter; ++it) {
         if (secs() > o.time_limit) {
@@ -684,6 +697,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         if (res.pinf <= o.tol && res.dinf <= o.tol && gap <= o.tol) {
             res.status = IpmResult::kOptimal;
             break;
+        }
+        if (const double sc = std::max({res.pinf, res.dinf, gap}); sc < best_score) {
+            best_score = sc, best_pinf = res.pinf, best_dinf = res.dinf, best_pobj = pobj, best_dobj = dobj, best_it = it;
+            bx = x, by = y, bzl = zl, bzu = zu;
         }
         const double mu = mu_of();
         // stalled: complementarity gone and no feasibility left to win
@@ -752,9 +769,29 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             ++res.correctors;
         }
         ap = std::min(1.0, 0.995 * ap), ad = std::min(1.0, 0.995 * ad);
-        if (log) std::fprintf(stderr, "    ap %.3e ad %.3e sigma %.2e bad %d\n", ap, ad, sigma, nbad);
+        if (log) {
+            double mdx = 0, mdi = 0, mdy = 0, mz = 0; int kdx = -1;
+            for (int k = 0; k < n; ++k) { if (std::fabs(dx[k]) > mdx) mdx = std::fabs(dx[k]), kdx = k; mdi = std::max(mdi, dinv[k]); mz = std::max(mz, std::max(zl[k], zu[k])); }
+            for (int i = 0; i < m; ++i) mdy = std::max(mdy, std::fabs(dy[i]));
+            std::fprintf(stderr, "    ap %.3e ad %.3e sigma %.2e bad %d |dx| %.2e (k %d dinv %.2e x %.3e) max dinv %.2e |dy| %.2e max z %.2e\n", ap, ad, sigma, nbad, mdx, kdx, kdx >= 0 ? dinv[kdx] : 0.0, kdx >= 0 ? x[kdx] : 0.0, mdi, mdy, mz);
+        }
         collapsed = std::max(ap, ad) < 1e-6 ? collapsed + 1 : 0;
         if (collapsed >= 3 && rel_tiny == 0.0) rel_tiny = 1e-10, res.rel_tiny_on = true;
+        // a collapsed step along a direction blown up by replaced tiny
+        // pivots is not taken: the iterate stays, the dependent-pivot test
+        // goes on for the retry (taking it ruined supportcase19's point)
+        if (std::max(ap, ad) < 1e-6 && nbad > 0) {
+            double mdx = 0.0;
+            for (int k = 0; k < n; ++k) mdx = std::max(mdx, std::fabs(dx[k]) / (1.0 + std::fabs(x[k])));
+            if (mdx > 1e12) {
+                if (rel_tiny != 0.0) {
+                    res.status = IpmResult::kNumerical;
+                    break;
+                }
+                rel_tiny = 1e-10, res.rel_tiny_on = true;
+                continue;
+            }
+        }
         // a non-finite step (near the end, as a gap reaches a few ulps of
         // a bound) leaves the last iterate standing
         bool bad = !std::isfinite(ap) || !std::isfinite(ad);
@@ -776,6 +813,13 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (hu[k] && !(zu[k] > 0)) zu[k] = 1e-300;
         }
         for (int i = 0; i < m; ++i) y[i] += ad * dy[i];
+    }
+    if (res.status != IpmResult::kOptimal && best_it >= 0 && best_it < res.iterations) {
+        const double gap = std::fabs(res.primal_obj - res.dual_obj) / (1.0 + std::fabs(res.primal_obj));
+        if (best_score < 0.5 * std::max({res.pinf, res.dinf, gap})) {
+            x.swap(bx), y.swap(by), zl.swap(bzl), zu.swap(bzu);
+            res.pinf = best_pinf, res.dinf = best_dinf, res.primal_obj = best_pobj, res.dual_obj = best_dobj;
+        }
     }
     // ---- out: per model column
     res.x.assign(N, 0.0), res.z.assign(N, 0.0), res.y = y;

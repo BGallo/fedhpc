@@ -1325,7 +1325,7 @@ public:
     struct PushStats {
         bool ok = false;
         long long dual_pushes = 0, dual_pivots = 0, primal_pushes = 0, primal_pivots = 0, refactors = 0;
-        long long superbasic = 0, basic_nonzero_z = 0, repairs = 0;
+        long long superbasic = 0, basic_nonzero_z = 0, repairs = 0, basic_nonzero_z2 = 0;
         double seconds = 0.0;
     };
     PushStats push_crossover(const std::vector<double>& x0, const std::vector<double>& zipm, const std::vector<double>& y0,
@@ -1401,9 +1401,18 @@ public:
         // logical. The point x stays; the column dropped is left superbasic
         // and the install puts it at a bound for the simplex (cycle and
         // perold gave up the whole crossover here)
+        // refactorisation by the dual's balance (dual_refactor_adaptive): the
+        // pushes' work above the first pushes' (the update file's growth)
+        // against the factorisation's cost, between 20 and 1000 updates.
+        // datt256 (11 k rows, 258 dense): a fixed 100 took 719
+        // refactorisations in 71 k pivots, ~40 % of the crossover
+        double rf_base = 0.0, rf_excess = 0.0;
+        int rf_base_n = 0;
+        long long rf_w = stats_.work;
         auto local_refactor = [&]() {
             ++ps.refactors;
             updates = 0;
+            rf_base = rf_excess = 0.0, rf_base_n = 0;
             for (int attempt = 0; attempt < 4; ++attempt) {
                 if (++fac_version_, fac_->factorize(M_, head_)) {
                     for (int i = 0; i < m; ++i) pos[head_[i]] = i;
@@ -1427,7 +1436,18 @@ public:
             const int l = head_[r];
             const bool upd = (++fac_version_, fac_->update(r, alpha_.data()));
             head_[r] = q, pos[q] = r, pos[l] = -1;
-            if (!upd || ++updates >= 100) return local_refactor();   // a refused update: the new basis from scratch
+            const double wk = (double)(stats_.work - rf_w);
+            rf_w = stats_.work;
+            if (rf_base_n < 8) rf_base += (wk - rf_base) / ++rf_base_n;
+            else rf_excess += std::max(0.0, wk - rf_base);
+            ++updates;
+            const double fc = fac_->factor_cost();
+            const bool due = fc > 0.0 ? updates >= 1000 || (updates >= 20 && rf_excess > fc) : updates >= 100;
+            if (!upd || due) {   // a refused update: the new basis from scratch
+                const bool ok = local_refactor();
+                rf_w = stats_.work;
+                return ok;
+            }
             return true;
         };
         // ---- dual push
@@ -1439,8 +1459,10 @@ public:
         std::vector<double> rho(m), arow(n, 0.0);
         std::vector<int> anzc;
         std::vector<char> mark(n, 0);
+        // 1: done, 0: the deadline, -1: a failed pivot
+        auto dual_push = [&](const std::vector<int>& D) -> int {
         for (int j : D) {
-            if (Clock::now() > deadline) return ps;
+            if (Clock::now() > deadline) return 0;
             if (pos[j] < 0 || z[j] == 0.0) continue;
             const int r = pos[j];
             {
@@ -1516,12 +1538,16 @@ public:
             z[j] = t - sg * step;
             z[q] = 0.0;
             ftran_alpha(q);
-            if (std::fabs(alpha_[r]) < 1e-9) return ps;
-            if (!replace(r, q)) return ps;
+            if (std::fabs(alpha_[r]) < 1e-9) return -1;
+            if (!replace(r, q)) return -1;
             ++ps.dual_pivots;
             // j is pushed again if it is still basic later (it is not: it left)
         }
+        return 1;
+        };
+        if (dual_push(D) <= 0) return ps;
         // ---- primal push
+        auto primal_push = [&]() -> int {
         std::vector<int> P;
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD || pos[j] >= 0) continue;
@@ -1530,11 +1556,11 @@ public:
             if (!std::isfinite(l) && !std::isfinite(u)) continue;
             P.push_back(j);
         }
-        ps.superbasic = (long long)P.size();
+        ps.superbasic += (long long)P.size();
         std::sort(P.begin(), P.end(), [&](int a, int b) { return w[a] > w[b]; });
         const double ptol = opt.primal_tol;
         for (int j : P) {
-            if (Clock::now() > deadline) return ps;
+            if (Clock::now() > deadline) return 0;
             if (pos[j] >= 0) continue;
             const double l = M_.lb(j), u = M_.ub(j);
             double target;
@@ -1590,8 +1616,26 @@ public:
             x[j] += sd * step;
             const int b = head_[r];
             x[b] = r_upper ? M_.ub(b) : M_.lb(b);
-            if (!replace(r, j)) return ps;
+            if (!replace(r, j)) return -1;
             ++ps.primal_pivots;
+        }
+        return 1;
+        };
+        // a superbasic blocked on its way to a bound entered with its z: a
+        // second dual push zeroes those (supportcase19, stopped at gap 1e-7:
+        // 15 k such entries left 482 k dual infeasibilities and a 1.4 M
+        // column primal cleanup that ran out of time)
+        // pushed out of the basis, an interior one is superbasic again: the
+        // two pushes alternate (a few rounds; the simplex takes the rest)
+        for (int round = 0; round < 4; ++round) {
+            if (primal_push() <= 0) return ps;
+            std::vector<int> D2;
+            for (int i = 0; i < m; ++i)
+                if (z[head_[i]] != 0.0) D2.push_back(head_[i]);
+            if (D2.empty()) break;
+            ps.basic_nonzero_z2 += (long long)D2.size();
+            std::sort(D2.begin(), D2.end(), [&](int a, int b) { return w[a] < w[b]; });
+            if (dual_push(D2) <= 0) return ps;
         }
         // ---- install
         for (int j = 0; j < n; ++j) {
