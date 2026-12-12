@@ -59,7 +59,7 @@ namespace fedmip {
     X(long long, node_cold_cap) X(bool, int_obj) X(double, obj_step) X(int, rins_frequency) \
     X(int, schedule_frequency) X(double, restart_min_fixed) X(long long, restart_tree_nodes) X(bool, verbose) \
     X(long long, iterations0) X(int, user_frequency) X(bool, degenerate_duals) X(int, tree_cut_max_depth) \
-    X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_queue) X(double, proof_max_share) \
+    X(long long, tree_cut_max_rows) X(int, cut_age_limit) X(bool, tree_cut_queue) \
     X(long long, proof_max_rows) X(int, pool_age_limit) X(int, pool_soft_limit) X(bool, symmetry)
 
 struct SearchOptions {
@@ -106,7 +106,6 @@ struct SearchOptions {
     // basic at a bound, by their reduced cost at another optimal dual
     // solution (HiGHS computeBasicDegenerateDuals)
     bool degenerate_duals = true;
-    double proof_max_share = 0.1;
     long long proof_max_rows = 20000;
     int pool_age_limit = 30, pool_soft_limit = 10000;
     // symmetry handling (with set_symmetries): orbitopal and orbital fixing

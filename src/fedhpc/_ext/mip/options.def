@@ -431,6 +431,8 @@ FEDMIP_OPTION(SOLVER, int, clique_sep, 1)
 // 1 infeasible nodes (Farkas), 2 also cut-off nodes (objective); at most
 // 10 + proof_max_share n entries, proof_max_rows in all (SearchOptions)
 FEDMIP_OPTION(BOTH, int, dual_proofs, 2)
+// a dual proof row keeps at most 10 + proof_max_share n columns
+FEDMIP_OPTION(BOTH, double, proof_max_share, 0.1)
 // the tree propagates c'x <= cutoff (HiGHS's objective propagation):
 // every node domain gets the incumbent's deductions
 FEDMIP_OPTION(BOTH, bool, obj_propagation, true)
