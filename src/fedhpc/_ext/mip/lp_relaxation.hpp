@@ -72,6 +72,12 @@ struct NetworkOptions {
     // bobin root LP 57 -> 0.2 s, mzzv11 56 -> 0.4 s, neos-860300 solved;
     // shares 0.002-0.15 lost or tied, time-indexed ones save 0.6-0.99)
     double min_save_share = 0.2;
+    // and the LP must be big enough for its speed to matter: the network
+    // form has no B^-1 rows, so tableau cuts and degenerate-dual fixing are
+    // off on it. A small model differenced lost them for nothing
+    // (mik-250-20-75-4's restart, 1350 nonzeros: 74.7 k nodes and 30 s
+    // against 18 k and 8.4 s undifferenced)
+    long long min_nnz = 10000;
 };
 
 class LpRelaxation {
@@ -97,7 +103,7 @@ public:
             if (!std::isfinite(P.lb[j]) && !std::isfinite(P.ub[j])) free_[j] = 1, neg_[j] = k++;
         if (network) {
             IntervalBlocks ib = detect_interval_blocks(P, no.min_len, no.max_ratio, no.link_share);
-            if (!ib.blocks.empty() && (no.min_save_share <= 0 || (double)(ib.nnz_before - ib.nnz_after) >= no.min_save_share * (double)P.col.size())) net_ = std::make_shared<const NetworkForm>(network_form(P, ib));
+            if (!ib.blocks.empty() && (long long)P.col.size() >= no.min_nnz && (no.min_save_share <= 0 || (double)(ib.nnz_before - ib.nnz_after) >= no.min_save_share * (double)P.col.size())) net_ = std::make_shared<const NetworkForm>(network_form(P, ib));
         }
         slack0_ = k;
         const NetworkForm* N = net_.get();

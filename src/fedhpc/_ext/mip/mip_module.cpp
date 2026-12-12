@@ -328,12 +328,14 @@ void bind_components(py::module_& mod) {
         .def(py::init([](const fedmip::MipModel& P, py::dict options, bool network, py::dict net_options) {
                  fedmip::NetworkOptions no;
                  no.min_save_share = 0.0;   // the Python LP's blocks, as reformulate.py finds them
+                 no.min_nnz = 0;
                  for (auto kv : net_options) {
                      const std::string k = kv.first.cast<std::string>();
                      if (k == "min_len") no.min_len = kv.second.cast<int>();
                      else if (k == "max_ratio") no.max_ratio = kv.second.cast<double>();
                      else if (k == "link_share") no.link_share = kv.second.cast<double>();
                      else if (k == "min_save_share") no.min_save_share = kv.second.cast<double>();
+                     else if (k == "min_nnz") no.min_nnz = kv.second.cast<long long>();
                      else throw std::invalid_argument("unknown network option " + k);
                  }
                  return std::make_shared<fedmip::LpRelaxation>(P, lp_options_from(options), network, no);
@@ -739,6 +741,7 @@ void bind_solver(py::module_& mod) {
                 else if (k == "max_ratio") o.network_options.max_ratio = kv.second.cast<double>();
                 else if (k == "link_share") o.network_options.link_share = kv.second.cast<double>();
                 else if (k == "min_save_share") o.network_options.min_save_share = kv.second.cast<double>();
+                else if (k == "min_nnz") o.network_options.min_nnz = kv.second.cast<long long>();
                 else throw std::invalid_argument("unknown network option " + k);
             }
             if (root_lp != "auto" && root_lp != "dual" && root_lp != "primal")

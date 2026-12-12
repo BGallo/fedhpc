@@ -1043,7 +1043,8 @@ private:
             const MipModel S = without_tail(P_, cut_tail_);
             sched_ = detect_schedule(S, detect_interval_blocks(S).blocks);
         } else
-            sched_ = detect_schedule(P_, N ? N->blocks : std::vector<std::pair<int, int>>{});
+            // (the LP's blocks; a small LP is not differenced: its own)
+            sched_ = detect_schedule(P_, N ? N->blocks : (opt_.network_lp ? detect_interval_blocks(P_).blocks : std::vector<std::pair<int, int>>{}));
         sched_original_ = false;
         if (!sched_ && opt_.presolve) {
             // presolve can break the shape (a doubleton substitution merging
