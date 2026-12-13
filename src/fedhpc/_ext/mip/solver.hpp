@@ -206,7 +206,10 @@ public:
         }
         int_obj_ = P.objective_is_integral(), obj_step_ = 1.0;
         if (o.objective_step) {
-            const double st = P.objective_step();
+            // (primal implied integers count as integral: integral at every
+            // feasible point; the dual ones only at some optimum)
+            const std::vector<char> pimp = implied_integers(P, 5, false, false);
+            const double st = P.objective_step(&pimp);
             if (st > 0) int_obj_ = true, obj_step_ = st;
         }
         stats_.reals["objective_step"] = int_obj_ ? obj_step_ : 0.0;   // (0: no objective lattice)

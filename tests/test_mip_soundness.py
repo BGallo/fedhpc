@@ -104,6 +104,58 @@ def test_fractional_lattice_with_error_is_refused():
     assert solve(P2, presolve=False, **Q).stats["objective_step"] == pytest.approx(0.1)
 
 
+def test_lattice_from_a_defining_equality_in_one_of_several_rows():
+    """min z, z free continuous in three rows, one of them z = x1 + x2 + x3
+    over binaries (fiball's objective): z is integral at every feasible
+    point, so the lattice holds and the LP bound 1.5 rounds up to 2."""
+    #        x1  x2  x3   z
+    A = [[-1, -1, -1, 1],      # z - sum x = 0
+         [2, 2, 2, 0],         # sum x >= 1.5
+         [0, 0, 0, 0.5]]       # 0.5 z <= 7 (z's other rows)
+    P = _mip(A, [0, 3, -INF], [0, INF, 7], [0, 0, 0, -INF], [1, 1, 1, INF], [0, 0, 0, 1],
+             [True, True, True, False])
+    r = solve(P, presolve=False, **Q)
+    assert r.stats["objective_step"] == pytest.approx(1.0)
+    assert r.status == "optimal" and r.objective == pytest.approx(2.0)
+
+
+def test_no_lattice_when_the_equality_has_another_continuous_column():
+    """z = x1 + w with w continuous in [0, 0.5]: z is not integral."""
+    A = [[-1, -1, 1],          # z - x1 - w = 0
+         [0, 0, 0.5]]
+    P = _mip(A, [0, -INF], [0, 7], [0, 0, -INF], [1, 0.5, INF], [0, 0, 1], [True, False, False])
+    r = solve(P, presolve=False, **Q)
+    assert r.stats["objective_step"] == 0.0
+    assert r.status == "optimal" and r.objective == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_defining_equality_lattice_matches_enumeration(seed):
+    """Random integer programs whose objective c'x moves to a free
+    continuous z = c'x that also sits in an extra non-binding row with a
+    fractional coefficient: the optimum (and infeasibility) match
+    enumeration of the integer part, with and without presolve."""
+    rng = random.Random(9100 + seed)
+    P, _ = random_ip(rng, rng.randint(2, 4), rng.randint(3, 5), box=rng.choice([1, 2]))
+    pts = list(integer_points(P))
+    best = min((float(P.c @ x) for x in pts), default=None)
+    n = P.n
+    A = P.A.toarray()
+    eq = np.append(-P.c, 1.0)                               # z - c'x = 0
+    extra = np.append(np.zeros(n), 0.37)                    # 0.37 z <= 1000
+    A2 = np.vstack([np.hstack([A, np.zeros((P.m, 1))]), eq, extra])
+    U = MipProblem(sp.csr_matrix(A2), np.append(P.row_lo, [0.0, -INF]), np.append(P.row_hi, [0.0, 1000.0]),
+                   np.append(P.lb, -INF), np.append(P.ub, INF), np.append(np.zeros(n), 1.0),
+                   np.append(P.integer, False))
+    for presolve in (True, False):
+        r = solve(U, presolve=presolve, **Q)
+        if best is None:
+            assert r.status == "infeasible", (presolve, r.status)
+        else:
+            assert r.status == "optimal", (presolve, r.status)
+            assert r.objective == pytest.approx(best, abs=1e-6), (presolve, r.objective, best)
+
+
 # ------------------------------------------------------- repaired incumbents
 @pytest.mark.parametrize("seed", range(15))
 def test_repaired_incumbents_report_their_own_objective(seed, monkeypatch):

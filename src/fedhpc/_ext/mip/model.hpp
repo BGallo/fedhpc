@@ -95,7 +95,12 @@ struct MipModel {
     // forces), so its cost term moves in steps of |c| a_k / |a_j| from
     // |c| rhs / |a_j| or |c| bound (an equality row: exactly the row's value).
     // neos-911970: 48 slacks s >= sum a x - 6.5 (a in cents), step 0.01.
-    double objective_step() const {
+    // Also a continuous column in any number of rows when one of them is an
+    // equality whose other columns are integral (integer, or in `integral`:
+    // integral at every feasible point - primal implied integers, never the
+    // dual ones): that row fixes its value at every feasible point (fiball:
+    // min z, z = sum +-x over binaries in one of z's six rows, 137.07 -> 138).
+    double objective_step(const std::vector<char>* integral = nullptr) const {
         // (value, weight): a term of the objective and the largest magnitude
         // it is multiplied by (1 for a constant). The lattice's error bound
         // below needs both: a value within rounding of a multiple of the
@@ -103,8 +108,10 @@ struct MipModel {
         // times the column's value
         std::vector<std::pair<double, double>> terms;
         std::vector<int> cnt, row_of, ent_of;
+        std::vector<std::vector<int>> eq_ents;   // a costed continuous column's entries in equality rows
         bool counted = false;
         auto mag = [&](int j) { return std::max(std::fabs(lb[j]), std::fabs(ub[j])); };
+        auto is_int = [&](int k) { return integer[k] || (integral && (*integral)[k]); };
         for (int j = 0; j < n; ++j) {
             if (c[j] == 0) continue;
             if (integer[j]) {
@@ -113,12 +120,32 @@ struct MipModel {
             }
             if (!counted) {
                 counted = true;
-                cnt.assign(n, 0), row_of.assign(n, -1), ent_of.assign(n, -1);
-                for (int i = 0; i < m; ++i)
-                    for (int e = rstart[i]; e < rstart[i + 1]; ++e) ++cnt[col[e]], row_of[col[e]] = i, ent_of[col[e]] = e;
+                cnt.assign(n, 0), row_of.assign(n, -1), ent_of.assign(n, -1), eq_ents.assign(n, {});
+                for (int i = 0; i < m; ++i) {
+                    const bool eqi = row_lo[i] == row_hi[i] && std::isfinite(row_hi[i]);
+                    for (int e = rstart[i]; e < rstart[i + 1]; ++e) {
+                        const int k = col[e];
+                        ++cnt[k], row_of[k] = i, ent_of[k] = e;
+                        if (eqi && c[k] != 0 && !integer[k]) eq_ents[k].push_back(e);
+                    }
+                }
             }
-            if (cnt[j] != 1) return 0.0;
-            const int e = ent_of[j], i = row_of[j];
+            // a defining equality over integral columns (first that fits)
+            int e = -1, i = -1;
+            for (int f : eq_ents[j]) {
+                const int r = (int)(std::upper_bound(rstart.begin(), rstart.end(), f) - rstart.begin()) - 1;
+                bool ok = true;
+                for (int g = rstart[r]; g < rstart[r + 1] && ok; ++g)
+                    if (g != f && !is_int(col[g])) ok = false;
+                if (ok) {
+                    e = f, i = r;
+                    break;
+                }
+            }
+            if (e < 0) {
+                if (cnt[j] != 1) return 0.0;
+                e = ent_of[j], i = row_of[j];
+            }
             const double aj = val[e], cj = c[j];
             const bool eq = row_lo[i] == row_hi[i] && std::isfinite(row_hi[i]);
             double rhs = 0.0;
@@ -141,7 +168,7 @@ struct MipModel {
             terms.push_back({r * std::fabs(rhs), 1.0});
             for (int f = rstart[i]; f < rstart[i + 1]; ++f) {
                 if (f == e) continue;
-                if (!integer[col[f]]) return 0.0;
+                if (!is_int(col[f])) return 0.0;
                 terms.push_back({r * std::fabs(val[f]), mag(col[f])});
             }
         }
