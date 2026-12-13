@@ -309,7 +309,8 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
             }
             // HiGHS's inference observation: the bound changes the child's
             // propagation implied
-            if (pc.hybrid() && child_domain && *child_domain && !symc[up]) pc.add_inference(j, up == 1, (double)extra.size());
+            // (with the learning hook - sb_learn - on)
+            if (on_trial && pc.hybrid() && child_domain && *child_domain && !symc[up]) pc.add_inference(j, up == 1, (double)extra.size());
             for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
             lp.set_bound(j, cl, cu);
             const int st = lp.solve(iteration_limit, deadline);
