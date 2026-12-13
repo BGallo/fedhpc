@@ -31,7 +31,7 @@ class Pseudocosts {
 public:
     Pseudocosts(int n, int reliability) : reliability_(reliability) {
         for (int d = 0; d < 2; ++d) {
-            sum_[d].assign(n, 0.0), cnt_[d].assign(n, 0);
+            sum_[d].assign(n, 0.0), cnt_[d].assign(n, 0), lsum_[d].assign(n, 0.0), lcnt_[d].assign(n, 0);
             inf_[d].assign(n, 0.0), ninf_[d].assign(n, 0), ncut_[d].assign(n, 0), conf_[d].assign(n, 0.0);
         }
     }
@@ -88,13 +88,30 @@ public:
         sum_[d][j] += g, cnt_[d][j] += 1;
         tot_sum_[d] += g, tot_cnt_[d] += 1;
     }
+    // A strong-branching child stopped before optimality (iteration limit):
+    // the dual simplex objective there is only a lower bound on the child's
+    // LP value, so the gain is a lower bound on the true one. It is kept
+    // apart from the exact observations: it never enters the mean of exact
+    // gains, and a column with no exact one is estimated by the larger of
+    // its lower bounds' mean and the prior (the global mean). It counts
+    // towards reliability: another trial under the same cap would mostly
+    // stop again.
+    void update_lower(int j, bool up, double gain, double change) {
+        if (!(change > 1e-9) || !std::isfinite(gain)) return;
+        const int d = up ? 1 : 0;
+        lsum_[d][j] += std::max(gain, 0.0) / change, lcnt_[d][j] += 1;
+    }
     double mean(int d) const { return tot_cnt_[d] > 0 ? tot_sum_[d] / tot_cnt_[d] : 1.0; }
-    double value(int d, int j) const { return cnt_[d][j] > 0 ? sum_[d][j] / cnt_[d][j] : mean(d); }
+    double value(int d, int j) const {
+        if (cnt_[d][j] > 0) return sum_[d][j] / cnt_[d][j];
+        if (lcnt_[d][j] > 0) return std::max(lsum_[d][j] / lcnt_[d][j], mean(d));
+        return mean(d);
+    }
     double score(int j, double f, double eps = 1e-6) const {
         if (hybrid_) return hybrid_score(j, f * value(0, j), (1 - f) * value(1, j));
         return std::max(f * value(0, j), eps) * std::max((1 - f) * value(1, j), eps);
     }
-    bool unreliable(int j) const { return std::min(cnt_[0][j], cnt_[1][j]) < reliability_; }
+    bool unreliable(int j) const { return std::min(cnt_[0][j] + lcnt_[0][j], cnt_[1][j] + lcnt_[1][j]) < reliability_; }
     // observations of j in direction d (0 down, 1 up)
     long long count(int d, int j) const { return cnt_[d][j]; }
     double avg_inferences(int j, bool up) const {
@@ -104,9 +121,68 @@ public:
     void set_reliability(int r) { reliability_ = r; }
     int reliability() const { return reliability_; }
 
+    // What a restart carries over (HiGHS's HighsPseudocostInitialization):
+    // per column the mean gains with their counts capped at cap (observations
+    // of another model: reliable, but soon outweighed by new ones), the
+    // lower-bound channel likewise, inference means with weight 1, conflict
+    // scores normalised to weight 1. Cutoff counts start afresh.
+    struct State {
+        std::vector<double> sum[2], lsum[2], inf[2], conf[2];
+        std::vector<long long> cnt[2], lcnt[2], ninf[2];
+        double inf_tot = 0.0;
+        int n() const { return (int)sum[0].size(); }
+    };
+    State export_state(long long cap) const {
+        State S;
+        const int n = (int)sum_[0].size();
+        cap = std::max(1LL, cap);
+        for (int d = 0; d < 2; ++d) {
+            S.sum[d].assign(n, 0.0), S.cnt[d].assign(n, 0), S.lsum[d].assign(n, 0.0), S.lcnt[d].assign(n, 0);
+            S.inf[d].assign(n, 0.0), S.ninf[d].assign(n, 0), S.conf[d].assign(n, 0.0);
+            for (int j = 0; j < n; ++j) {
+                if (cnt_[d][j] > 0) {
+                    const long long c = std::min(cnt_[d][j], cap);
+                    S.sum[d][j] = sum_[d][j] / (double)cnt_[d][j] * (double)c, S.cnt[d][j] = c;
+                }
+                if (lcnt_[d][j] > 0) {
+                    const long long c = std::min(lcnt_[d][j], cap);
+                    S.lsum[d][j] = lsum_[d][j] / (double)lcnt_[d][j] * (double)c, S.lcnt[d][j] = c;
+                }
+                if (ninf_[d][j] > 0) S.inf[d][j] = inf_[d][j], S.ninf[d][j] = 1;
+                S.conf[d][j] = conf_[d][j] / conf_w_;
+            }
+        }
+        S.inf_tot = inf_tot_;
+        return S;
+    }
+    // From S over another column space: column j here is S's map[j] (-1:
+    // none). The totals are those of what was carried, so the prior (the
+    // global mean) agrees with the per-column data.
+    void import_state(const State& S, const std::vector<int>& map) {
+        const int n = (int)sum_[0].size();
+        if ((int)map.size() != n) return;
+        conf_w_ = 1.0, conf_avg_ = 0.0;
+        for (int d = 0; d < 2; ++d) {
+            tot_sum_[d] = 0.0, tot_cnt_[d] = 0;
+            for (int j = 0; j < n; ++j) {
+                const int s = map[j];
+                if (s < 0 || s >= S.n()) continue;
+                sum_[d][j] = S.sum[d][s], cnt_[d][j] = S.cnt[d][s];
+                lsum_[d][j] = S.lsum[d][s], lcnt_[d][j] = S.lcnt[d][s];
+                inf_[d][j] = S.inf[d][s], ninf_[d][j] = S.ninf[d][s];
+                conf_[d][j] = S.conf[d][s], conf_avg_ += S.conf[d][s];
+                tot_sum_[d] += sum_[d][j], tot_cnt_[d] += cnt_[d][j];
+            }
+        }
+        long long ni = 0;
+        for (int d = 0; d < 2; ++d)
+            for (int j = 0; j < n; ++j) ni += ninf_[d][j];
+        ninf_tot_ = ni > 0 ? 1 : 0, inf_tot_ = ni > 0 ? S.inf_tot : 0.0;
+    }
+
 private:
-    std::vector<double> sum_[2];
-    std::vector<long long> cnt_[2];
+    std::vector<double> sum_[2], lsum_[2];
+    std::vector<long long> cnt_[2], lcnt_[2];
     double tot_sum_[2] = {0.0, 0.0};
     long long tot_cnt_[2] = {0, 0};
     int reliability_;
@@ -127,12 +203,30 @@ struct BranchDecision {
     // the children's strong-branching LP values (-inf: not solved to
     // optimality): lower bounds of their subtrees (HiGHS's downNodeLb/upNodeLb)
     double down_bound = -INFINITY, up_bound = -INFINITY;
+    // a lower bound on the node from every strong-branched candidate k
+    // whose two children were both solved: max_k min(down_k, up_k) (the
+    // node's feasible set is the union of any split's two children);
+    // children shaped by orbital fixing are left out (-inf: none)
+    double node_bound = -INFINITY;
 };
+
+// What one select_branch call did (the search's branching-mix statistics)
+struct SbCallStats {
+    int unreliable = 0;    // candidates unreliable when it started
+    int trials = 0;        // children solved (or proven empty by propagation)
+    int partial = 0;       // ... stopped before optimality (iteration limit)
+    bool node_bound = false;   // node_bound above the parent's LP value
+};
+// Called with the LP after a strong-branching child solved to optimality
+// (the search offers an integral point as a solution)
+using TrialPoint = std::function<void(const LpRelaxation&)>;
 
 // A strong-branching child's domain: given the branching (column, up, its
 // new bounds), the other columns whose bounds change (column, lb, ub), or
 // false when the child is empty
-using ChildDomain = std::function<bool(int j, bool up, double cl, double cu, std::vector<std::tuple<int, double, double>>& extra)>;
+// (sym: set when orbital fixing shaped the child - its LP value then bounds
+// the child's symmetry-reduced subtree, not the child)
+using ChildDomain = std::function<bool(int j, bool up, double cl, double cu, std::vector<std::tuple<int, double, double>>& extra, bool& sym)>;
 
 // cands: the fractional integer columns; lb, ub: the node's domain (also
 // the LP's bounds, which come back as they were, as does the basis)
@@ -140,8 +234,13 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                                     const std::vector<int>& cands, const std::vector<double>& lb,
                                     const std::vector<double>& ub, double obj, double cutoff, int max_strong,
                                     long long iteration_limit, const Budget& deadline, int lookahead = 4,
-                                    long long pivot_budget = -1, const ChildDomain* child_domain = nullptr) {
+                                    long long pivot_budget = -1, const ChildDomain* child_domain = nullptr,
+                                    bool partial_lower = false, SbCallStats* cs = nullptr,
+                                    const TrialPoint* on_trial = nullptr) {
     const int nc = (int)cands.size();
+    SbCallStats cs_local;
+    if (!cs) cs = &cs_local;
+    *cs = SbCallStats{};
     std::vector<double> f(nc), score(nc);
     for (int k = 0; k < nc; ++k) {
         const double v = x[cands[k]];
@@ -152,6 +251,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[a] > score[b]; });
     std::vector<int> to_test;
+    for (int j : cands) cs->unreliable += pc.unreliable(j);
     if (max_strong > 0)
         for (int k : order)
             if (pc.unreliable(cands[k])) {
@@ -178,13 +278,16 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     const long long it_start = lp.iterations();
     std::vector<std::tuple<int, double, double>> extra;
     std::vector<double> sb_lo(nc, -INFINITY), sb_hi(nc, -INFINITY);
+    double node_lb = -INFINITY;
     for (int k : to_test) {
         // HiGHS: strong branching goes on while its pivot budget lasts
         if (pivot_budget >= 0 && lp.iterations() - it_start > pivot_budget && best_s >= 0.0) break;
         const int j = cands[k];
         const double v = x[j];
         double gains[2];
-        bool exact[2], cut[2] = {false, false};
+        bool exact[2], cut[2] = {false, false}, symc[2] = {false, false};
+        // each child's proven lower bound (+inf: empty; -inf: none)
+        double child_lb[2] = {-INFINITY, -INFINITY};
         for (int up = 0; up < 2; ++up) {
             const double cl = up ? std::ceil(v) : lb[j], cu = up ? ub[j] : std::floor(v);
             if (cl > cu) {
@@ -192,38 +295,50 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 // tightened it after the LP): this child is empty
                 // (hypothyroid-k1 and four others threw here once scaled
                 // LPs took them down this path)
-                gains[up] = INFINITY, exact[up] = true;
+                gains[up] = INFINITY, exact[up] = true, child_lb[up] = INFINITY;
                 continue;
             }
             // the child's domain (HiGHS's strongBranch: the bound change
             // propagated, then orbital fixing): its other bound changes go on
             // the LP too; an empty one is an infeasible child
             extra.clear();
-            if (child_domain && *child_domain && !(*child_domain)(j, up == 1, cl, cu, extra)) {
-                gains[up] = INFINITY, exact[up] = true;
+            ++cs->trials;
+            if (child_domain && *child_domain && !(*child_domain)(j, up == 1, cl, cu, extra, symc[up])) {
+                gains[up] = INFINITY, exact[up] = true, child_lb[up] = INFINITY;
                 continue;
             }
+            // HiGHS's inference observation: the bound changes the child's
+            // propagation implied
+            if (pc.hybrid() && child_domain && *child_domain && !symc[up]) pc.add_inference(j, up == 1, (double)extra.size());
             for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
             lp.set_bound(j, cl, cu);
             const int st = lp.solve(iteration_limit, deadline);
             if (st == LP_INFEASIBLE) {
-                gains[up] = INFINITY, exact[up] = true;
+                gains[up] = INFINITY, exact[up] = true, child_lb[up] = INFINITY;
             } else if (st == LP_OPTIMAL) {
                 gains[up] = std::max(lp.objective() - obj, 0.0), exact[up] = true;
                 (up ? sb_hi : sb_lo)[k] = lp.objective();
+                child_lb[up] = lp.objective();
+                if (on_trial && *on_trial) (*on_trial)(lp);
             } else if (st == LP_CUTOFF) {
                 gains[up] = std::max(cutoff - obj, 0.0), exact[up] = true, cut[up] = true;   // at least this
+                child_lb[up] = cutoff;
             } else {
                 const double o = lp.objective();
                 gains[up] = std::isfinite(o) ? std::max(o - obj, 0.0) : 0.0, exact[up] = false;
+                ++cs->partial;
             }
             lp.set_bound(j, lb[j], ub[j]);
             for (const auto& [c, l, u] : extra) lp.set_bound(c, lb[c], ub[c]);
             lp.set_state(basis);
         }
         const double fj = v - std::floor(v);
-        if (std::isfinite(gains[0])) pc.update(j, false, gains[0], fj);
-        if (std::isfinite(gains[1])) pc.update(j, true, gains[1], 1 - fj);
+        for (int d = 0; d < 2; ++d) {
+            if (!std::isfinite(gains[d])) continue;
+            if (partial_lower && !exact[d]) pc.update_lower(j, d == 1, gains[d], d ? 1 - fj : fj);
+            else pc.update(j, d == 1, gains[d], d ? 1 - fj : fj);
+        }
+        if (!symc[0] && !symc[1]) node_lb = std::max(node_lb, std::min(child_lb[0], child_lb[1]));
         bool dead[2];
         for (int d = 0; d < 2; ++d) dead[d] = cut[d] || (exact[d] && (!std::isfinite(gains[d]) || obj + gains[d] >= cutoff));
         if (pc.hybrid())
@@ -232,6 +347,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         if (dead[0] || dead[1]) {
             dec.var = j, dec.value = v, dec.fix_down = dead[0], dec.fix_up = dead[1];
             dec.down_bound = sb_lo[k], dec.up_bound = sb_hi[k];
+            dec.node_bound = node_lb, cs->node_bound = node_lb > obj;
             return dec;
         }
         const double s = pc.hybrid() ? pc.hybrid_score(j, gains[0], gains[1]) : std::max(gains[0], 1e-6) * std::max(gains[1], 1e-6);
@@ -252,6 +368,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     }
     dec.var = cands[best_k], dec.value = x[dec.var];
     dec.down_bound = sb_lo[best_k], dec.up_bound = sb_hi[best_k];
+    dec.node_bound = node_lb, cs->node_bound = node_lb > obj;
     return dec;
 }
 
@@ -357,7 +474,8 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
             return dec;
         };
         extra.clear();
-        if (cl > cu || (child_domain && *child_domain && !(*child_domain)(j, d == 1, cl, cu, extra)))
+        bool symc = false;
+        if (cl > cu || (child_domain && *child_domain && !(*child_domain)(j, d == 1, cl, cu, extra, symc)))
             return dead_side(INFINITY);
         if (pc.hybrid()) pc.add_inference(j, d == 1, (double)extra.size());
         for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
@@ -392,7 +510,8 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
                     extra2.clear();
                     const double ql = side ? ce : lb[jq], qu = side ? ub[jq] : fl;
                     if (child_domain && *child_domain) {
-                        if (!(*child_domain)(jq, side == 1, ql, qu, extra2)) { ++st.cross_rejected; continue; }
+                        bool symq = false;
+                        if (!(*child_domain)(jq, side == 1, ql, qu, extra2, symq)) { ++st.cross_rejected; continue; }
                         bool valid = true;
                         for (const auto& [c, l, u] : extra2)
                             if (sol[c] < l - tol || sol[c] > u + tol) { valid = false; break; }

@@ -431,6 +431,8 @@ public:
     void set_root_hint(std::vector<double> x) { hint0_ = std::move(x); }
     // a feasible point of the model given to the constructor (the incumbent to start from)
     void set_start(std::vector<double> x) { start0_ = std::move(x); }
+    // pseudocosts over the original model's columns (a restart's parent's)
+    void set_pseudocosts(std::shared_ptr<const Pseudocosts::State> s) { pc_init0_ = std::move(s); }
 
 private:
     const MipModel& P0_;
@@ -505,6 +507,10 @@ private:
     // the root's cut rows that left its LP (aged out, or slack at its end),
     // for the tree's stash (root_cuts_to_tree); over the current model only
     std::vector<LpRow> root_left_;
+    // restart_pseudocosts: the state handed in (P0_'s columns) and the one
+    // this solver's tree left for its restart (P_'s columns)
+    std::shared_ptr<const Pseudocosts::State> pc_init0_, pc_carry_;
+    long long pc_cap() const { return opt_.sb_highs || opt_.sb_adaptive ? opt_.sb_highs_reliability : opt_.reliability; }
     std::vector<char> impint_;     // implied integers (separation)
     VarBounds vb_;
     TreeSearch* tree_ = nullptr;   // while the tree search runs: it owns the incumbent
@@ -901,6 +907,17 @@ private:
         if (tab_dense_off_) so.tableau_dense = 1;   // dense tableau rows found unproductive stay off
         MipSolver sub(Q, so, cb_);
         if (have_inc_ && (int)inc_.size() == Q.n) sub.set_start(inc_);
+        if (opt_.restart_pseudocosts) {
+            // the tree's, or (a restart before any tree) what was handed in,
+            // brought to P_'s columns - Q's
+            if (pc_carry_ && pc_carry_->n() == Q.n) {
+                sub.set_pseudocosts(pc_carry_);
+            } else if (pc_init0_ && pc_init0_->n() == P0_.n && (int)post_.kept_cols.size() == P_.n) {
+                Pseudocosts tmp(P_.n, 1);
+                tmp.import_state(*pc_init0_, post_.kept_cols);
+                sub.set_pseudocosts(std::make_shared<const Pseudocosts::State>(tmp.export_state(pc_cap())));
+            }
+        }
         if (opt_.restart_warm) {   // the LP point (cut-loop columns are Q's too; its rows are the root's and the kept cuts)
             std::vector<double> xh;
             lp_->x(xh);
@@ -929,7 +946,10 @@ private:
                               "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
                               "cuts_aged", "cuts_readded", "cuts_restored", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves",
                               "sb_calls", "sb_trials", "sb_trial_pivots", "sb_cross_learned", "sb_cross_bounded", "sb_cross_rejected",
-                              "sb_winner_changes", "sb_dead_sides", "sb_trial_unfinished", "sb_budget_stops"})
+                              "sb_winner_changes", "sb_dead_sides", "sb_trial_unfinished", "sb_budget_stops",
+                              "br_decisions", "br_sb", "br_pc_reliable", "br_pc_budget", "br_pc_degenerate",
+                              "br_d0", "br_d1", "br_d2", "br_d3", "br_d4", "br_d5", "br_sb_d0", "br_sb_d1", "br_sb_d2", "br_sb_d3", "br_sb_d4", "br_sb_d5",
+                              "sb_children", "sb_partial", "sb_node_bound", "sb_node_pruned", "sb_trial_points", "pc_inherited"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
@@ -2338,6 +2358,8 @@ private:
         TreeSearch tree(Pb.n ? Pb : P_, *prop_, lp_, search_options());
         tree.set_root_domain(root_lb_, root_ub_);
         if (!root_left_.empty()) tree.seed_stash(std::move(root_left_)), root_left_.clear();
+        if (opt_.restart_pseudocosts && pc_init0_ && pc_init0_->n() == P0_.n && (int)post_.kept_cols.size() == P_.n)
+            tree.init_pseudocosts(*pc_init0_, post_.kept_cols), stats_.ints["pc_inherited"] = 1;
         if (have_inc_) tree.set_incumbent(inc_, inc_obj_);
         else if (std::isfinite(inc_obj_)) tree.set_cutoff(inc_obj_);
         if (opt_.time_branching) {
@@ -2413,12 +2435,14 @@ private:
         tree_ = nullptr;
         root_lb_ = tree.root_lb(), root_ub_ = tree.root_ub();
         merge_search_stats(tree.stats());
+        if (sr.status == "restart" && opt_.restart_pseudocosts)
+            pc_carry_ = std::make_shared<const Pseudocosts::State>(tree.export_pseudocosts(pc_cap()));
         if (sr.status == "restart") return do_restart(sr.bound);
         return result(sr.status, have_inc_, sr.bound);
     }
 
     void merge_search_stats(const SearchStats& es) {
-        auto add = [&](const char* k, long long v) {
+        auto add = [&](const std::string& k, long long v) {
             if (v || stats_.ints.count(k)) stats_.ints[k] += v;
         };
         add("nodes", es.nodes), add("pruned_nodes", es.pruned_nodes), add("infeasible_nodes", es.infeasible_nodes);
@@ -2439,6 +2463,12 @@ private:
             add("sb_cross_rejected", es.sb.cross_rejected), add("sb_winner_changes", es.sb.winner_changes);
             add("sb_dead_sides", es.sb.dead_sides), add("sb_trial_unfinished", es.sb.trial_unfinished), add("sb_budget_stops", es.sb.budget_stops);
         }
+        add("br_decisions", es.br_decisions), add("br_sb", es.br_sb), add("br_pc_reliable", es.br_pc_reliable);
+        add("br_pc_budget", es.br_pc_budget), add("br_pc_degenerate", es.br_pc_degenerate);
+        for (int d = 0; d < 6; ++d)
+            add("br_d" + std::to_string(d), es.br_depth[d]), add("br_sb_d" + std::to_string(d), es.br_sb_depth[d]);
+        add("sb_children", es.sb_children), add("sb_partial", es.sb_partial), add("sb_node_bound", es.sb_node_bound);
+        add("sb_node_pruned", es.sb_node_pruned), add("sb_trial_points", es.sb_trial_points);
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;

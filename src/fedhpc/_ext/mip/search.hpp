@@ -165,6 +165,14 @@ struct SearchStats {
     long long sb_orbital_children = 0, sb_orbital_fixed = 0, sb_children_empty = 0;   // sb_child_domain
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
+    // the branching mix: decisions by how the variable was chosen - strong
+    // branching ran (>= 1 child), pseudocosts with every candidate reliable,
+    // pseudocosts because the pivot budget was spent, or because the node
+    // LP was dual degenerate; and the strong-branching decisions by depth
+    // (0, 1-3, 4-7, 8-15, 16-31, 32+) next to all decisions there
+    long long br_decisions = 0, br_sb = 0, br_pc_reliable = 0, br_pc_budget = 0, br_pc_degenerate = 0;
+    long long br_depth[6] = {0, 0, 0, 0, 0, 0}, br_sb_depth[6] = {0, 0, 0, 0, 0, 0};
+    long long sb_children = 0, sb_partial = 0, sb_node_bound = 0, sb_node_pruned = 0, sb_trial_points = 0;
     SbAdaptiveStats sb;                             // select_branch_adaptive's counters
     long long cuts_restored = 0;                    // ... took back for a node's stored basis (cut_age_restore)
     double strong_seconds = 0.0;
@@ -460,6 +468,10 @@ public:
     // the root's cut rows that left its LP (aged out or slack at its end):
     // offered again where violated, as the tree's own aged rows are (HiGHS
     // keeps them in its cut pool); ids below 0, apart from the LP's
+    // pseudocosts across a restart (restart_pseudocosts): out in this
+    // model's columns, in from another model's (column j here is map[j])
+    Pseudocosts::State export_pseudocosts(long long cap) const { return pc_.export_state(cap); }
+    void init_pseudocosts(const Pseudocosts::State& S, const std::vector<int>& map) { pc_.import_state(S, map); }
     void seed_stash(std::vector<LpRow>&& rows) {
         long long id = -1 - (long long)stash_.size();
         for (LpRow& r : rows) stash_push(std::move(r), id--);
@@ -686,7 +698,7 @@ private:
     // orbitsValidInChildNode). inde_k18: HiGHS gets 3.3x fewer nodes from
     // its symmetry handling, ours ~nothing - our children were scored on
     // the single bound change alone.
-    bool sb_child_domain(int j, bool up, double cl, double cu, std::vector<std::tuple<int, double, double>>& extra) {
+    bool sb_child_domain(int j, bool up, double cl, double cu, std::vector<std::tuple<int, double, double>>& extra, bool& sym) {
         if (!prop_holds_node_) return true;
         const size_t lev = prop_.level();
         double lo = up ? cl : -INFINITY, hi = up ? INFINITY : cu;
@@ -726,11 +738,24 @@ private:
             if (!sym_fixed) analyze_failure();
         }
         prop_.undo(lev);
+        sym = sym_fixed;
         return ok;
     }
     const ChildDomain sb_child_domain_fn_ = [this](int j, bool up, double cl, double cu,
-                                                   std::vector<std::tuple<int, double, double>>& extra) {
-        return sb_child_domain(j, up, cl, cu, extra);
+                                                   std::vector<std::tuple<int, double, double>>& extra, bool& sym) {
+        return sb_child_domain(j, up, cl, cu, extra, sym);
+    };
+    // integral strong-branching child LP points better than the incumbent
+    // (HiGHS installs them): kept here, offered once the selector has put
+    // the node's LP back (try_solution fixes columns by reduced cost)
+    std::vector<std::vector<double>> sb_points_;
+    std::vector<double> sb_x_;
+    const TrialPoint sb_trial_fn_ = [this](const LpRelaxation& L) {
+        if (L.objective() >= inc_obj_ - 1e-9 || sb_points_.size() >= 4) return;
+        L.x(sb_x_);
+        for (int j : P_.int_idx)
+            if (std::fabs(sb_x_[j] - std::nearbyint(sb_x_[j])) > opt_.int_tol) return;
+        sb_points_.push_back(sb_x_);
     };
     bool symmetry_fixing(const Node& node, const std::vector<SegPtr>& chain) {
         Timer t_sym(*this, "symmetry_fixing");
@@ -1705,6 +1730,8 @@ private:
             const long long sb_used = stats_.strong_iterations;
             const long long node_its = total_iterations() - sb_used;
             bool sb_ok = sb_used <= opt_.strong_budget_start + opt_.strong_budget_ratio * node_its;
+            const bool budget_ok = sb_ok;
+            bool degen_block = false;
             // HiGHS: no strong branching at a dual degenerate node LP (its
             // children's values tie; Kramer arc-flow nodes spent 40 % of
             // their pivots there where HiGHS spends none)
@@ -1712,9 +1739,11 @@ private:
                 const double fac = lp().degeneracy();
                 ++stats_.degeneracy_checks;
                 if (pc_.hybrid()) pc_.set_degeneracy(fac);
-                if (sb_ok && opt_.sb_degeneracy > 0 && fac >= opt_.sb_degeneracy) sb_ok = false, ++stats_.degenerate_nodes;
+                if (sb_ok && opt_.sb_degeneracy > 0 && fac >= opt_.sb_degeneracy) sb_ok = false, degen_block = true, ++stats_.degenerate_nodes;
             }
             BranchDecision dec;
+            SbCallStats cs;
+            bool highs_budget_out = false;   // (sb_highs: the reliability slid to 0 on the budget)
             if (opt_.sb_highs || opt_.sb_adaptive) {
                 // HiGHS's reliability scheme (HighsSearch::branch): reliable
                 // at 8 observations a direction, every unreliable candidate
@@ -1725,7 +1754,7 @@ private:
                 const long long other = std::max(0LL, total_iterations() - sb_used - stats_.dive_iterations);
                 const long long sbmax = (100000 + other / 2) >> 2;
                 int minrel = opt_.sb_highs_reliability;
-                if (sb_used > sbmax) minrel = 0;
+                if (sb_used > sbmax) minrel = 0, highs_budget_out = true;
                 else if (sb_used > sbmax / 2) {
                     const double red = (double)(sb_used - sbmax / 2) / (double)std::max(1LL, sbmax - sbmax / 2);
                     minrel = std::min(minrel, (int)(minrel - red * (minrel - 1)));
@@ -1739,15 +1768,44 @@ private:
                 else
                     dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), minrel > 0 ? 1 << 30 : 0,
                                         opt_.node_cold_cap > 0 ? opt_.node_cold_cap : 0, deadline_, 1 << 30,
-                                        std::max(0LL, sbmax - sb_used), opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr);
+                                        std::max(0LL, sbmax - sb_used), opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr,
+                                        opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);
             } else {
                 Timer t(*this, "branching");
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
-                                    opt_.strong_iteration_limit, deadline_, 4, -1, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr);
+                                    opt_.strong_iteration_limit, deadline_, 4, -1, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr,
+                                    opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);
             }
             stats_.strong_iterations += lp().iterations() - it0;
             stats_.strong_seconds += lp().seconds() - t0;
             ++stats_.strong_branches;
+            {   // the branching mix
+                const int db = node.depth <= 0 ? 0 : node.depth < 4 ? 1 : node.depth < 8 ? 2 : node.depth < 16 ? 3 : node.depth < 32 ? 4 : 5;
+                ++stats_.br_decisions, ++stats_.br_depth[db];
+                stats_.sb_children += cs.trials, stats_.sb_partial += cs.partial;
+                if (cs.trials > 0 || (opt_.sb_adaptive && lp().iterations() > it0)) ++stats_.br_sb, ++stats_.br_sb_depth[db];
+                else if (cs.unreliable == 0 && !opt_.sb_adaptive) ++stats_.br_pc_reliable;
+                else if (degen_block) ++stats_.br_pc_degenerate;
+                else if (!budget_ok || highs_budget_out) ++stats_.br_pc_budget;
+                else ++stats_.br_pc_reliable;
+            }
+            // integral strong-branching child points, now the node's LP is back
+            if (!sb_points_.empty()) {
+                std::vector<std::vector<double>> pts;
+                pts.swap(sb_points_);
+                for (const auto& p : pts) stats_.sb_trial_points += try_solution(p, "sb_trial");
+            }
+            // every strong-branched candidate's two children bound the node
+            if (opt_.sb_learn && dec.node_bound > lp_obj && std::isfinite(dec.node_bound)) {
+                const double nb = round_bound(dec.node_bound);
+                ++stats_.sb_node_bound;
+                if (nb >= cutoff()) {
+                    ++stats_.sb_node_pruned, ++stats_.pruned_nodes;
+                    leaf(4, node.depth);
+                    continue;
+                }
+                obj = std::max(obj, nb);
+            }
             const int j = dec.var;
             const double v = dec.value;
             {

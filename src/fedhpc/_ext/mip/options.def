@@ -142,6 +142,17 @@ FEDMIP_OPTION(BOTH, double, dive_budget_ratio, 0.1)
 FEDMIP_OPTION(BOTH, long long, dive_budget_start, 5000)
 FEDMIP_OPTION(BOTH, int, reliability, 4)
 FEDMIP_OPTION(BOTH, int, strong_candidates, 6)
+// a strong-branching child stopped at its iteration limit gives a lower
+// bound on the gain, kept apart from the exact gains (Pseudocosts::
+// update_lower); false: counted as an exact gain
+FEDMIP_OPTION(BOTH, bool, sb_partial_lower, false)
+// strong branching's by-products: every tested candidate's two children
+// bound the node (max_k min(down_k, up_k); the node is pruned at the
+// cutoff), integral child LP points are offered as solutions
+FEDMIP_OPTION(BOTH, bool, sb_learn, false)
+// a restart carries the pseudocosts over (HiGHS's
+// HighsPseudocostInitialization: counts capped at the reliability)
+FEDMIP_OPTION(SOLVER, bool, restart_pseudocosts, false)
 FEDMIP_OPTION(BOTH, long long, strong_iteration_limit, 100)
 // strong branching's pivots stay within this share of the node LPs'
 // (plus a start-up allowance), as SCIP bounds them; past it, pseudocosts
