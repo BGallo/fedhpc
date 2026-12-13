@@ -397,8 +397,9 @@ FEDMIP_OPTION(SOLVER, int, root_cut_score_mode, 0)
 FEDMIP_OPTION(SOLVER, int, root_cut_age_limit, 10)
 // root cut rows that left the LP (aged, or slack at the root's end) go to
 // the tree's stash of aged rows, offered again where violated (HiGHS: they
-// stay in its cut pool; ours were dropped - 3 k of mc11's)
-FEDMIP_OPTION(SOLVER, bool, root_cuts_to_tree, false)
+// stay in its cut pool; ours were dropped - 3 k of mc11's). A/B rct240:
+// MIPLIB-240 52 -> 53 (neos-911970 16 s), sgm 39.79 -> 39.54; Kramer = (rctkr)
+FEDMIP_OPTION(SOLVER, bool, root_cuts_to_tree, true)
 // reduced-cost fixing between root cut rounds, LP re-solved (HiGHS)
 FEDMIP_OPTION(SOLVER, bool, root_cut_rc_fixing, true)
 // the cut loop's reduced-cost fixings count toward a restart (w2 neutral: off)
