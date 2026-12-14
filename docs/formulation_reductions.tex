@@ -9,8 +9,7 @@
 \usepackage{amsmath,amssymb,amsthm,mathtools}
 \usepackage{booktabs,array,longtable}
 \usepackage{enumitem}
-\usepackage{tikz}
-\usetikzlibrary{arrows.meta,positioning}
+\usepackage{xcolor}
 \usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
 \usepackage{thmtools}
 \usepackage[capitalise,noabbrev]{cleveref}
@@ -32,11 +31,11 @@
 \newcommand{\Rep}{\operatorname{Rep}}
 \newcommand{\Run}{\operatorname{run}}
 \newcommand{\Busy}{\operatorname{busy}}
+\newcommand{\Occ}{\operatorname{occ}}
 \newcommand{\Starts}{\operatorname{st}}
 \newcommand{\Ends}{\operatorname{en}}
 \newcommand{\Rc}{\operatorname{rc}}
 \newcommand{\Idle}{\operatorname{idle}}
-\newcommand{\Nxt}{\operatorname{nxt}}
 \newcommand{\Cut}{\operatorname{cut}}
 \newcommand{\Z}{\mathbb{Z}}
 \newcommand{\N}{\mathbb{N}}
@@ -48,29 +47,39 @@
 \newcommand{\preceqL}{\preceq_{\mathrm{L}}}
 \newcommand{\ind}[1]{\mathbf{1}[#1]}
 
-\title{The FED-HPC space-time formulation and its exact reductions:\\
-definitions, theorems and the state of the proofs}
+\title{The four exact reductions (R1, R2, R3, LX)\\ of the FED-HPC space-time formulation\\ in the multi-node model}
 \author{fedhpc project notes}
-\date{16 October 2026}
+\date{14 December 2026 (revision of the 16 October 2026 version)}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-We state the FED-HPC scheduling problem as a combinatorial optimisation
-problem, describe the space-time network formulation implemented in
+We state the FED-HPC scheduling problem, now with multi-node jobs (a job holds
+$q_j\ge1$ units of its type at once) and running jobs that hold several units,
+describe the space-time network formulation implemented in
 \code{SpaceTimeFormulation} (\code{src/fedhpc/formulations.py}) and prove that
-it represents exactly the feasible schedules. We then state and prove each of
-the six model reductions the code applies: the normal-pattern restriction
-(N1), the compressed arc-flow graph (N2), the collapse of unbounded types
-(R1), the Pareto filter on unbounded options (R2), the rejection deadlines for
-weighted-sum objectives (R3) and the deadlines for the lexicographic objective
-(LX). All proofs go through one notion, a \emph{covering} of the feasible set
-under a preorder adapted to the problem being solved, and one structural
-lemma, \emph{remove then left-shift}. The last section maps each statement to
-the Lean~4 development in \code{proofs/Proofs/CompressedFlow.lean} and lists
-what is machine-checked, what is proved only on paper here, what is only
-tested, and the remaining gaps.
+it represents exactly the feasible schedules. We then state and prove the four
+dominance reductions applied by \code{SpaceTimeFormulation.\_reduce}: the
+collapse of unbounded types (R1), the Pareto filter on unbounded options (R2),
+the rejection deadlines for weighted sums (R3) and the deadlines for the
+lexicographic objective (LX), together with the normal-pattern restriction of
+start times (N1) on which they are stacked. All proofs go through one notion, a
+\emph{covering} of the feasible set under a preorder adapted to the problem
+being solved, and one move, the \emph{relocation} of a job to an unbounded type.
+Every result is proved for arbitrary widths $q_j$.
+
+Compared with the October version, this revision (i)~generalises every
+statement to multi-node jobs and drops the compressed arc-flow graph (N2),
+which is \emph{not} exact in that model (\cref{sec:excluded}); (ii)~describes
+the floating-point margins now used by R3 and the integer bound rows now used by
+the lexicographic second phase, which close two of the former open points;
+(iii)~proves that R3 is exact under the Pareto box $f_1\le f_1^0$,
+$f_2\le f_2^T$ that \code{solve\_weighted\_sum} adds, although R3 is invalid
+under a general cost cap; (iv)~adds a section of counterexamples showing that
+each hypothesis of each rule is needed; (v)~proposes and proves a fifth rule (E1),
+valid for every problem including cost caps, prototyped but not implemented;
+and (vi)~reports a new randomised verification on multi-node instances.
 \end{abstract}
 
 \tableofcontents
@@ -79,13 +88,23 @@ tested, and the remaining gaps.
 \section{Scope and conventions}
 %======================================================================
 
-Everything below refers to the code as of the date above (uncommitted working
-tree on \code{main}, after the removal of the global budget). Code names are
-set in \code{typewriter}; Lean names in \lean{small typewriter}. Time is
-discrete: a \emph{slot} $u\in\{0,\dots,H-1\}$ is the interval $[u,u+1)$ and a
-\emph{time point} or \emph{node} $v\in\{0,\dots,H\}$ is an instant. For a
-finite set $A$, $|A|$ is its cardinality; $\ind{\cdot}$ is the indicator of a
-statement. $[a,b]_\Z := \{t\in\Z : a\le t\le b\}$.
+Everything below refers to \code{fedhpc} at commit \code{4ebe455}
+(\code{formulations.py} and \code{data.py} unmodified in the working tree).
+Code names are set in \code{typewriter}; Lean names in \lean{small typewriter}.
+Time is discrete: a \emph{slot} $u\in\{0,\dots,H-1\}$ is the interval
+$[u,u+1)$ and a \emph{time point} $v\in\{0,\dots,H\}$ is an instant.
+$\ind{\cdot}$ is the indicator of a statement and
+$[a,b]_\Z := \{t\in\Z : a\le t\le b\}$.
+
+\paragraph{The four reductions.} The flags \code{collapse\_unbounded} (R1),
+\code{pareto\_unbounded} (R2), \code{rejection\_deadlines} (R3) and
+\code{lex\_deadlines} (LX) are all on by default and are applied only when the
+data are nonnegative (\cref{ass:nonneg}). They are \emph{dominance} reductions:
+they delete start options $(j,m,t)$ and, for R1, the flow network of whole
+types. N1 (\code{normal\_patterns}) is off by default; it is a restriction of
+the time grid rather than a dominance rule, but the reductions are stated on
+top of it because the composition is where the subtle step lies
+(\cref{sec:main}).
 
 %======================================================================
 \section{The problem}\label{sec:problem}
@@ -96,87 +115,106 @@ statement. $[a,b]_\Z := \{t\in\Z : a\le t\le b\}$.
 An instance consists of
 \begin{itemize}[nosep]
   \item a finite set of \emph{jobs} $\J$; job $j$ has arrival $a_j\in\R$,
-    execution time $e_j>0$, I/O volume $\iota_j\ge 0$, resource demands
-    $(q^{\mathrm{cpu}}_j,q^{\mathrm{mem}}_j,q^{\mathrm{stor}}_j)$ and weight
-    $w_j\in\R$ (default $1$);
+    execution time $e_j>0$, per-instance resource demands
+    $(q^{\mathrm{cpu}}_j,q^{\mathrm{mem}}_j,q^{\mathrm{stor}}_j,q^{\mathrm{gpu}}_j)$,
+    a \emph{width} $q_j\in\Z_{\ge1}$ (\code{Job.nodes}: the number of
+    instances it holds simultaneously) and an \emph{integral} weight
+    $w_j\in\Z$ (default $1$; \code{Instance.build} rejects fractional weights);
   \item a finite set of \emph{instance types} $\M$; type $m$ has performance
-    $P_m>0$, I/O time $\tau^{\mathrm{IO}}_m$, deploy time $\pi_m\ge0$, prices
-    $\kappa^{\mathrm{IO}}_m,\kappa^{\mathrm{VM}}_m,\kappa^{\mathrm{S}}_m$,
-    resource sizes $(C^{\mathrm{cpu}}_m,C^{\mathrm{mem}}_m,C^{\mathrm{stor}}_m)$,
+    $P_m>0$, deploy time $\pi_m\ge0$, prices
+    $\kappa^{\mathrm{VM}}_m,\kappa^{\mathrm{S}}_m$, per-instance sizes
+    $(C^{\mathrm{cpu}}_m,C^{\mathrm{mem}}_m,C^{\mathrm{stor}}_m,C^{\mathrm{gpu}}_m)$,
     capacity $N_m\in\N\cup\{\infty\}$ (\code{capacity=None} means $\infty$)
-    and a fixed usage cost $U_m\in\R$ (\code{fixed\_cost});
-  \item a horizon $H\in\N$, $H\ge1$;
-  \item a list of \emph{running jobs}: job $\rho$ occupies one unit of a
-    finite-capacity type $m_\rho$ from time $0$ until its end
-    $e_\rho\ge1$.
+    and a fixed usage cost $U_m$ (\code{fixed\_cost});
+  \item for every pair $(j,m)$ a transfer time $\tau_{jm}\ge0$ and a transfer
+    cost $\kappa_{jm}\ge0$: $\tau_{jm}=\tau^{\mathrm{IO}}_m\iota_j$ and
+    $\kappa_{jm}=\kappa^{\mathrm{IO}}_m\iota_j$ in the classic model, or the
+    site-to-site link times and prices when \code{Instance.links} is non-empty
+    (site-aware model). Every result below uses only $p_{jm}$ and $c_{jm}$, so
+    it holds for both;
+  \item a cost resolution $\delta>0$ (\code{cost\_resolution}, default
+    $10^{-4}$) and a horizon $H\in\N$, $H\ge1$;
+  \item a list of \emph{running jobs}: running job $\rho$ holds $u_\rho\ge1$
+    units (\code{RunningJob.units}) of a type $m_\rho$ from time $0$ until its
+    end $e_\rho\ge1$.
 \end{itemize}
 
 \subsection{Derived parameters}
 
-\code{Instance.build} computes, for every job $j$ and type $m$:
+\code{Instance.build} computes, for every job $j$ and type $m$,
 \begin{align}
-F_j &= \{m\in\M : q^{\mathrm{cpu}}_j\le C^{\mathrm{cpu}}_m,\ q^{\mathrm{mem}}_j\le C^{\mathrm{mem}}_m,\ q^{\mathrm{stor}}_j\le C^{\mathrm{stor}}_m\}, \tag{eq.\,1}\\
-p^{\mathrm{bill}}_{jm} &= e_j/P_m + \tau^{\mathrm{IO}}_m\,\iota_j, \tag{eq.\,2}\\
-p_{jm} &:= p^{\mathrm{occ}}_{jm} = \max\bigl(1,\lceil p^{\mathrm{bill}}_{jm}+\pi_m\rceil\bigr)\in\Z_{\ge1}, \tag{eq.\,3}\\
-c_{jm} &= \kappa^{\mathrm{IO}}_m\iota_j + \kappa^{\mathrm{VM}}_m p^{\mathrm{bill}}_{jm} + \kappa^{\mathrm{S}}_m q^{\mathrm{stor}}_j p^{\mathrm{bill}}_{jm}, \tag{eq.\,4}\\
+F_j &= \{m\in\M : q^{r}_j\le C^{r}_m\ (r\in\{\mathrm{cpu},\mathrm{mem},\mathrm{stor},\mathrm{gpu}\}),\ q_j\le N_m\} \tag{eq.\,1}\\
+&\qquad\text{(intersected with the job's allowed sites in the site-aware model),}\notag\\
+p^{\mathrm{bill}}_{jm} &= e_j/P_m + \tau_{jm}, \tag{eq.\,2}\\
+p_{jm} &:= \max\bigl(1,\lceil p^{\mathrm{bill}}_{jm}+\pi_m\rceil\bigr)\in\Z_{\ge1}, \tag{eq.\,3}\\
+c_{jm} &= \delta\cdot\operatorname{round}\Bigl(\bigl(\kappa_{jm} + q_j(\kappa^{\mathrm{VM}}_m p^{\mathrm{bill}}_{jm} + \kappa^{\mathrm{S}}_m q^{\mathrm{stor}}_j p^{\mathrm{bill}}_{jm})\bigr)/\delta\Bigr), \tag{eq.\,4}\\
 r_j &:= \max(0,\lceil a_j\rceil),\qquad T_{jm} = [\,r_j,\ H-p_{jm}\,]_\Z. \tag{eq.\,5}
 \end{align}
-The release $r_j$ does not depend on $m$. \code{build} raises an error if some
-$F_j$ is empty or some $T_{jm}$ ($m\in F_j$) is empty, so we assume
-$F_j\ne\emptyset$ and $T_{jm}\neq\emptyset$ throughout.
+Fixed costs are rounded to the same grid in place, so every $c_{jm}$ and every
+$U_m$ is an integer multiple of $\delta$. The release $r_j$ does not depend on
+$m$. \code{build} raises an error if some $F_j$ is empty or some $T_{jm}$
+($m\in F_j$) is empty, so we assume $F_j\ne\emptyset$ and $T_{jm}\ne\emptyset$
+throughout.
 
-Running jobs are processed as follows. Running jobs on types with
-$N_m=\infty$ are discarded. Ends are clipped, $e_\rho\leftarrow\min(e_\rho,H)$,
-so $1\le e_\rho\le H$. For a finite-capacity type $m$ let $\mathcal{R}_m$ be
-its running jobs and $R_m := |\mathcal{R}_m|$; \code{build} raises if
-$R_m>N_m$. We set
+Running jobs on types with $N_m=\infty$ are discarded. Ends are clipped,
+$e_\rho\leftarrow\min(e_\rho,H)$. For a finite-capacity type $m$ let
+$\mathcal{R}_m$ be its running jobs and $R_m := \sum_{\rho\in\mathcal R_m}u_\rho$
+(\code{n\_running}); \code{build} raises if $R_m>N_m$. We set
 \[
-\Run_m(u) := |\{\rho\in\mathcal{R}_m : e_\rho>u\}|,\qquad
-\Rc_m(v) := |\{\rho\in\mathcal{R}_m : e_\rho=v\}|,
+\Run_m(u) := \sum_{\rho\in\mathcal{R}_m:\ e_\rho>u}u_\rho,\qquad
+\Rc_m(v) := \sum_{\rho\in\mathcal{R}_m:\ e_\rho=v}u_\rho,
 \]
-the number of running jobs occupying slot $u$ and the number completing at
-time $v$ (\code{occupied} and \code{rj\_arrivals}). For $N_m=\infty$,
+the units held by running jobs during slot $u$ and the units they release at
+time $v$ (\code{occupied}, \code{rj\_arrivals}). For $N_m=\infty$,
 $\mathcal R_m=\emptyset$.
 
 \subsection{Schedules, feasibility and objectives}
 
 \begin{definition}[Schedule]
 A \emph{schedule} is a pair $\sigma=(\mu,s)$ of maps with $\mu_j\in F_j$ and
-$s_j\in T_{\mu_j j}$ for every $j\in\J$ (we write $T_{j\mu_j}$). Its
-completion times are $C_j := s_j + p_{j\mu_j}$. For a type $m$, let
-$\J_m(\sigma) := \{j:\mu_j=m\}$ and define, for slots $u$ and times $v$,
+$s_j\in T_{j\mu_j}$ for every $j\in\J$. Its completion times are
+$C_j := s_j + p_{j\mu_j}$. For a type $m$ let $\J_m(\sigma) := \{j:\mu_j=m\}$
+and define, for slots $u$ and times $v$, the \emph{unit} counts
 \begin{align*}
-\Busy_m(u) &:= |\{j\in\J_m(\sigma) : s_j\le u< C_j\}|,\\
-\Starts_m(v) &:= |\{j\in\J_m(\sigma): s_j=v\}|,\qquad
-\Ends_m(v) := |\{j\in\J_m(\sigma): C_j=v\}|.
+\Busy_m(u) &:= \textstyle\sum_{j\in\J_m(\sigma):\ s_j\le u< C_j} q_j,\\
+\Starts_m(v) &:= \textstyle\sum_{j\in\J_m(\sigma):\ s_j=v} q_j,\qquad
+\Ends_m(v) := \textstyle\sum_{j\in\J_m(\sigma):\ C_j=v} q_j,
 \end{align*}
-$\sigma$ is \emph{capacity-feasible on $m$} if
-$\Run_m(u)+\Busy_m(u)\le N_m$ for all $u\in[0,H-1]_\Z$, and \emph{feasible}
-if it is capacity-feasible on every type. $\Sched$ denotes the (finite) set
-of feasible schedules.
+and the occupancy $\Occ_m(u):=\Run_m(u)+\Busy_m(u)$. $\sigma$ is
+\emph{capacity-feasible on $m$} if $\Occ_m(u)\le N_m$ for all
+$u\in[0,H-1]_\Z$, and \emph{feasible} if it is capacity-feasible on every type
+(\code{Instance.schedule\_violations}). $\Sched$ denotes the finite set of
+feasible schedules.
 \end{definition}
+
+With $q_j\equiv1$ and $u_\rho\equiv1$ every definition reduces to the
+single-node model of the October version.
 
 \begin{definition}[Objectives]
 \[
 f_1(\sigma) = \sum_{j\in\J} w_j\,(C_j-a_j),\qquad
 f_2(\sigma) = \sum_{j\in\J} c_{j\mu_j} + \sum_{m\in\mu(\J)} U_m .
 \]
-$f_1$ is weighted turnaround (eq.\,11, \code{f1\_of}); $f_2$ is monetary cost
-including the fixed cost of every type used (eq.\,13, \code{f2\_of}).
+$f_1$ is weighted turnaround (eq.\,11, \code{f1\_expr}); $f_2$ is monetary cost
+including the fixed cost of every type used (eq.\,13, \code{f2\_expr}).
 \end{definition}
 
+Since $w_j$ and $C_j$ are integers, $f_1(\sigma)+\sum_j w_ja_j\in\Z$, and
+$f_2(\sigma)\in\delta\Z$. Two schedules therefore differ in $f_1$ by an
+integer and in $f_2$ by a multiple of $\delta$; \code{bound\_constr} uses this
+to write every bound on $f_1$ or $f_2$ as a row with integer coefficients and
+an integer right-hand side.
+
 \begin{assumption}[Nonnegative data]\label{ass:nonneg}
-$w_j\ge0$, $c_{jm}\ge0$ and $U_m\ge0$ for all $j,m$. This is
-\code{nonnegative\_data(inst)}. Under it, $f_1$ is nondecreasing in every
-completion time and $f_2$ does not depend on start times at all.
+$w_j\ge0$, $c_{jm}\ge0$ and $U_m\ge0$ for all $j,m$
+(\code{nonnegative\_data}). Under it, $f_1$ is nondecreasing in every completion
+time and $f_2$ does not depend on start times.
 \end{assumption}
 
-Note that $C_j-a_j\ge s_j - a_j + 1\ge 1$ since $s_j\ge r_j\ge a_j$ and
-$p\ge1$: every turnaround is at least one slot.
+Note that $C_j-a_j\ge s_j-a_j+1\ge1$ since $s_j\ge r_j\ge a_j$ and $p\ge1$.
 
 \subsection{The problems solved}
 
-The code solves members of the following families over $\Sched$.
 \begin{itemize}[nosep]
   \item \textbf{Weighted sum} $\mathrm{W}(\alpha,\beta,\varepsilon)$:
     $\min\{\alpha f_1+\beta f_2 : \sigma\in\Sched,\ f_1(\sigma)\le\varepsilon\}$
@@ -185,13 +223,12 @@ The code solves members of the following families over $\Sched$.
     $(f_1,f_2)$ over $\{\sigma\in\Sched: f_1(\sigma)\le\varepsilon\}$.
   \item \textbf{Monotone} problems $\mathrm{M}(\Phi,K)$:
     $\min\{\Phi(f_1(\sigma),f_2(\sigma)) : \sigma\in\Sched,\ (f_1,f_2)(\sigma)\in K\}$
-    where $\Phi:\R^2\to\R$ is nondecreasing in each argument and
-    $K\subseteq\R^2$ is \emph{down-closed} ($y\in K$, $y'\le y$
-    componentwise $\Rightarrow y'\in K$). This includes $\min f_1$ s.t.
-    $f_2\le B$ (the $\varepsilon$-constraint method of
-    \code{solve\_epsilon\_cost}), box searches, and the computation of the
-    Pareto front $\mathrm{ND}(\Sched):=$ the set of nondominated points of
-    $\{(f_1,f_2)(\sigma):\sigma\in\Sched\}$.
+    with $\Phi:\R^2\to\R$ nondecreasing in each argument and $K\subseteq\R^2$
+    \emph{down-closed} ($y\in K$, $y'\le y$ componentwise $\Rightarrow
+    y'\in K$). This includes $\min f_1$ s.t. $f_2\le B$
+    (\code{solve\_epsilon\_cost}), $\min f_2$ s.t. $f_1\le B$, box searches,
+    and the Pareto front $\mathrm{ND}(\Sched)$, the set of nondominated points
+    of $\{(f_1,f_2)(\sigma):\sigma\in\Sched\}$.
 \end{itemize}
 
 \subsection{Coverings: the single tool behind every exactness proof}
@@ -205,9 +242,10 @@ $f'=(f_1,f_2)(\sigma')$, and fix $\alpha,\beta\ge0$.
 \sigma'\preceqL\sigma &:\iff f'_1< f_1\ \vee\ (f'_1=f_1\wedge f'_2\le f_2).
 \end{align*}
 \end{definition}
-All three relations are reflexive and transitive. Moreover
-$\sigma'\preceqP\sigma$ implies both $\sigma'\preceqW\sigma$ and
-$\sigma'\preceqL\sigma$, and each of the three implies $f'_1\le f_1$.
+All three relations are reflexive and transitive; $\sigma'\preceqP\sigma$
+implies $\sigma'\preceqW\sigma$ and $\sigma'\preceqL\sigma$; and each of the
+three implies $f'_1\le f_1$. The first conjunct of $\preceqW$ is what makes
+the weighted-sum reductions compatible with $f_1$ caps.
 
 \begin{definition}[Covering]
 Let $\preceq$ be a preorder on schedules. A set $\hat\Sched\subseteq\Sched$
@@ -222,9 +260,9 @@ Let $\hat\Sched\subseteq\Sched$.
     $\mathrm M(\Phi,K)$ has the same optimal value over $\hat\Sched$ as over
     $\Sched$ (both infeasible or both attained), and
     $\mathrm{ND}(\hat\Sched)=\mathrm{ND}(\Sched)$.
-  \item If $\hat\Sched$ is a $\preceqW$-covering, $\mathrm{W}(\alpha,\beta,\varepsilon)$
-    has the same optimal value over $\hat\Sched$ and over $\Sched$ for every
-    $\varepsilon$.
+  \item If $\hat\Sched$ is a $\preceqW$-covering,
+    $\mathrm{W}(\alpha,\beta,\varepsilon)$ has the same optimal value over
+    $\hat\Sched$ and over $\Sched$ for every $\varepsilon$.
   \item If $\hat\Sched$ is a $\preceqL$-covering, $\mathrm{L}(\varepsilon)$
     has the same lexicographic optimal value over $\hat\Sched$ and over
     $\Sched$ for every $\varepsilon$.
@@ -233,22 +271,20 @@ In every case an optimum of the problem over $\hat\Sched$ is an optimum over
 $\Sched$.
 \end{lemma}
 \begin{proof}
-$\Sched$ is finite, so every problem above that is feasible has an optimum.
-Since $\hat\Sched\subseteq\Sched$, the optimal value over $\hat\Sched$ is never
-better than over $\Sched$; it remains to find a point of $\hat\Sched$ that is
-at least as good as an optimum $\sigma^\star$ over $\Sched$, and feasible.
+$\Sched$ is finite, so every feasible problem above has an optimum. Since
+$\hat\Sched\subseteq\Sched$, the optimal value over $\hat\Sched$ is never
+better than over $\Sched$; it remains to find a feasible point of $\hat\Sched$
+at least as good as an optimum $\sigma^\star$ over $\Sched$.
 
 (a) Take $\hat\sigma\preceqP\sigma^\star$ in $\hat\Sched$. Then
 $f(\hat\sigma)\le f(\sigma^\star)\in K$, so $f(\hat\sigma)\in K$ by
-down-closedness, and $\Phi(f(\hat\sigma))\le\Phi(f(\sigma^\star))$ by
-monotonicity. For the fronts: let $y=f(\sigma)\in\mathrm{ND}(\Sched)$ and
-$\hat\sigma\preceqP\sigma$; then $f(\hat\sigma)\le y$ and nondominance forces
-$f(\hat\sigma)=y$, so $y\in f(\hat\Sched)$, where it is nondominated because
+down-closedness, and $\Phi(f(\hat\sigma))\le\Phi(f(\sigma^\star))$. For the
+fronts: let $y=f(\sigma)\in\mathrm{ND}(\Sched)$ and $\hat\sigma\preceqP\sigma$;
+then $f(\hat\sigma)\le y$ and nondominance forces $f(\hat\sigma)=y$, so
+$y\in f(\hat\Sched)$, where it is nondominated because
 $f(\hat\Sched)\subseteq f(\Sched)$. Conversely let $y\in\mathrm{ND}(\hat\Sched)$;
-if some $y'=f(\sigma')$, $\sigma'\in\Sched$, dominated $y$, then the
-$\hat\sigma'\preceqP\sigma'$ in $\hat\Sched$ would satisfy
-$f(\hat\sigma')\le y'$ and so dominate $y$ inside $f(\hat\Sched)$, a
-contradiction.
+if some $y'=f(\sigma')$ dominated $y$, the $\hat\sigma'\preceqP\sigma'$ in
+$\hat\Sched$ would dominate $y$ inside $f(\hat\Sched)$.
 
 (b) Take $\hat\sigma\preceqW\sigma^\star$: $f_1(\hat\sigma)\le f_1(\sigma^\star)\le\varepsilon$
 and the scalar objective is not larger.
@@ -260,10 +296,9 @@ and $\hat\sigma$ is lexicographically at most $\sigma^\star$.
 \begin{remark}
 Coverings compose: if $\Sched_2$ is a $\preceq$-covering of $\Sched_1$ and
 $\Sched_3\subseteq\Sched_2$ is a $\preceq$-covering of $\Sched_2$, then
-$\Sched_3$ is a $\preceq$-covering of $\Sched_1$ (transitivity). Every proof
-below builds $\hat\sigma$ from $\sigma$ by a finite chain of elementary
-modifications, each producing a feasible schedule that is $\preceq$ the
-previous one.
+$\Sched_3$ is a $\preceq$-covering of $\Sched_1$. Every proof below builds
+$\hat\sigma$ from $\sigma$ by a finite chain of elementary moves, each
+producing a feasible schedule that is $\preceq$ the previous one.
 \end{remark}
 
 %======================================================================
@@ -272,10 +307,7 @@ previous one.
 
 \subsection{Single-type bookkeeping}
 
-Fix a finite-capacity type $m$ and drop the index $m$. For any schedule the
-following identities hold; they are \lean{run\_succ}, \lean{busy\_succ},
-\lean{run\_zero}, \lean{busy\_zero}, \lean{ends\_zero}, \lean{run\_last},
-\lean{busy\_last}, \lean{starts\_last} in the Lean file.
+Fix a finite-capacity type $m$ and drop the index $m$.
 
 \begin{lemma}[Slot recurrences]\label{lem:recurrences}
 For $0\le u<H-1$:
@@ -288,17 +320,17 @@ $\Busy(0)=\Starts(0)$; and $\Run(H-1)=\Rc(H)$, $\Busy(H-1)=\Ends(H)$,
 $\Starts(H)=0$.
 \end{lemma}
 \begin{proof}
-A running job $\rho$ occupies slot $u$ iff $e_\rho>u$; it occupies $u$ but not
-$u+1$ iff $e_\rho=u+1$. A job $j$ occupies $u$ iff $s_j\le u<C_j$; it occupies
-$u+1$ but not $u$ iff $s_j=u+1$, and $u$ but not $u+1$ iff $C_j=u+1$. This
-gives \eqref{eq:run}--\eqref{eq:busy}. At $0$: $e_\rho\ge1$, $C_j\ge p_j\ge1$,
-and a job occupies slot $0$ iff it starts at $0$. At $H$: $e_\rho\le H$ and
-$C_j\le H$, so whatever occupies slot $H-1$ ends exactly at $H$; and
-$s_j\le H-p_j\le H-1$.
+A running job $\rho$ holds its $u_\rho$ units in slot $u$ iff $e_\rho>u$; in
+$u$ but not $u+1$ iff $e_\rho=u+1$. A job $j$ holds its $q_j$ units in $u$ iff
+$s_j\le u<C_j$; in $u+1$ but not $u$ iff $s_j=u+1$; in $u$ but not $u+1$ iff
+$C_j=u+1$. Summing the weights gives \eqref{eq:run}--\eqref{eq:busy}. At $0$:
+$e_\rho\ge1$, $C_j\ge1$, and a job holds slot $0$ iff it starts at $0$. At
+$H$: $e_\rho\le H$ and $C_j\le H$, so whatever holds slot $H-1$ ends exactly
+at $H$; and $s_j\le H-p_j\le H-1$.
 \end{proof}
 
-Define the idle count $\Idle(u) := N-\Run(u)-\Busy(u)\in\Z$. Capacity
-feasibility is $\Idle(u)\ge0$ for every slot. \Cref{lem:recurrences} gives
+Define $\Idle(u) := N-\Occ(u)\in\Z$. Capacity feasibility is
+$\Idle(u)\ge0$ for every slot, and \cref{lem:recurrences} gives
 \begin{equation}\label{eq:idle}
 \Idle(0)=N-R-\Starts(0),\qquad
 \Idle(u+1)=\Idle(u)+\Rc(u+1)+\Ends(u+1)-\Starts(u+1).
@@ -306,171 +338,141 @@ feasibility is $\Idle(u)\ge0$ for every slot. \Cref{lem:recurrences} gives
 
 \subsection{The model}
 
-Let $S_{jm}\subseteq T_{jm}$ be the set of allowed start times (in the plain
-model $S_{jm}=T_{jm}$) and $X := \{(j,m,t): m\in F_j,\ t\in S_{jm}\}$. Let
+Let $S_{jm}\subseteq T_{jm}$ be the set of allowed start times ($S=T$ in the
+plain model) and $X := \{(j,m,t): m\in F_j,\ t\in S_{jm}\}$. Let
 $\M^{\mathrm{flow}}\subseteq\M$ be the types that carry a flow network (all
 types in the plain model). For $N_m=\infty$ the code uses the finite value
-$\bar N_m := |\J|$ (and $R_m=0$); otherwise $\bar N_m := N_m$.
+$\bar N_m := \sum_{j\in\J}q_j$ (and $R_m=0$); otherwise $\bar N_m := N_m$.
 
 \paragraph{Variables.}
-$x_{jmt}\in\{0,1\}$ for $(j,m,t)\in X$ (job $j$ starts on $m$ at $t$, eq.\,21);
+$x_{jmt}\in\{0,1\}$ for $(j,m,t)\in X$ (job $j$ starts on $m$ at $t$);
 $y_{mt}\ge0$ for $m\in\M^{\mathrm{flow}}$, $t\in[0,H-1]_\Z$ (idle units of
-$m$ during slot $t$, eq.\,22), integer unless \code{continuous\_idle};
+$m$ during slot $t$), integer unless \code{continuous\_idle};
 $z_m\in\{0,1\}$ for each $m$ with $U_m>0$.
 
 \paragraph{Constraints.}
 \begin{align}
 &\textstyle\sum_{m\in F_j}\sum_{t\in S_{jm}} x_{jmt} = 1 && j\in\J \tag{A}\label{eq:assign}\\
-&y_{m,v-1} + \textstyle\sum_{j:(j,m,v-p_{jm})\in X} x_{j,m,v-p_{jm}} + \Rc_m(v) && m\in\M^{\mathrm{flow}}, \notag\\
-&\qquad = y_{m,v} + \textstyle\sum_{j:(j,m,v)\in X} x_{jmv} && v\in[0,H]_\Z \tag{F}\label{eq:flow}\\
+&y_{m,v-1} + \textstyle\sum_{j:(j,m,v-p_{jm})\in X} q_j\,x_{j,m,v-p_{jm}} + \Rc_m(v) && m\in\M^{\mathrm{flow}}, \notag\\
+&\qquad = y_{m,v} + \textstyle\sum_{j:(j,m,v)\in X} q_j\,x_{jmv} && v\in[0,H]_\Z \tag{F}\label{eq:flow}\\
 &\textstyle\sum_{t\in S_{jm}} x_{jmt}\le z_m && U_m>0,\ m\in F_j \tag{Z}\label{eq:fixed}
 \end{align}
-with the boundary constants $y_{m,-1}:=\bar N_m-R_m$ and $y_{m,H}:=\bar N_m$
-(eq.\,14). The code writes $\max(0,\bar N_m-R_m)$, which equals
-$\bar N_m-R_m$ because $R_m\le N_m$ is enforced.
+with the boundary constants $y_{m,-1}:=\bar N_m-R_m$ and $y_{m,H}:=\bar N_m$.
+A job arc carries $q_j$ units of flow (\code{flow\_sum}; with all widths $1$ the
+row is built exactly as in the single-node code, which matters for
+reproducing Gurobi's tie-breaking).
 
 \paragraph{Objectives.}
 $f_1(x)=\sum_{(j,m,t)\in X} w_j(t+p_{jm}-a_j)\,x_{jmt}$ and
-$f_2(x,z)=\sum_{(j,m,t)\in X} c_{jm}x_{jmt}+\sum_{m:U_m>0}U_m z_m$
-(\code{Formulation.f1\_expr}, \code{f2\_expr}). Only the \emph{iteration} over
-$X$ is model-specific, so both stay correct when $X$ is a subset.
+$f_2(x,z)=\sum_{(j,m,t)\in X} c_{jm}x_{jmt}+\sum_{m:U_m>0}U_m z_m$. Both
+iterate over $X$, so they stay correct when $X$ is a subset of the full
+option set.
 
 \begin{definition}[Represented schedules]
 For a model $\mathcal{M}$ of this shape, $\Rep(\mathcal M)$ is the set of
 schedules $\sigma$ whose incidence vector $x^\sigma$ ($x^\sigma_{jmt}=1$ iff
-$\mu_j=m$, $s_j=t$) lies in $X$ and extends to a feasible solution
+$\mu_j=m$, $s_j=t$) is supported in $X$ and extends to a feasible solution
 $(x^\sigma,y,z)$ of $\mathcal M$.
 \end{definition}
-
-Constraint \eqref{eq:assign} says exactly that a binary $x$ is the incidence
-vector of a map $j\mapsto(\mu_j,s_j)$ with $s_j\in S_{j\mu_j}$, so integer
-solutions of $\mathcal M$ and elements of $\Rep(\mathcal M)$ correspond
-one-to-one up to the choice of $y,z$.
 
 \subsection{Correctness of the plain model}
 
 \begin{theorem}[Flow conservation $\Leftrightarrow$ capacity]\label{thm:grid}
-Fix a type $m$ with a flow network and a schedule $\sigma$ (with
-$s_j\in S_{j\mu_j}$). The equations \eqref{eq:flow} for $m$ in the unknowns
-$y_{m,0},\dots,y_{m,H-1}$ have exactly one solution, $y_{m,u}=\Idle_m(u)$.
-Hence $x^\sigma$ extends to $y_m\ge0$ satisfying \eqref{eq:flow} iff
-$\sigma$ is capacity-feasible on $m$ (with $\bar N_m$ in place of $N_m$), and
-then $y_m$ is integral.
+Fix a type $m$ with a flow network and a schedule $\sigma$ with
+$s_j\in S_{j\mu_j}$. The equations \eqref{eq:flow} for $m$ in the unknowns
+$y_{m,0},\dots,y_{m,H-1}$ have exactly one solution, $y_{m,u}=\Idle_m(u)$
+(with $\bar N_m$ in place of $N_m$). Hence $x^\sigma$ extends to $y_m\ge0$
+iff $\sigma$ is capacity-feasible on $m$, and then $y_m$ is integral.
 \end{theorem}
 \begin{proof}
-For $x=x^\sigma$ the sums in \eqref{eq:flow} are $\Ends_m(v)$ and
-$\Starts_m(v)$. The row $v=0$ reads $\bar N-R+0+\Rc(0)=y_0+\Starts(0)$, so
-$y_0=\Idle(0)$ by \eqref{eq:idle} (recall $\Rc(0)=0$). For $1\le v\le H-1$ the
-row determines $y_v=y_{v-1}+\Ends(v)+\Rc(v)-\Starts(v)$, which equals
-$\Idle(v)$ by induction and \eqref{eq:idle}. The last row $v=H$ reads
-$y_{H-1}+\Ends(H)+\Rc(H)=\bar N+\Starts(H)$; with $y_{H-1}=\Idle(H-1)$ and
+For $x=x^\sigma$ the weighted sums in \eqref{eq:flow} are $\Ends_m(v)$ and
+$\Starts_m(v)$. The row $v=0$ reads $\bar N-R+\Rc(0)=y_0+\Starts(0)$, so
+$y_0=\Idle(0)$ by \eqref{eq:idle}. For $1\le v\le H-1$ the row determines
+$y_v=y_{v-1}+\Ends(v)+\Rc(v)-\Starts(v)$, which is $\Idle(v)$ by induction.
+The row $v=H$ reads $y_{H-1}+\Ends(H)+\Rc(H)=\bar N+\Starts(H)$; with
 \cref{lem:recurrences} its left side is
-$\bar N-\Run(H-1)-\Busy(H-1)+\Ends(H)+\Rc(H)=\bar N$, and $\Starts(H)=0$, so
-it holds automatically. Nonnegativity of $y$ is therefore exactly
-$\Idle(u)\ge0$ for all $u$.
+$\bar N-\Run(H-1)-\Busy(H-1)+\Ends(H)+\Rc(H)=\bar N$ and $\Starts(H)=0$.
+Nonnegativity of $y$ is therefore exactly $\Idle(u)\ge0$.
 \end{proof}
 
 \begin{corollary}[\code{continuous\_idle}]
-Relaxing $y$ to continuous variables does not change the set of integer-$x$
-solutions: $y$ is forced to the integer vector $\Idle$.
+Relaxing $y$ to continuous variables does not change the integer-$x$
+solutions: $y$ is forced to the integer vector $\Idle$ (all widths and units
+are integers).
 \end{corollary}
 
 \begin{lemma}[Unlimited types in the plain model]\label{lem:barN}
 If $N_m=\infty$, every schedule is capacity-feasible on $m$ for
-$\bar N_m=|\J|$.
+$\bar N_m=\sum_j q_j$.
 \end{lemma}
 \begin{proof}
-$R_m=0$ and $\Busy_m(u)\le|\J|$.
+$R_m=0$ and $\Busy_m(u)\le\sum_jq_j$.
 \end{proof}
 
 \begin{lemma}[Fixed costs]\label{lem:fixed}
-Assume $U\ge0$. For $\sigma\in\Rep$, the feasible $z$ in \eqref{eq:fixed} are
+Assume $U\ge0$. For $\sigma\in\Rep$ the feasible $z$ in \eqref{eq:fixed} are
 exactly those with $z_m\ge\ind{m\in\mu(\J)}$, and the least of them gives
-$f_2(x^\sigma,z)=f_2(\sigma)$. Consequently, for every problem whose
-objective and constraints are nondecreasing in $f_2$, optimising over
-$(x,y,z)$ gives the same value as optimising over $\Rep$ with the true $f_2$.
+$f_2(x^\sigma,z)=f_2(\sigma)$. Consequently, for every problem nondecreasing
+in $f_2$ (objective and constraints), optimising over $(x,y,z)$ gives the same
+value as optimising over $\Rep$ with the true $f_2$.
 \end{lemma}
 \begin{proof}
 For binary $x^\sigma$, $\sum_t x^\sigma_{jmt}=\ind{\mu_j=m}$, so
-\eqref{eq:fixed} says $z_m\ge\ind{\mu_j=m}$ for every $j$, i.e.
-$z_m\ge\ind{m\in\mu(\J)}$. With $U_m\ge0$, the model's $f_2$ is minimised at
-the least such $z$, where it equals $f_2(\sigma)$; any larger $z$ gives a
-point weakly dominated in $f_2$ with the same $f_1$.
+\eqref{eq:fixed} says $z_m\ge\ind{m\in\mu(\J)}$. With $U_m\ge0$ the model's
+$f_2$ is minimised at the least such $z$; a larger $z$ gives a point with the
+same $f_1$ and a larger $f_2$.
 \end{proof}
 
-\begin{remark}
-The aggregated row \eqref{eq:fixed} (one row per pair $(j,m)$) is LP-tighter
-than the disaggregated $x_{jmt}\le z_m$ and has the same integer solutions.
-With $U_m<0$, \cref{lem:fixed} fails (setting $z_m=1$ for an unused type
-lowers the model's $f_2$); the reductions are disabled then anyway, but even
-the plain model needs $U\ge0$ to compute $f_2$ correctly.
-\end{remark}
-
-\begin{corollary}
-With $S=T$, all types carrying a flow network and \cref{ass:nonneg}, $\Rep$ of
-the plain model is exactly $\Sched$.
+\begin{corollary}\label{cor:plain}
+With $S=T$, all types carrying a flow network and \cref{ass:nonneg},
+$\Rep$ of the plain model is exactly $\Sched$.
 \end{corollary}
-\begin{proof}
-\Cref{thm:grid,lem:barN,lem:fixed}.
-\end{proof}
 
 \subsection{Two option flags that are not reductions}
 
-\paragraph{The occupancy formulation.} \code{OccupancyFormulation} uses
-$w_{mt} = \sum_j\sum_{\tau\in T_{jm},\,t-p_{jm}<\tau\le t} x_{jm\tau}$ (which is
-$\Busy_m(t)$) and $w_{mt}\le\max(0,\bar N_m-\Run_m(t))$. It represents
-exactly $\Sched$ by definition of capacity feasibility. No reduction is
-applied to it.
+\paragraph{The occupancy formulation.} \code{OccupancyFormulation} bounds the
+weighted occupancy directly; it represents $\Sched$ by definition and no
+reduction is applied to it.
 
-\paragraph{\code{cover\_ge}.} Rows \eqref{eq:assign} become
-$\sum x\ge 1$ (as in Kramer et al.'s arc-flow model).
-
+\paragraph{\code{cover\_ge}.} Rows \eqref{eq:assign} become $\sum x\ge 1$.
 \begin{proposition}\label{prop:coverge}
 Under \cref{ass:nonneg}, the \code{cover\_ge} model has the same optimal value
 as the model with equalities for every problem of \cref{sec:problem}. An
-optimal solution may still start a job twice when the duplicated copy
-contributes zero to the objective, e.g. $w_j=0$ on a type with $c_{jm}=0$,
-or $\alpha=0$ in $\mathrm W$ on such a type.
+optimal solution may still start a job twice when the duplicate contributes
+zero to the objective, i.e.\ when $\alpha w_j=0$ and $\beta c_{jm}=0$.
 \end{proposition}
 \begin{proof}[Proof sketch]
-Deleting surplus copies lowers occupancy pointwise and changes the objective
-by $-\alpha w_j(C-a_j)-\beta c_{jm}\le0$ per copy. In the grid model the
-result is feasible (\cref{thm:grid}); in the compressed model one needs
-\cref{thm:remove} below. The deleted copy's contribution is zero iff
-$\alpha w_j(C-a_j)=0$ and $\beta c_{jm}=0$; since $C-a_j\ge1$, this happens
-iff ($\alpha w_j=0$) and ($\beta c_{jm}=0$).
+Deleting a surplus copy lowers the occupancy pointwise (keeping the grid
+model feasible by \cref{thm:grid}) and changes the objective by
+$-\alpha w_j(C-a_j)-\beta c_{jm}\le0$, which is zero iff both terms vanish,
+since $C-a_j\ge1$.
 \end{proof}
-The class docstring claims no optimum duplicates a job ``since each $x$
-carries a strictly positive $f_1$ term''; this holds only when $w_j>0$ and
-the $f_1$ coefficient $\alpha>0$.
 
 %======================================================================
-\section{Left shifts and normal patterns (one type)}\label{sec:leftshift}
+\section{Left shifts and N1 (multi-node)}\label{sec:N1}
 %======================================================================
 
 Fix a finite-capacity type with capacity $N$, running jobs as above, and a set
 $J$ of jobs placed on it with starts $s_j\in[r_j,H-p_j]_\Z$.
 
-\begin{definition}[Left-shifted]
-$(J,s)$ is \emph{left-shifted} if for every $j\in J$ with $s_j>r_j$ the slot
-$s_j-1$ is full: $\Run(s_j-1)+\Busy(s_j-1)=N$. (Lean: \lean{LeftShifted}.)
+\begin{definition}[Left-shifted]\label{def:ls}
+$(J,s)$ is \emph{left-shifted} if for every $j\in J$ with $s_j>r_j$, job $j$
+does not fit one slot earlier: $\Occ(s_j-1)+q_j>N$.
 \end{definition}
+For $q_j=1$ this says that slot $s_j-1$ is full, the definition
+\lean{LeftShifted} of the Lean development.
 
-\begin{theorem}[Existence of a left shift; \lean{exists\_leftShift}]\label{thm:ls}
+\begin{theorem}[Existence of a left shift]\label{thm:ls}
 If $(J,s)$ is capacity-feasible, there is $s'$ with $(J,s')$ capacity-feasible
 and left-shifted, and $r_j\le s'_j\le s_j$ for all $j\in J$.
 \end{theorem}
 \begin{proof}
 Induction on $\Sigma(s):=\sum_{j\in J}s_j\in\N$. If $(J,s)$ is left-shifted,
-take $s'=s$. Otherwise pick $j$ with $s_j>r_j$ and slot $s_j-1$ not full,
-i.e. $\Run(s_j-1)+\Busy(s_j-1)<N$ (it is $\le N$ by feasibility, and the slot
-exists because $s_j-1<H$). Let $\tilde s$ equal $s$ except
-$\tilde s_j=s_j-1$. Then $\tilde s_j\ge r_j$ and $\tilde s_j+p_j<H+1$; the
-occupancy changes only in slot $s_j-1$, where it rises by one (and stays
-$\le N$ because the slot was not full), and in slot $s_j+p_j-1$, where it
-drops by one. Hence $(J,\tilde s)$ is feasible and $\Sigma(\tilde s)<\Sigma(s)$;
-apply the induction hypothesis to $\tilde s$, and chain the inequalities
-$s'_k\le\tilde s_k\le s_k$.
+take $s'=s$. Otherwise pick $j$ with $s_j>r_j$ and $\Occ(s_j-1)+q_j\le N$. Let
+$\tilde s$ equal $s$ except $\tilde s_j=s_j-1\ge r_j$. The occupancy changes
+only in slot $s_j-1$, where it rises by $q_j$ and stays $\le N$, and in slot
+$s_j+p_j-1$, where it drops by $q_j$. Hence $(J,\tilde s)$ is feasible and
+$\Sigma(\tilde s)<\Sigma(s)$; apply the induction hypothesis to $\tilde s$.
 \end{proof}
 
 \begin{definition}[Pattern set]\label{def:pattern}
@@ -480,25 +482,26 @@ A set $P\subseteq\N$ is a \emph{pattern set} for the type if
   \item $e_\rho\in P$ for every running job on the type;
   \item $q\in P$, $q\ge r_j$, $q+p_j\le H$ $\Rightarrow$ $q+p_j\in P$, for every such $j$.
 \end{enumerate}
-The \emph{normal patterns} $P^\star$ are the least pattern set (Kramer et al.
-2020, Algorithm~1).
 \end{definition}
+Widths do not enter the definition: the pattern set of a multi-node instance
+is the one of the same instance with all widths set to one.
 
-\begin{theorem}[Left-shifted starts are patterns; \lean{leftShifted\_mem\_pattern}]\label{thm:pattern}
+\begin{theorem}[Left-shifted starts are patterns]\label{thm:pattern}
 If $(J,s)$ is feasible and left-shifted, then $s_j\in P$ for every pattern set
 $P$ and every $j\in J$.
 \end{theorem}
 \begin{proof}
-Strong induction on the start time $t$: we show $s_j=t\Rightarrow t\in P$.
-If $s_j=r_j$, use (P1). Otherwise $s_j>r_j$ and slot $s_j-1$ is full. Let
-$v=s_j$; then $v\le H-1$ and slot $v$ is a slot. By \cref{lem:recurrences},
+Strong induction on $t$: we show $s_j=t\Rightarrow t\in P$. If $s_j=r_j$, use
+(P1). Otherwise let $v=s_j>r_j$. Left-shiftedness gives
+$\Occ(v-1)\ge N-q_j+1$; $j$ starts at $v$, so $\Starts(v)\ge q_j$; and
+feasibility gives $\Occ(v)\le N$. By \cref{lem:recurrences},
 \[
-N\ge\Run(v)+\Busy(v)=\underbrace{\Run(v-1)+\Busy(v-1)}_{=N}-\Rc(v)-\Ends(v)+\Starts(v),
+\Rc(v)+\Ends(v)=\Occ(v-1)-\Occ(v)+\Starts(v)\ \ge\ (N-q_j+1)-N+q_j=1 .
 \]
-so $\Rc(v)+\Ends(v)\ge\Starts(v)\ge1$. If $\Rc(v)\ge1$, some running job ends
-at $v$ and $v\in P$ by (P2). Otherwise some $k\in J$ has $s_k+p_k=v$; then
-$s_k<v$, so $s_k\in P$ by induction, $s_k\ge r_k$ and $s_k+p_k\le H$, hence
-$v\in P$ by (P3).
+So some unit is released at $v$. If $\Rc(v)\ge1$, a running job ends at $v$
+and $v\in P$ by (P2). Otherwise some $k\in J$ has $s_k+p_k=v$; then $s_k<v$,
+so $s_k\in P$ by induction, $s_k\ge r_k$ and $s_k+p_k\le H$, hence $v\in P$ by
+(P3).
 \end{proof}
 
 \begin{lemma}[The computed pattern set]\label{lem:computedP}
@@ -506,213 +509,44 @@ The mask computed by \code{normal\_pattern\_starts} and by
 \code{\_ext/graph.cpp} is a pattern set.
 \end{lemma}
 \begin{proof}
-Seeds are the releases $r_j=\min T_{jm}$ and the running ends, giving (P1),
-(P2). The sweep visits $q=0,1,\dots,H$ in increasing order and, if $q$ is
-marked, marks $q+p$ for every distinct processing time $p$ such that
-$q\ge a_{\min}(p)$ and $q+p\le H$, where $a_{\min}(p)$ is the smallest release
-among jobs with processing time $p$ on this type. Every mark is placed at an
-index larger than $q$, so when $q$ is visited its mark is final. For (P3),
-take $q\in P$, a job $j$ with $q\ge r_j$, $q+p_j\le H$: since
-$a_{\min}(p_j)\le r_j\le q$, the sweep marks $q+p_j$.
+Seeds are the releases $r_j=\min T_{jm}$ and the running ends (P1, P2). The
+sweep visits $q=0,\dots,H$ in increasing order and, if $q$ is marked, marks
+$q+p$ for every distinct processing time $p$ such that $q\ge a_{\min}(p)$ and
+$q+p\le H$, where $a_{\min}(p)$ is the smallest release among jobs with
+processing time $p$ on this type. Every mark lies beyond $q$, so the mark of $q$
+is final when $q$ is visited. For (P3) take $q\in P$ and $j$ with $q\ge r_j$,
+$q+p_j\le H$: since $a_{\min}(p_j)\le r_j\le q$, the sweep marks $q+p_j$.
 \end{proof}
-The computed set is in general a strict superset of $P^\star$; the theorems
-above only need \emph{some} pattern set, so the superset is safe.
 
-%======================================================================
-\section{N1: normal-pattern starts}\label{sec:N1}
-%======================================================================
-
-\paragraph{Rule.} With \code{normal\_patterns=True}, $S_{jm}:=T_{jm}\cap P_m$
+\paragraph{Rule N1.} With \code{normal\_patterns=True}, $S_{jm}:=T_{jm}\cap P_m$
 for every $j,m$, where $P_m$ is the computed pattern set; the grid $y$ and all
 rows \eqref{eq:flow} are kept.
 
 \begin{theorem}\label{thm:N1}
-Assume $w\ge0$. $\Rep$ of the N1 model is a $\preceqP$-covering of $\Sched$.
+Assume $w\ge0$. $\Rep$ of the N1 model is a $\preceqP$-covering of $\Sched$,
+for arbitrary widths $q_j$ and units $u_\rho$.
 \end{theorem}
 \begin{proof}
 $\Rep\subseteq\Sched$ by \cref{thm:grid}. Given $\sigma\in\Sched$, apply
-\cref{thm:ls} on every type with a flow network separately (capacity
-constraints of different types do not interact) to obtain $\sigma'$ with the
-same $\mu$, left-shifted on each type and $r_j\le s'_j\le s_j$. By
+\cref{thm:ls} on every type separately (capacity constraints of different
+types do not interact) to obtain $\sigma'$ with the same $\mu$,
+left-shifted and with $r_j\le s'_j\le s_j$. By
 \cref{thm:pattern,lem:computedP}, $s'_j\in P_{\mu_j}$; also
-$s'_j+p\le s_j+p\le H$, so $s'_j\in S_{j\mu_j}$. $f_2$ is unchanged (same
-$\mu$) and $f_1$ does not increase ($w\ge0$). By \cref{thm:grid},
-$\sigma'\in\Rep$.
+$s'_j+p\le s_j+p\le H$, so $s'_j\in S_{j\mu_j}$. $f_2$ is unchanged and $f_1$
+does not increase. By \cref{thm:grid}, $\sigma'\in\Rep$.
 \end{proof}
 
 %======================================================================
-\section{N2: the compressed arc-flow graph}\label{sec:N2}
-%======================================================================
-
-\subsection{Definition}
-
-For a type $m$ with a flow network, \code{compressed\_flow=True} builds
-(\code{\_normal\_pattern\_graph\_data}, \code{\_ext/graph.cpp}):
-\begin{itemize}[nosep]
-  \item \emph{events} $E := \{0,H\}\cup\{r_j : m\in F_j\}\cup\{e_\rho:\rho\in\mathcal R_m\}$;
-  \item \emph{nodes} $V := P_m\cup\{0,H\}$ (every pattern time, so $E\subseteq V$);
-  \item for every node $q<H$ one \emph{loss arc} $(q,\Nxt(q))$ with
-    $\Nxt(q):=\min\{e\in E: e>q\}$ and a continuous flow
-    $\ell_q\in[0,\bar N]$ (\code{y[m,q,r]});
-  \item job arcs $(t,t+p_{jm})$ for $t\in S_{jm}=T_{jm}\cap P_m$; both
-    endpoints are nodes, since $t+p_{jm}\in P_m$ by (P3).
-\end{itemize}
-The flow row at node $v\in V$ (\lean{Conserve}) is
-\begin{equation}\label{eq:cflow}
-\underbrace{\ind{v=0}(\bar N-R)+\ind{v>0}\!\!\sum_{q:\Nxt(q)=v}\!\!\ell_q}_{\text{idle in}}
-+\Ends(v)+\Rc(v)
-=\underbrace{\ind{v=H}\bar N+\ind{v<H}\ell_v}_{\text{idle out}}+\Starts(v).
-\end{equation}
-The grid model is the special case $E=V=[0,H]_\Z$, where $\Nxt(q)=q+1$ and
-$\ell_q=y_q$.
-
-For a slot $u$ define the idle flow \emph{spanning} it,
-$\Lambda(u):=\sum_{q\in V,\ q\le u<\Nxt(q)}\ell_q$ (\lean{arcIdle}).
-
-\begin{lemma}[Arc bookkeeping]\label{lem:arcs}
-\begin{enumerate}[label=(\alph*),nosep]
-  \item $\Lambda(0)=\ell_0$.
-  \item For $u+1<H$: $\Lambda(u+1)=\Lambda(u)-\sum_{q:\Nxt(q)=u+1}\ell_q+\ind{u+1\in V}\,\ell_{u+1}$.
-  \item If $v\notin E$, no arc ends at $v$: $\sum_{q:\Nxt(q)=v}\ell_q=0$.
-  \item If $v\in E$, $v>0$: $\sum_{q:\Nxt(q)=v}\ell_q=\Lambda(v-1)$.
-\end{enumerate}
-\end{lemma}
-\begin{proof}
-(a) Only $q=0$ satisfies $q\le0$. (b) An arc spans $u+1$ but not $u$ iff
-$q=u+1$; spans $u$ but not $u+1$ iff $\Nxt(q)=u+1$ (then $q\le u$ because
-$q<\Nxt(q)$). (c) $\Nxt(q)\in E$. (d) If $q\le v-1<\Nxt(q)$ then $q<v\in E$, so
-$\Nxt(q)\le v$ by minimality, hence $\Nxt(q)=v$; conversely $\Nxt(q)=v$
-implies $q<v$, i.e.\ $q\le v-1<\Nxt(q)$.
-\end{proof}
-
-\subsection{Soundness}
-
-\begin{theorem}[Soundness; \lean{invariant}, \lean{sound}, \lean{soundR}]\label{thm:sound}
-Let $(J,s)$ have all job arcs on nodes and let $\ell\ge0$ (real) satisfy
-\eqref{eq:cflow} at every node. Then for every slot $u$,
-$\Lambda(u)+\Run(u)+\Busy(u)=\bar N$; in particular $(J,s)$ is
-capacity-feasible.
-\end{theorem}
-\begin{proof}
-Induction on $u$. For $u=0$: the row at $v=0$ reads
-$\bar N-R+0+\Rc(0)=\ell_0+\Starts(0)$, and $\Run(0)=R$, $\Rc(0)=0$,
-$\Busy(0)=\Starts(0)$ (\cref{lem:recurrences}), so
-$\ell_0+\Run(0)+\Busy(0)=\bar N$; use \cref{lem:arcs}(a).
-Step $u\to u+1<H$, $v:=u+1$. If $v\in V$, the row at $v$ (with $0<v<H$) gives
-$\ell_v-\sum_{\Nxt(q)=v}\ell_q=\Ends(v)+\Rc(v)-\Starts(v)$, so by
-\cref{lem:arcs}(b) $\Lambda(v)=\Lambda(u)+\Ends(v)+\Rc(v)-\Starts(v)$, while
-$\Run+\Busy$ changes by $-\Rc(v)-\Ends(v)+\Starts(v)$
-(\cref{lem:recurrences}); the sum is preserved. If $v\notin V$, then
-$v\notin E$, so no arc ends at $v$ (\cref{lem:arcs}(c)), no arc starts at
-$v$, no job starts or ends at $v$ (arcs lie on nodes) and no running job ends
-at $v$ ($e_\rho\in E$); all terms are unchanged. Finally $\Lambda(u)\ge0$
-gives $\Run(u)+\Busy(u)\le\bar N$.
-\end{proof}
-
-\subsection{Completeness for left-shifted schedules}
-
-\begin{lemma}[Idle never decreases at non-events; \lean{idle\_mono}]\label{lem:idlemono}
-If $(J,s)$ is feasible and left-shifted and $0<v<H$, $v\notin E$, then
-$\Idle(v-1)\le\Idle(v)$.
-\end{lemma}
-\begin{proof}
-$\Rc(v)=0$ because $v\notin E$. By \eqref{eq:idle},
-$\Idle(v)-\Idle(v-1)=\Ends(v)-\Starts(v)$. If $\Starts(v)=0$ we are done.
-Otherwise some $j\in J$ starts at $v$; $v\ne r_j$ since $v\notin E$, so
-$s_j>r_j$ and slot $v-1$ is full: $\Idle(v-1)=0\le\Idle(v)$.
-\end{proof}
-
-\begin{theorem}[Completeness; \lean{complete}]\label{thm:complete}
-Let $(J,s)$ be feasible and left-shifted with all job arcs on nodes. Define,
-for nodes $q<H$,
-\[
-\ell_q:=\begin{cases}\Idle(q)&q\in E,\\ \Idle(q)-\Idle(q-1)&q\notin E.\end{cases}
-\]
-Then $0\le\ell_q\le\bar N$, $\Lambda(u)=\Idle(u)$ for every slot $u$, and
-$\ell$ satisfies \eqref{eq:cflow} at every node.
-\end{theorem}
-\begin{proof}
-$q\notin E$ implies $q>0$ (as $0\in E$), so $\ell_q$ is defined, and
-$\ell_q\ge0$ by \cref{lem:idlemono} or feasibility. $\ell_q\le\Idle(q)\le\bar N$.
-
-\emph{$\Lambda=\Idle$} (\lean{arcIdle\_lossOf}), by induction on $u$:
-$\Lambda(0)=\ell_0=\Idle(0)$ as $0\in E$. For $v=u+1<H$: if $v\in E$, then by
-\cref{lem:arcs}(b,d) $\Lambda(v)=\Lambda(u)-\Lambda(u)+\ell_v=\Idle(v)$. If
-$v\in V\setminus E$: $\Lambda(v)=\Lambda(u)+\ell_v=\Idle(u)+\Idle(v)-\Idle(u)$.
-If $v\notin V$: nothing starts, ends or is released at $v$, so
-$\Lambda(v)=\Lambda(u)=\Idle(u)=\Idle(v)$ by \eqref{eq:idle}.
-
-\emph{Rows.} $v=0$: $\bar N-R+\Rc(0)=\Idle(0)+\Starts(0)$ is \eqref{eq:idle}.
-$v=H$: $H\in E$, so idle-in is $\Lambda(H-1)=\Idle(H-1)
-=\bar N-\Rc(H)-\Ends(H)$ by \cref{lem:recurrences}, and the row reads
-$\bar N=\bar N+\Starts(H)$ with $\Starts(H)=0$. $0<v<H$, $v\in E$: idle-in is
-$\Lambda(v-1)=\Idle(v-1)$ and idle-out $\ell_v=\Idle(v)$; the row is
-\eqref{eq:idle}. $0<v<H$, $v\notin E$: idle-in is $0$ (\cref{lem:arcs}(c)),
-$\Rc(v)=0$, and the row $\Ends(v)=\Idle(v)-\Idle(v-1)+\Starts(v)$ is
-\eqref{eq:idle}.
-\end{proof}
-
-\subsection{Removal needs a left shift}
-
-\begin{example}[Removal alone is unsound for the compressed graph]\label{ex:removal}
-Capacity $N=1$, $H=10$, no running jobs, jobs $A$ ($p=3$) and $B$ ($p=2$),
-both released at $0$. Then $E=\{0,10\}$, $P^\star=\{0,2,3,\dots,10\}$, every
-loss arc goes to node $10$. The schedule $A@0$, $B@3$ has the flow
-$\ell_0=\ell_3=0$, $\ell_5=1$ (all others $0$). Remove $A$ (e.g.\ move it to
-the cloud): row $0$ forces $\ell_0=1$, which leaves along $0\to10$; row $3$
-then reads $0=\ell_3+1$, so $\ell_3=-1$: $B@3$ is no longer representable,
-although it is capacity-feasible. Shifting $B$ to $0$ restores a flow.
-\end{example}
-
-\begin{center}
-\begin{tikzpicture}[x=1.05cm,y=1cm,>={Stealth[length=2mm]}]
-  \foreach \t in {0,...,10} {\draw[gray!60] (\t,0) -- (\t,-0.12) node[below,font=\scriptsize,text=black]{\t};}
-  \draw[gray!60] (0,0) -- (10,0);
-  \foreach \t in {0,2,3,4,5,6,7,8,9,10} {\fill (\t,0) circle (1.6pt);}
-  \draw[->,thick,blue!60!black] (0,0.08) .. controls (1.5,0.9) .. (3,0.08) node[midway,above,font=\scriptsize]{$A$};
-  \draw[->,thick,teal!60!black] (3,0.08) .. controls (4,0.7) .. (5,0.08) node[midway,above,font=\scriptsize]{$B$};
-  \draw[->,dashed,red!70!black] (0,-0.45) .. controls (5,-1.5) .. (10,-0.45);
-  \node[font=\scriptsize,red!70!black] at (5,-1.4) {loss arc $0\to\Nxt(0)=10$};
-\end{tikzpicture}
-\end{center}
-
-\begin{theorem}[Represent; remove then left-shift; \lean{represent}, \lean{remove\_then\_leftShift}]\label{thm:remove}
-Let $P$ be a pattern set with $P\cap[0,H]\subseteq V$.
-\begin{enumerate}[label=(\alph*),nosep]
-  \item Every capacity-feasible $(J,s)$ admits $s'$ with $r_j\le s'_j\le s_j$,
-    $s'_j\in P$, all arcs on nodes, and a compressed flow.
-  \item If $(J,s)$ has a compressed flow and $J'\subseteq J$, then
-    $(J',s|_{J'})$ need not have one (\cref{ex:removal}), but there is $s'$ on
-    $J'$ with $r_j\le s'_j\le s_j$, $s'_j\in P$, and a compressed flow.
-\end{enumerate}
-\end{theorem}
-\begin{proof}
-(a) \Cref{thm:ls} gives a left-shifted $s'$ with $r_j\le s'_j\le s_j$;
-\cref{thm:pattern} gives $s'_j\in P$, and (P3) gives $s'_j+p_j\in P$; both lie
-in $[0,H]$, hence in $V$; \cref{thm:complete} gives the flow. (b) By
-\cref{thm:sound} $(J,s)$ is capacity-feasible; removing jobs lowers occupancy
-pointwise, so $(J',s)$ is capacity-feasible; apply (a).
-\end{proof}
-
-\begin{theorem}\label{thm:N2}
-Assume $w\ge0$. $\Rep$ of the N2 model is a $\preceqP$-covering of $\Sched$.
-\end{theorem}
-\begin{proof}
-Soundness: \cref{thm:sound} on each type. Covering: given $\sigma\in\Sched$,
-apply \cref{thm:remove}(a) per type; $\mu$ is unchanged and starts only move
-earlier.
-\end{proof}
-
-%======================================================================
-\section{Unbounded types, R1 and R2}\label{sec:R1R2}
+\section{Unbounded types and the relocation move}\label{sec:unbounded}
 %======================================================================
 
 From here on \cref{ass:nonneg} holds; otherwise the code builds the model
-with N1/N2 only (if enabled).
+without R1--LX.
 
 \begin{definition}[Unbounded type; \code{unbounded\_types}]
-Let $n_m:=|\{j:m\in F_j\}|$. Type $m$ is \emph{unbounded}, $m\in\U$, if
-$N_m=\infty$ or $N_m-R_m\ge n_m$. Write $\Mcap:=\M\setminus\U$.
+Let $n_m:=\sum_{j:\,m\in F_j}q_j$, the units that all jobs able to run on $m$
+hold together. Type $m$ is \emph{unbounded}, $m\in\U$, if $N_m=\infty$ or
+$N_m-R_m\ge n_m$. Write $\Mcap:=\M\setminus\U$.
 \end{definition}
 
 \begin{lemma}\label{lem:unbounded}
@@ -720,35 +554,50 @@ If $m\in\U$, every assignment of jobs to $m$ at any starts in $T$ is
 capacity-feasible on $m$.
 \end{lemma}
 \begin{proof}
-$\Run_m(u)+\Busy_m(u)\le R_m+n_m\le N_m$ (or \cref{lem:barN}).
+$\Run_m(u)\le R_m$ (running jobs only release units) and
+$\Busy_m(u)\le n_m$, so $\Occ_m(u)\le R_m+n_m\le N_m$; for $N_m=\infty$ use
+\cref{lem:barN}.
 \end{proof}
+
+The threshold must count units, not jobs: with $N_m=3$ and two jobs of widths
+$2$ and $1$ the type is unbounded, with widths $2$ and $2$ it is not
+(\code{test\_unbounded\_types\_count\_units}).
 
 \begin{lemma}[Relocation]\label{lem:relocate}
 Let $\sigma\in\Sched$, $j\in\J$, $k\in\U\cap F_j$, and let $\sigma'$ equal
 $\sigma$ except $(\mu'_j,s'_j)=(k,r_j)$. Then $\sigma'\in\Sched$,
-$f_1(\sigma')-f_1(\sigma)=w_j\,(r_j+p_{jk}-C_j)$ and
 \[
+f_1(\sigma')-f_1(\sigma)=w_j\,(r_j+p_{jk}-C_j),\qquad
 f_2(\sigma')-f_2(\sigma)\le c_{jk}-c_{j\mu_j}+U_k .
 \]
-If $U_k=0$, the bound is $c_{jk}-c_{j\mu_j}$.
 \end{lemma}
 \begin{proof}
-$r_j\in T_{jk}$ (nonempty, starts at $r_j$). Feasibility on $k$:
-\cref{lem:unbounded}. On $\mu_j$ occupancy drops pointwise; other types are
-untouched. For $f_2$: $\mu'(\J)\subseteq\mu(\J)\cup\{k\}$, so
-$\sum_{\mu'(\J)}U-\sum_{\mu(\J)}U\le U_k\ind{k\notin\mu(\J)}\le U_k$ using
-$U\ge0$.
+$r_j\in T_{jk}$, since $T_{jk}$ is a nonempty interval starting at $r_j$.
+Feasibility on $k$: \cref{lem:unbounded}. On $\mu_j$ the occupancy drops by
+$q_j$ on the slots $j$ held and is unchanged elsewhere; other types are
+untouched. For $f_2$: $\mu'(\J)\subseteq\mu(\J)\cup\{k\}$, so the fixed costs
+grow by at most $U_k\ind{k\notin\mu(\J)}\le U_k$, and the fixed cost of
+$\mu_j$, if it is no longer used, can only drop out ($U\ge0$).
 \end{proof}
 
-For $k\in\U\cap F_j$ with $S_{jk}\ne\emptyset$ put
-$C_{jk}:=\min S_{jk}+p_{jk}$, the earliest completion on $k$. In all
-configurations $\min S_{jk}=r_j$ (the release is in $T_{jk}$ and is a
-pattern seed), so $C_{jk}=r_j+p_{jk}$.
+The relocation is the only move the reductions use besides the left shift.
+Its proof needs no property of the source type: removing a job of any width
+from a type cannot break that type's capacity. This is why R1--LX survive the
+passage to multi-node jobs unchanged, while a rule whose proof needs to
+\emph{rebuild} a flow after the removal (as N2 does) may not
+(\cref{sec:excluded}).
 
-\subsection{R1: collapse unbounded types}
+For $k\in\U\cap F_j$ with $S_{jk}\ne\emptyset$ put $C_{jk}:=\min S_{jk}+p_{jk}$,
+the earliest completion on $k$. In every configuration $\min S_{jk}=r_j$ (the
+release lies in $T_{jk}$ and is a pattern seed), so $C_{jk}=r_j+p_{jk}$, and
+every start on $k$ completes at $C_{jk}$ or later.
 
-\paragraph{Rule.} For $k\in\U$: $S_{jk}:=\{r_j\}$, and $k$ gets no flow
-network (no $y$, no rows \eqref{eq:flow}).
+%======================================================================
+\section{R1: collapse unbounded types}\label{sec:R1}
+%======================================================================
+
+\paragraph{Rule.} For $k\in\U$: $S_{jk}:=\{r_j\}$, and $k$ gets no flow network
+(no $y$, no rows \eqref{eq:flow}).
 
 \begin{lemma}\label{lem:R1}
 Every $\sigma\in\Sched$ has $\sigma'\preceqP\sigma$ in which every job on an
@@ -756,35 +605,46 @@ unbounded type starts at its release, and every such $\sigma'$ satisfies all
 model constraints involving unbounded types.
 \end{lemma}
 \begin{proof}
-Set $s'_j:=r_j$ whenever $\mu_j\in\U$: feasible by \cref{lem:unbounded},
-$f_2$ unchanged, $f_1$ not larger ($w\ge0$). No row of the model mentions an
+Set $s'_j:=r_j$ whenever $\mu_j\in\U$: feasible by \cref{lem:unbounded}, $f_2$
+unchanged, $f_1$ not larger ($w\ge0$). No row of the model mentions an
 unbounded type except \eqref{eq:assign} and \eqref{eq:fixed}.
 \end{proof}
 
-\subsection{R2: Pareto filter on unbounded options}
+\paragraph{Effect.} R1 removes, for each job, all but one start on each
+unbounded type, and the $H$ variables and $H+1$ rows of each unbounded type.
+On cloud-heavy instances this is most of the model: with $|\U|$ cloud types,
+$n$ jobs and horizon $H$ the plain model has about $n|\U|H$ binaries on cloud
+types, R1 leaves $n|\U|$.
 
-\paragraph{Rule.} For job $j$, let $K^0_j:=\{k\in\U\cap F_j:S_{jk}\ne\emptyset\}$.
-Scan $K^0_j$ in increasing order of the key $(C_{jk},c_{jk},\ind{U_k>0},k)$
+%======================================================================
+\section{R2: Pareto filter on unbounded options}\label{sec:R2}
+%======================================================================
+
+\paragraph{Rule.} For job $j$ let $K^0_j:=\{k\in\U\cap F_j:S_{jk}\ne\emptyset\}$.
+Scan $K^0_j$ in increasing order of the key $(C_{jk},c_{jk},\ind{U_k>0},k)$,
 keeping $b:=\min\{c_{jd}: d\text{ kept},\ U_d=0\}$ ($b=\infty$ initially);
-keep $k$ iff $c_{jk}<b$. The kept set is $K^2_j$; unbounded options outside
-$K^2_j$ are removed.
+keep $k$ iff $c_{jk}<b$. The kept set is $K^2_j$; the other unbounded options
+of $j$ are removed.
 
 \begin{lemma}\label{lem:R2}
 For every $k\in K^0_j\setminus K^2_j$ there is $d\in K^2_j$ with $U_d=0$,
-$C_{jd}\le C_{jk}$, $c_{jd}\le c_{jk}$. Relocating $j$ from $k$ to $(d,r_j)$
-gives $\sigma'\preceqP\sigma$. The first element of the scan is always kept,
-so $\min_{k\in K^2_j}C_{jk}=\min_{k\in K^0_j}C_{jk}$.
+$C_{jd}\le C_{jk}$ and $c_{jd}\le c_{jk}$, and relocating a job placed on $k$ to
+$(d,r_j)$ gives $\sigma'\preceqP\sigma$. The first element of the scan is
+always kept, so $\min_{k\in K^2_j}C_{jk}=\min_{k\in K^0_j}C_{jk}$.
 \end{lemma}
 \begin{proof}
-When $k$ is rejected, $c_{jk}\ge b=c_{jd}$ for a kept $d$ with $U_d=0$ that
-was scanned earlier, so $C_{jd}\le C_{jk}$. By \cref{lem:relocate},
-$f_1$ changes by $w_j(C_{jd}-C_j)\le w_j(C_{jd}-C_{jk})\le0$ (any start on $k$
-completes at $\ge C_{jk}$) and $f_2$ by at most $c_{jd}-c_{jk}\le0$.
+When $k$ is rejected, $c_{jk}\ge b=c_{jd}$ for a kept $d$ with $U_d=0$ that was
+scanned earlier, so $C_{jd}\le C_{jk}$. The dominator is kept, so no chain is
+needed. By \cref{lem:relocate}, $f_1$ changes by
+$w_j(C_{jd}-C_j)\le w_j(C_{jd}-C_{jk})\le0$ and $f_2$ by at most
+$c_{jd}-c_{jk}+U_d\le0$.
 \end{proof}
 
-R2 never uses an option with a fixed cost as a dominator, because its
-marginal cost depends on whether the type is used by other jobs. Such options
-are kept unless an option with $U=0$ dominates them.
+R2 compares only data of job $j$ ($c_{jk}$ already contains the factor $q_j$),
+so it is independent of the objective and valid for every problem.
+Options with a fixed cost are never used as dominators
+(\cref{ex:R2fixed}); they are kept unless a zero-fixed-cost option dominates
+them.
 
 %======================================================================
 \section{R3: rejection deadlines for weighted sums}\label{sec:R3}
@@ -797,53 +657,73 @@ $\mathrm W(\alpha,\beta,\varepsilon)$.
 \[
 \varphi_j(m,t):=\alpha w_j\,(t+p_{jm}-a_j)+\beta c_{jm},
 \]
-the job's own contribution to $\alpha f_1+\beta f_2$ without fixed costs. It
-is nondecreasing in $t$ because $\alpha w_j\ge0$. For $k\in K^2_j$ let
-\[
-\rho_{jk}:=\varphi_j(k,r_j)+\beta U_k ,
-\]
-an upper bound on what placing $j$ on $(k,r_j)$ adds to the scalar objective.
+the job's own contribution to $\alpha f_1+\beta f_2$ without fixed costs,
+nondecreasing in $t$. For $k\in K^2_j$ let
+$\rho_{jk}:=\varphi_j(k,r_j)+\beta U_k$, an upper bound on what placing $j$
+on $(k,r_j)$ adds to the scalar objective.
+
+\paragraph{Floating-point margins.} The code compares computed doubles. Write
+$\tilde\varphi,\tilde\rho$ for the computed values and
+$\epsilon(s):=10^{-9}\max(1,|s|)$ (\code{\_score\_margin}). A dominance test
+fires only when the dominating side is better by more than $\epsilon$.
 
 \paragraph{Rule, unbounded part.} Scan $K^2_j$ in increasing order of
-$(\rho_{jk},C_{jk},k)$; keep $k$ iff no already-kept $d$ satisfies
-$C_{jd}\le C_{jk}$ and $\rho_{jd}\le\varphi_j(k,r_j)$. The kept set is
-$K^3_j$.
+$(\tilde\rho_{jk},C_{jk},k)$; keep $k$ iff no already-kept $d$ satisfies
+$C_{jd}\le C_{jk}$ and $\tilde\rho_{jd}\le\tilde\varphi_j(k,r_j)-\epsilon(\tilde\varphi_j(k,r_j))$.
+The kept set is $K^3_j$.
 
 \paragraph{Rule, capacitated part.} For $m\in\Mcap\cap F_j$ with
-$\ell o:=\min S_{jm}$, and $k\in K^3_j$, let
-\[
-\tau_{jmk}:=\min\{t\in\Z: t\ge \ell o,\ \varphi_j(m,t)\ge\rho_{jk}\}\ (\infty\text{ if empty}),\qquad
-\theta_{jmk}:=\max(C_{jk}-p_{jm},\ \tau_{jmk}),
-\]
-$\Cut_{jm}:=\min_{k\in K^3_j}\theta_{jmk}$, and $S^{3}_{jm}:=\{t\in S_{jm}: t<\Cut_{jm}\}$
+$\ell o:=\min S_{jm}$ and $k\in K^3_j$ let
+\begin{align*}
+\tau_{jmk}&:=\min\{t\in\Z: t\ge \ell o,\ \tilde\varphi_j(m,t)\ge\tilde\rho_{jk}+\epsilon(\tilde\rho_{jk})\}\quad(\infty\text{ if empty}),\\
+\theta_{jmk}&:=\max(C_{jk}-p_{jm},\ \tau_{jmk}),
+\end{align*}
+$\Cut_{jm}:=\min_{k\in K^3_j}\theta_{jmk}$ and
+$S^{3}_{jm}:=\{t\in S_{jm}: t<\Cut_{jm}\}$
 (\code{\_first\_start\_reaching}, \code{\_truncate}).
+\code{\_first\_start\_reaching} starts from the closed-form root and corrects
+it by unit steps while evaluating the same floating-point expression, so the
+returned $\tau$ is exactly the least integer passing the computed test.
 
 \begin{lemma}[Shape of the deadline]\label{lem:R3shape}
 For $t\in S_{jm}$: $t\notin S^3_{jm}$ iff there is $k\in K^3_j$ with
-$t+p_{jm}\ge C_{jk}$ and $\varphi_j(m,t)\ge\rho_{jk}$.
+$t+p_{jm}\ge C_{jk}$ and $\tilde\varphi_j(m,t)\ge\tilde\rho_{jk}+\epsilon(\tilde\rho_{jk})$.
 \end{lemma}
 \begin{proof}
-For fixed $k$ and $t\ge \ell o$, $t+p_{jm}\ge C_{jk}\iff t\ge C_{jk}-p_{jm}$,
-and, since $\varphi_j(m,\cdot)$ is nondecreasing on integers,
-$\varphi_j(m,t)\ge\rho_{jk}\iff t\ge\tau_{jmk}$. So both hold iff
-$t\ge\theta_{jmk}$, and some $k$ works iff $t\ge\min_k\theta_{jmk}=\Cut_{jm}$.
+For fixed $k$, $t+p_{jm}\ge C_{jk}\iff t\ge C_{jk}-p_{jm}$ and, since the
+computed score is nondecreasing on integers ($\alpha w_j\ge0$),
+the score test holds iff $t\ge\tau_{jmk}$. Both hold iff $t\ge\theta_{jmk}$,
+and some $k$ works iff $t\ge\Cut_{jm}$.
 \end{proof}
 
+\begin{assumption}[Rounding]\label{ass:round}
+Each computed score differs from its exact value by less than half its margin:
+$|\tilde\varphi-\varphi|<\tfrac12\epsilon$ and $|\tilde\rho-\rho|<\tfrac12\epsilon$,
+with the margins evaluated as in the code.
+\end{assumption}
+A score is a sum of at most four products of doubles; its relative rounding
+error is a few units of $2^{-53}\approx1.1\cdot10^{-16}$, seven orders of
+magnitude below the relative margin $10^{-9}$. \Cref{ass:round} can fail only
+through catastrophic cancellation in $\alpha w_j(p-a_j)$ when $a_j$ is huge
+compared with the score, which does not occur with arrivals measured from the
+window start.
+
 \begin{lemma}[R3 moves]\label{lem:R3move}
-Let $\sigma\in\Sched$ and $j$ be placed on an option that R3 removes:
-either $(k',r_j)$ with $k'\in K^2_j\setminus K^3_j$, or $(m,t)$ with
-$m\in\Mcap$, $t\notin S^3_{jm}$. Then there is $d\in K^3_j$ such that
-relocating $j$ to $(d,r_j)$ yields $\sigma'\in\Sched$ with
+Assume \cref{ass:round}. Let $\sigma\in\Sched$ and $j$ be placed on an option
+that R3 removes: either $(k',r_j)$ with $k'\in K^2_j\setminus K^3_j$, or
+$(m,t)$ with $m\in\Mcap$, $t\notin S^3_{jm}$. Then there is $d\in K^3_j$ such
+that relocating $j$ to $(d,r_j)$ yields $\sigma'\in\Sched$ with
 $\sigma'\preceqW\sigma$.
 \end{lemma}
 \begin{proof}
 In the first case the scan rejected $k'$ because of a kept $d$ with
-$C_{jd}\le C_{jk'}$ and $\rho_{jd}\le\varphi_j(k',r_j)$ (rejection compares
-only against kept elements, so no chain is needed). In the second case
-\cref{lem:R3shape} supplies $d$ with $C_{jd}\le t+p_{jm}$ and
-$\rho_{jd}\le\varphi_j(m,t)$. In both cases write $(m_0,t_0)$ for the old
-option, so $C_{jd}\le C_j$ and $\rho_{jd}\le\varphi_j(m_0,t_0)$. By
-\cref{lem:relocate}, $f_1(\sigma')-f_1(\sigma)=w_j(C_{jd}-C_j)\le0$ and
+$C_{jd}\le C_{jk'}$ and $\tilde\rho_{jd}\le\tilde\varphi_j(k',r_j)-\epsilon$;
+in the second, \cref{lem:R3shape} gives $d$ with $C_{jd}\le t+p_{jm}$ and
+$\tilde\varphi_j(m,t)\ge\tilde\rho_{jd}+\epsilon$. Under \cref{ass:round} both
+imply the exact inequality $\rho_{jd}\le\varphi_j(m_0,t_0)$, where $(m_0,t_0)$
+is the old option; and $C_{jd}\le C_j$ (for $k'$, every start on $k'$ completes
+at $C_{jk'}$ or later). By \cref{lem:relocate},
+$f_1(\sigma')-f_1(\sigma)=w_j(C_{jd}-C_j)\le0$ and
 \[
 \alpha\Delta f_1+\beta\Delta f_2\le \alpha w_j(C_{jd}-C_j)+\beta(c_{jd}-c_{jm_0}+U_d)
 =\rho_{jd}-\varphi_j(m_0,t_0)\le0 .\qedhere
@@ -852,20 +732,65 @@ option, so $C_{jd}\le C_j$ and $\rho_{jd}\le\varphi_j(m_0,t_0)$. By
 
 \begin{remark}
 \begin{enumerate}[nosep]
-\item The fixed cost of the \emph{source} is never credited, and the fixed
-  cost of the \emph{target} is always charged in full: the bound is
-  conservative in both directions, which is what makes the per-job rule
-  valid regardless of what the other jobs do.
+\item The margins make every test conservative: an exact tie keeps both options.
+  This closes open point G1 of the October version (R3 was exact only up to
+  rounding).
+\item The fixed cost of the \emph{source} is never credited and that of the
+  \emph{target} is always charged in full. This is what makes the per-job
+  rule valid whatever the other jobs do.
 \item With $\alpha=0$ or $w_j=0$, $\varphi_j(m,\cdot)$ is constant and
-  $\tau_{jmk}\in\{\ell o,\infty\}$; the rule still demands $C_{jd}\le C_j$ so
-  that f1 caps remain valid.
-\item R3 is \emph{not} valid under an upper bound on $f_2$. One job, an
-  on-prem option completing at $10$ with $c=0$, a cloud option completing at
-  $2$ with $c=1$, $(\alpha,\beta)=(1,1)$, $a_j=0$: the on-prem option has
-  score $10\ge\rho=3$ and is removed, so adding $f_2\le\tfrac12$ makes the
-  reduced model infeasible while the full one is not.
+  $\tau_{jmk}\in\{\ell o,\infty\}$; the rule still demands $C_{jd}\le C_j$,
+  which keeps $f_1$ caps valid (\cref{ex:R3noC}).
+\item R3 is not valid under a general upper bound on $f_2$ (\cref{ex:R3cap}),
+  but it is valid under the particular one that \code{solve\_weighted\_sum}
+  adds (\cref{prop:box}).
 \end{enumerate}
 \end{remark}
+
+\subsection{R3 inside the Pareto box}
+
+\code{solve\_weighted\_sum} builds its model with the hint $(w_1,w_2)$ and adds
+both $f_1\le f_1^0$ and $f_2\le f_2^T$, where $f_1^T$ is the minimum of $f_1$,
+$f_2^T$ the minimum cost among $f_1$-optimal schedules, $f_2^0$ the minimum of
+$f_2$ and $f_1^0$ the minimum turnaround among $f_2$-optimal schedules. (The
+objective is scaled and shifted by constants, which does not affect the
+argument.)
+
+\begin{proposition}[R3 is exact in the Pareto box]\label{prop:box}
+Let $\alpha\ge0$, $\beta>0$, let
+$B:=\{\sigma\in\Sched: f_1(\sigma)\le f_1^0,\ f_2(\sigma)\le f_2^T\}$, and let
+$\hat\Sched$ be a $\preceqW$-covering of $\Sched$. Then
+$\min_{B}(\alpha f_1+\beta f_2)=\min_{B\cap\hat\Sched}(\alpha f_1+\beta f_2)$.
+\end{proposition}
+\begin{proof}
+Every Pareto point $y\in\mathrm{ND}(\Sched)$ lies in the box: $y_2>f_2^T$ would
+require $y_1<f_1^T$, and $y_1>f_1^0$ would require $y_2<f_2^0$; both are
+impossible.
+
+Let $g:=\alpha f_1+\beta f_2$ and let $\sigma^\star$ minimise $g$ over $\Sched$
+and, among the minimisers, minimise $f_1$. Then $\sigma^\star$ is Pareto
+optimal: a $\sigma'$ dominating it has $g(\sigma')\le g(\sigma^\star)$, so it
+is a minimiser, so $f_1(\sigma')=f_1(\sigma^\star)$ and then
+$f_2(\sigma')<f_2(\sigma^\star)$, which gives $g(\sigma')<g(\sigma^\star)$
+because $\beta>0$. Hence $\sigma^\star\in B$ and $\min_Bg=\min_\Sched g$.
+
+Take $\hat\sigma\in\hat\Sched$ with $\hat\sigma\preceqW\sigma^\star$. Then
+$g(\hat\sigma)\le g(\sigma^\star)$, so $\hat\sigma$ is a minimiser with
+$f_1(\hat\sigma)\le f_1(\sigma^\star)$, hence $f_1(\hat\sigma)=f_1(\sigma^\star)$
+by the choice of $\sigma^\star$, and equal $g$ with $\beta>0$ gives
+$f_2(\hat\sigma)=f_2(\sigma^\star)$. So $\hat\sigma\in B\cap\hat\Sched$
+attains $\min_Bg$.
+\end{proof}
+
+\code{solve\_weighted\_sum} uses this path only for $\lambda\in[0,1)$, where
+$\beta=w_2>0$: $\lambda=1$ is delegated to \code{solve\_f1} (hint
+\code{LEX\_F1}), and the degenerate case $f_1^0=f_1^T$ is solved without a
+hint. With $\beta=0$ the proposition can fail in principle: a
+$\preceqW$-covering may keep only an $f_1$-optimal schedule more expensive than
+$f_2^T$. The
+argument uses only that the box contains the whole Pareto front, so any
+upper bound on $f_2$ that is at least $f_2^T$ (or any $f_2$-cap implied by
+Pareto optimality) is compatible with R3.
 
 %======================================================================
 \section{LX: deadlines for the lexicographic objective}\label{sec:LX}
@@ -877,240 +802,380 @@ Hint: \code{objective=LEX\_F1}; target problems $\mathrm L(\varepsilon)$.
 $c^\star_j:=\min_{k\in K^2_j}C_{jk}$, the fastest unbounded completion. Keep
 only $K^{\mathrm L}_j:=\{k\in K^2_j : C_{jk}=c^\star_j\}$ among unbounded options
 and, for $m\in\Mcap$, $S^{\mathrm L}_{jm}:=\{t\in S_{jm}: t+p_{jm}\le c^\star_j\}$.
-Jobs with $w_j=0$ are exempt (only R1 and R2 apply to them).
+Jobs with $w_j=0$ are exempt (only R1 and R2 apply to them). LX compares
+integers only and needs no margin.
 
 \begin{lemma}[LX moves]\label{lem:LXmove}
 Let $\sigma\in\Sched$, $w_j>0$, $K^2_j\ne\emptyset$, and $C_j>c^\star_j$.
 Relocating $j$ to $(k^\star,r_j)$ for any $k^\star\in K^{\mathrm L}_j$ yields
-$\sigma'\in\Sched$ with $f_1(\sigma')\le f_1(\sigma)-w_j<f_1(\sigma)$; in
+$\sigma'\in\Sched$ with $f_1(\sigma')\le f_1(\sigma)-w_j\le f_1(\sigma)-1$; in
 particular $\sigma'\preceqL\sigma$.
 \end{lemma}
 \begin{proof}
-\Cref{lem:relocate}: $\Delta f_1=w_j(c^\star_j-C_j)$, and $C_j-c^\star_j\ge1$
-because both are integers.
+\Cref{lem:relocate}: $\Delta f_1=w_j(c^\star_j-C_j)$ with $C_j-c^\star_j\ge1$
+(integers), and $w_j\ge1$ because weights are integral.
 \end{proof}
 
-Every option that LX removes from a job with $w_j>0$ completes after
-$c^\star_j$: a capacitated start $t$ with $t+p_{jm}>c^\star_j$, or an
-unbounded $k\in K^2_j$ with $C_{jk}>c^\star_j$.
-
-\begin{proposition}[LX keeps all f1-optima]\label{prop:LXall}
-Every $f_1$-optimal schedule $\sigma$ over $\{\sigma\in\Sched: f_1\le\varepsilon\}$
+\begin{proposition}[LX keeps all $f_1$-optima]\label{prop:LXall}
+Every $f_1$-optimal schedule over $\{\sigma\in\Sched: f_1\le\varepsilon\}$
 satisfies $C_j\le c^\star_j$ for every job with $w_j>0$ and
 $K^2_j\ne\emptyset$.
 \end{proposition}
 \begin{proof}
-Otherwise \cref{lem:LXmove} produces a feasible schedule with strictly
-smaller $f_1$.
+Otherwise \cref{lem:LXmove} gives a feasible schedule with strictly smaller
+$f_1$, which also satisfies the cap.
 \end{proof}
 
-\begin{proposition}[Tolerance in the second phase]\label{prop:tol}
-The code solves $\mathrm L$ as $f_1^\star:=\min f_1$, then $\min f_2$ subject
-to $f_1\le f_1^\star+\delta$ with $\delta=10^{-6}$. If
-$\delta<w_{\min}:=\min\{w_j:w_j>0\}$, the reduced model gives the same
-second-phase value as the full model.
+\begin{proposition}[The second phase]\label{prop:tol}
+The code solves $\mathrm L$ as $f_1^\star:=\min f_1$, then $\min f_2$ subject to
+the integer row $\sum_{(j,m,t)}w_j(t+p_{jm})x_{jmt}\le
+\lfloor f_1^\star+\sum_jw_ja_j+10^{-6}\rfloor$ (\code{bound\_constr}), i.e.\
+exactly $f_1\le f_1^\star$. The reduced model gives the same second-phase
+value as the full model.
 \end{proposition}
 \begin{proof}
-Let $\sigma\in\Sched$ with $f_1(\sigma)\le f_1^\star+\delta$. If some job
-violated its LX deadline, \cref{lem:LXmove} would give
-$f_1<f_1^\star+\delta-w_j\le f_1^\star$, impossible. So $\sigma$ violates no
-deadline and the remaining steps of the main proof (R1, R2, left shift) give
-$\hat\sigma\preceqP\sigma$ in the reduced model.
+$f_1^\star+\sum_jw_ja_j$ is an integer, so the row is $f_1\le f_1^\star$ with
+no tolerance. A schedule with $f_1\le f_1^\star$ is $f_1$-optimal and violates
+no deadline (\cref{prop:LXall}); the remaining stages of the main proof (R1,
+R2, left shift) give $\hat\sigma\preceqP\sigma$ in the reduced model.
 \end{proof}
 
-The same argument shows the lex rule stays exact with any f1 cap. Like R3 it
-is invalid under an f2 cap; the example in the R3 remark applies verbatim.
+The October version needed the tolerance $\delta=10^{-6}$ of the second phase
+to be below $w_{\min}$ (open point G3). With integral weights and the integer
+bound row this condition is void.
 
 %======================================================================
 \section{The main theorem}\label{sec:main}
 %======================================================================
 
-The default configuration is \code{collapse\_unbounded}, \code{pareto\_unbounded},
-\code{rejection\_deadlines}, \code{lex\_deadlines} all on, with any choice of
-the grid, N1 or N2. The reductions are applied in \code{\_reduce} in the
-order R1, R2, then LX (if the hint is \code{LEX\_F1}) or R3 (if the hint is
-$(\alpha,\beta)\ge0$), on the start sets $S$ produced by the time-grid choice.
+The reductions are applied in \code{\_reduce} in the order R1, R2, then LX (if
+the hint is \code{LEX\_F1}) or R3 (if the hint is $(\alpha,\beta)\ge0$), on
+the start sets $S$ produced by the time grid (plain or N1).
 
 \begin{theorem}[Exactness of the reduced model]\label{thm:main}
-Assume \cref{ass:nonneg}. Let $\mathcal M_h$ be the model built with hint
-$h$, and let $\preceq_h$ be $\preceqP$ for $h=$\code{None}, $\preceqW$ for
-$h=(\alpha,\beta)$, and $\preceqL$ for $h=$\code{LEX\_F1}. Then
-$\Rep(\mathcal M_h)\subseteq\Sched$ and $\Rep(\mathcal M_h)$ is a
+Assume \cref{ass:nonneg} and, for R3, \cref{ass:round}; let widths $q_j$ and
+units $u_\rho$ be arbitrary. Let $\mathcal M_h$ be the grid or N1 model built
+with hint $h$, and let $\preceq_h$ be $\preceqP$ for $h=$\code{None},
+$\preceqW$ for $h=(\alpha,\beta)$, and $\preceqL$ for $h=$\code{LEX\_F1}.
+Then $\Rep(\mathcal M_h)\subseteq\Sched$ and $\Rep(\mathcal M_h)$ is a
 $\preceq_h$-covering of $\Sched$. Consequently (\cref{lem:covering}),
 $\mathcal M_{\texttt{None}}$ is exact for every monotone problem, including
-f2 caps and the Pareto front; $\mathcal M_{(\alpha,\beta)}$ is exact for
-$\mathrm W(\alpha,\beta,\varepsilon)$; $\mathcal M_{\texttt{LEX\_F1}}$ is
-exact for $\mathrm L(\varepsilon)$.
+$f_2$ caps and the Pareto front; $\mathcal M_{(\alpha,\beta)}$ is exact for
+$\mathrm W(\alpha,\beta,\varepsilon)$ and, by \cref{prop:box}, for the boxed
+weighted sum of \code{solve\_weighted\_sum}; $\mathcal M_{\texttt{LEX\_F1}}$
+is exact for $\mathrm L(\varepsilon)$.
 \end{theorem}
 
 \begin{proof}
-\emph{Soundness.} Rows \eqref{eq:assign} make $x$ a schedule whose options lie
-in $S\subseteq T$. Each type with a flow network is capacity-feasible by
-\cref{thm:grid} (grid, N1) or \cref{thm:sound} (N2). Types without a flow
-network are unbounded and capacity-feasible by \cref{lem:unbounded}. With
-\cref{lem:fixed}, $\Rep(\mathcal M_h)\subseteq\Sched$ and the model's
-objectives are the true ones.
+\emph{Soundness.} Rows \eqref{eq:assign} make $x$ a schedule with options in
+$S\subseteq T$. Each type with a flow network is capacity-feasible by
+\cref{thm:grid}; types without one are unbounded and capacity-feasible by
+\cref{lem:unbounded}. With \cref{lem:fixed}, $\Rep(\mathcal M_h)\subseteq\Sched$
+and the model's objectives are the true ones.
 
 \emph{Covering.} Let $\sigma\in\Sched$. We build $\hat\sigma\in\Rep(\mathcal M_h)$
-with $\hat\sigma\preceq_h\sigma$ in four stages. Each stage changes one job at a
-time and produces a schedule in $\Sched$ that is $\preceq_h$ the previous
-one; by transitivity the final schedule is $\preceq_h\sigma$.
+with $\hat\sigma\preceq_h\sigma$ in four stages, each producing a schedule in
+$\Sched$ that is $\preceq_h$ the previous one.
 \begin{enumerate}[label=\textbf{Stage \arabic*.},leftmargin=*]
 \item (R1) Move every job on an unbounded type to its release
-  (\cref{lem:R1}); $\preceqP$, hence $\preceq_h$.
-\item (R2) Relocate every job sitting on an unbounded option outside
-  $K^2_j$ to its dominator $d\in K^2_j$ (\cref{lem:R2}); $\preceqP$. Now every
-  job on an unbounded type sits at $(k,r_j)$ with $k\in K^2_j$.
-\item (Hint-specific.) For $h=(\alpha,\beta)$: relocate every job on an
-  option removed by R3 to the $d\in K^3_j$ of \cref{lem:R3move};
-  $\preceqW$. For $h=$\code{LEX\_F1}: relocate every job with $w_j>0$,
-  $K^2_j\ne\emptyset$ and $C_j>c^\star_j$ to some $k^\star\in K^{\mathrm L}_j$
-  (\cref{lem:LXmove}); $\preceqL$. After this stage, every job on an
-  unbounded type sits on an option the model keeps, and every job on a
-  capacitated type $m$ has its \emph{original} start $s_j$, which satisfies
-  $s_j\in T_{jm}$ and the deadline ($s_j<\Cut_{jm}$, resp.
-  $s_j+p_{jm}\le c^\star_j$), because jobs violating it were relocated.
-  Relocations only \emph{remove} jobs from capacitated types.
-\item (Representation on capacitated types.) For the grid model, the
-  schedule is already represented (\cref{thm:grid}). For N1 or N2, apply
-  \cref{thm:ls,thm:pattern} (resp. \cref{thm:remove}(a)) on each
-  capacitated type: starts move to $s'_j\in P_m$ with $r_j\le s'_j\le s_j$
-  and, for N2, a compressed flow exists. Every deadline set is
-  \emph{down-closed} on $[r_j,\infty)$, so $s'_j$ still satisfies it, and
-  $s'_j+p_{jm}\le s_j+p_{jm}\le H$. $\mu$ is unchanged, $f_2$ is unchanged and
-  $f_1$ does not increase: $\preceqP$.
+  (\cref{lem:R1}); $\preceqP$.
+\item (R2) Relocate every job on an unbounded option outside $K^2_j$ to its
+  dominator in $K^2_j$ (\cref{lem:R2}); $\preceqP$.
+\item (Hint-specific.) For $h=(\alpha,\beta)$, relocate every job on an option
+  removed by R3 to the $d\in K^3_j$ of \cref{lem:R3move}; $\preceqW$. For
+  $h=$\code{LEX\_F1}, relocate every job with $w_j>0$, $K^2_j\ne\emptyset$ and
+  $C_j>c^\star_j$ to some $k^\star\in K^{\mathrm L}_j$ (\cref{lem:LXmove});
+  $\preceqL$. Afterwards every job on an unbounded type sits on a kept option,
+  and every job on a capacitated type $m$ keeps its \emph{original} start,
+  which lies in $T_{jm}$ and meets the deadline. Relocations only
+  \emph{remove} jobs from capacitated types.
+\item (Representation on capacitated types.) For the grid model the schedule
+  is represented (\cref{thm:grid}). For N1 apply
+  \cref{thm:ls,thm:pattern} on each capacitated type: starts move to
+  $s'_j\in P_m$ with $r_j\le s'_j\le s_j$. Every deadline set is down-closed on
+  $[r_j,\infty)$, so $s'_j$ still meets it, and $s'_j+p_{jm}\le H$. $\mu$ and
+  $f_2$ are unchanged and $f_1$ does not increase: $\preceqP$.
 \end{enumerate}
-The final schedule uses only options in the reduced sets, every flow type has
-a flow (and $y$ or $\ell$ exist), and $z$ is set by \cref{lem:fixed}; so it
-lies in $\Rep(\mathcal M_h)$.
+The final schedule uses only kept options, every flow type has its $y$, and
+$z$ is set by \cref{lem:fixed}; so it lies in $\Rep(\mathcal M_h)$.
 \end{proof}
+
+\begin{remark}[Why every deadline bounds the start from above]
+Stage~3 leaves the capacitated types with a schedule whose starts need not be
+patterns; stage~4 repairs this by moving starts \emph{earlier}. A deadline
+that bounded starts from below, or a set of allowed starts with holes, could
+be broken by that repair. Each rule of R3 and LX is therefore stated as
+``start before $\Cut_{jm}$''.
+\end{remark}
 
 \begin{remark}[Other flag combinations]
 Each flag can be turned off independently. Without R1, unbounded types keep
-all their starts and their flow network; stage 1 is skipped and stage 4 runs
-on unbounded types too (\cref{thm:ls} applies to any finite $\bar N$). The
-comparisons of R2, R3 and LX use $C_{jk}=r_j+p_{jk}$, a lower bound on the
-completion of every start on $k$, and the relocation target $(d,r_j)$ is
-still in the model, so the same proof goes through. Without R2, use
-$K^2_j:=K^0_j$.
-\end{remark}
-
-\begin{remark}[Why stage 4 is needed]
-\Cref{ex:removal} shows that stage 3 may leave a capacitated type with a
-schedule that has no compressed flow. Stage 4 repairs this. The repair cannot
-violate a deadline because it only moves starts earlier; this is the reason
-every deadline in R3 and LX is an upper bound on the start.
+all their starts and their flow network; stage~1 is skipped and stage~4 runs on
+unbounded types too. The comparisons of R2, R3 and LX use
+$C_{jk}=r_j+p_{jk}$, a lower bound on the completion of every start on $k$, and
+the relocation target $(d,r_j)$ is still in the model, so the proof goes
+through. Without R2, use $K^2_j:=K^0_j$.
 \end{remark}
 
 \subsection{Validity per hint and caller contract}
 
 \begin{center}
-\begin{tabular}{@{}lll@{}}
+\begin{tabular}{@{}p{0.43\textwidth}p{0.2\textwidth}p{0.27\textwidth}@{}}
 \toprule
-Problem & Hint to pass & Active rules\\
+Problem & Hint & Active rules\\
 \midrule
-$\min\alpha f_1+\beta f_2$, optional $f_1\le\varepsilon$ & $(\alpha,\beta)$, $\alpha,\beta\ge0$ & N1/N2, R1, R2, R3\\
-lex $(f_1,f_2)$, optional $f_1\le\varepsilon$ & \code{LEX\_F1} & N1/N2, R1, R2, LX\\
-any problem with an $f_2$ cap, Pareto front, box search & \code{None} & N1/N2, R1, R2\\
+$\min\alpha f_1+\beta f_2$, optional $f_1\le\varepsilon$ & $(\alpha,\beta)$ & N1, R1, R2, R3\\
+the same inside the Pareto box (\code{solve\_weighted\_sum}) & $(w_1,w_2)$ & N1, R1, R2, R3 (\cref{prop:box})\\
+lex $(f_1,f_2)$, optional $f_1\le\varepsilon$ & \code{LEX\_F1} & N1, R1, R2, LX\\
+any problem with a general $f_2$ cap, Pareto front, box search, lex $(f_2,f_1)$ & \code{None} & N1, R1, R2\\
 \bottomrule
 \end{tabular}
 \end{center}
 
-A model built with a hint is valid only for that hint's problem family
-(the returned key \code{objective\_reduced} records that one ran). The current callers
-respect this: \code{pareto.py} passes \code{LEX\_F1} only when the bound is
-absent or on $f_1$; \code{solve\_epsilon\_cost} and the Pareto steps pass
-\code{None}; \code{rm\_benchmark} passes $(1,1)$ for a weighted sum. No caller
-maximises.
+A model built with a hint is valid only for that hint's problem family (the
+returned key \code{objective\_reduced} records that one ran). The callers
+respect this: \code{solve\_f1} and \code{pareto.py} pass \code{LEX\_F1} only
+when the bound is absent or on $f_1$; \code{solve\_weighted\_sum} passes
+$(w_1,w_2)$ with the Pareto box; \code{solve\_f2}, \code{solve\_epsilon\_cost}
+and \code{solve\_epsilon\_turnaround} pass no hint; \code{rm\_benchmark} passes
+$(1,1)$ for an unconstrained weighted sum. No caller maximises.
+
+%======================================================================
+\section{Each hypothesis is needed: counterexamples}\label{sec:counter}
+%======================================================================
+
+All examples have one job $j$ with $a_j=0$, $w_j$ as stated, and a few
+options; ``option $X$ completes at $C$ with cost $c$'' means a start at the
+release. Unbounded types are written $k,d$, capacitated ones $m$.
+
+\begin{example}[Nonnegative weights, for R1 and N1]
+With $w_j=-1$, starting later lowers $f_1$; R1 keeps only the release on an
+unbounded type and loses the optimum of $\min f_1$. The left shift of N1 fails
+for the same reason (former G2, still open: \code{normal\_patterns} is not
+gated by \code{nonnegative\_data}, see \cref{sec:status}).
+\end{example}
+
+\begin{example}[R2 must not use fixed-cost dominators]\label{ex:R2fixed}
+Unbounded $d$: completes at $2$, $c=0$, $U_d=5$. Unbounded $k$: completes at $3$,
+$c=1$, $U_k=0$. If $d$ could dominate, $k$ would be removed and the only
+schedule left would cost $5$; with $k$ the cost is $1$. The per-job score of
+$d$ ignores the fixed cost, which is shared with other jobs and therefore not
+attributable to $j$.
+\end{example}
+
+\begin{example}[R3 needs $C_{jd}\le C_j$]\label{ex:R3noC}
+$(\alpha,\beta)=(1,1)$, $w_j=1$. Capacitated $m$: completes at $2$, $c=1$,
+score $3$. Unbounded $d$: completes at $3$, $c=0$, $\rho=3$. A rule
+comparing scores only would remove $m$ ($3\ge3$). Under $f_1\le2$ the full
+model is feasible and the reduced one is not.
+\end{example}
+
+\begin{example}[R3 is invalid under a general $f_2$ cap]\label{ex:R3cap}
+$(\alpha,\beta)=(1,1)$, $w_j=1$. Capacitated $m$: completes at $10$, $c=0$,
+score $10$. Unbounded $d$: completes at $2$, $c=1$, $\rho=3$. R3 removes every
+start on $m$ with score at least $3$ and completion at least $2$, i.e.\ all of
+them; under $f_2\le\frac12$ the reduced model is infeasible. The same example
+breaks LX ($c^\star_j=2$). Here $f_2^T=1$, so the cap $f_2\le\frac12<f_2^T$
+is outside the case covered by \cref{prop:box}.
+\end{example}
+
+\begin{example}[LX must exempt $w_j=0$]
+$w_j=0$. Capacitated $m$: completes at $5$, $c=0$. Unbounded $d$: completes
+at $2$, $c=1$. Without the exemption LX would cut $m$ ($5>c^\star_j=2$) and
+the second phase would return cost $1$ instead of $0$, while $f_1$ is the same.
+\end{example}
+
+\begin{example}[R1 needs the unit count]
+Capacity $N_m=3$, jobs of widths $2$ and $2$, each able to run only on $m$ or
+the cloud. Counting jobs ($2\le3$) would declare $m$ unbounded and drop its
+flow network, allowing both jobs to overlap on $4>3$ units. The code counts
+units ($4>3$): $m$ is capacitated.
+\end{example}
+
+%======================================================================
+\section{A proposed fifth rule: cost-aware dominance (E1)}\label{sec:E1}
+%======================================================================
+
+R3 and LX are objective-specific; under a general $f_2$ cap (problems solved
+with hint \code{None}, e.g.\ the $\varepsilon$-constraint steps of the Pareto
+front) only R1 and R2 act, and R2 only touches unbounded options. The
+following rule extends R2's pairwise comparison to capacitated options and to
+zero-weight jobs. It is $\preceqP$-valid and therefore usable with every
+hint. \textbf{It is not implemented}; it was prototyped as a subclass of
+\code{SpaceTimeFormulation} (scratch script, see \cref{sec:status}).
+
+\paragraph{Rule E1.} After R1, R2 and the hint-specific rule, let
+$D_j$ be the unbounded options of $j$ still in the model with $U_d=0$, and,
+if $D_j\ne\emptyset$, let $d^\star_j$ minimise $(c_{jd},d)$ over $D_j$.
+\begin{enumerate}[label=(E1\alph*),nosep]
+\item If $w_j>0$: for every capacitated $m\in F_j$, remove the starts $t$ with
+  $t+p_{jm}\ge\min\{C_{jd}: d\in D_j,\ c_{jd}\le c_{jm}\}$.
+\item If $w_j=0$: remove every capacitated option $(m,t)$ with
+  $c_{jm}\ge c_{jd^\star_j}$, and every unbounded option $k\neq d^\star_j$ with
+  $c_{jk}\ge c_{jd^\star_j}$.
+\end{enumerate}
+
+\begin{proposition}\label{prop:E1}
+Let $\hat\Sched$ be the represented set of a model to which E1 is added on
+top of the rules of \cref{thm:main}. Then $\hat\Sched$ is a
+$\preceq_h$-covering of $\Sched$ for the same $h$.
+\end{proposition}
+\begin{proof}
+Insert a stage between stages~3 and~4 of \cref{thm:main}: relocate every job
+sitting on an option removed by E1 to $(d,r_j)$, where $d$ is the dominator
+named by the rule ($d\in D_j$ with $c_{jd}\le c_{jm}$ and $C_{jd}\le C_j$ in
+(E1a); $d=d^\star_j$ in (E1b)). The target is kept by construction ($d\in D_j$;
+$d^\star_j$ is never removed by E1b, and E1a removes only capacitated
+options). By \cref{lem:relocate} with $U_d=0$,
+$\Delta f_2\le c_{jd}-c_{j\mu_j}\le0$ and $\Delta f_1=w_j(C_{jd}-C_j)$, which is
+$\le0$ in (E1a) and $=0$ in (E1b). So the move is $\preceqP$, hence
+$\preceq_h$. The removed capacitated options are given by an upper bound on
+the start (E1a) or are removed whole (E1b), so stage~4 cannot re-enter them.
+\end{proof}
+
+\paragraph{When it bites.} (E1a) removes nothing when capacitated options are
+free ($c_{jm}=0$), which is the usual on-premise setting. It acts when
+capacitated types carry a price: the site-aware model (transfer prices to a
+remote site), on-premise cost accounting, or a priced partner cluster with
+finite capacity. (E1b) acts whenever zero-weight jobs exist.
+
+\paragraph{Prototype check.} On $120$ random multi-node instances
+($3$--$6$ jobs of widths $1$--$3$, weights in $\{0,1,2\}$, two priced
+capacitated types, two cloud types, one of them sometimes with a fixed cost,
+a running job of $2$ units, $H=16$), the prototype matched the unreduced plain
+model on lex $(f_1,f_2)$, five weighted sums and four $f_2$ caps, on the grid
+and on N1: $2400$ comparisons, no mismatch. Because both capacitated types are
+priced in this test, E1 did remove options; how many it removes on the
+benchmark instances has not been measured.
+
+%======================================================================
+\section{Removed from this version: the compressed arc-flow graph (N2)}\label{sec:excluded}
+%======================================================================
+
+The October version also proved the compressed graph of
+\code{compressed\_flow=True}, whose idle (loss) arcs jump from each node to
+the next \emph{event} (release, running-job end, $0$ or $H$), skipping job
+completions. That proof used the lemma ``idle never decreases at a
+non-event'' of a left-shifted schedule (Lean \lean{idle\_mono}), which holds
+for unit widths and fails for multi-node jobs: a wide job that does not fit
+one slot earlier can start exactly when a narrower job ends, so idle capacity
+\emph{decreases} at a completion that is not an event, and a loss arc cannot
+carry the idle units across that point.
+
+\begin{example}[N2 is not exact for multi-node jobs]
+One type with $N=4$, no running jobs, three jobs released at $0$: $A$
+($p=4$, $q=2$), $B$ ($p=2$, $q=3$), $D$ ($p=1$, $q=2$). Both optimal schedules
+($A,D@0$, $B@4$, and $B@0$, $A,D@2$; $f_1=11$) leave one or two units idle
+across a completion at which a wider job starts. The plain model and N1 give
+$f_1=11$; the compressed model gives $12$.
+\end{example}
+
+On $300$ random single-type instances ($3$--$6$ jobs of widths $1$--$3$,
+$N\in\{3,4\}$), N2 returned a worse $\min f_1$ than the grid on $103$, while N1
+always matched. Soundness is not affected (every schedule N2 returns is
+feasible); only optimality is. Routing every loss arc to the next pattern node
+instead of the next event made the compressed model match the grid on all
+$300$ instances (prototype), but that variant is not proved here.
+
+\textbf{Consequence for current experiments.} The overseer configurations
+with \code{fedhpc\_formulation\_options = normal\_patterns, compressed\_flow}
+include the MIT Supercloud exclusive-node experiments
+(\code{20210824\_all}, \code{20210912\_cpu8}, \code{20210915\_cpu8}), whose
+jobs are multi-node. Their FedHPC plans are feasible but may be
+suboptimal.
 
 %======================================================================
 \section{State of the proofs}\label{sec:status}
 %======================================================================
 
-\subsection{Machine-checked (Lean 4 + Mathlib)}
+\subsection{Machine-checked (Lean 4 + Mathlib), unit widths only}
 
-\code{proofs/Proofs/CompressedFlow.lean} (650 lines) builds with
-\code{lake build}; \code{\#print axioms Fedhpc.Graph.remove\_then\_leftShift}
-reports only \code{propext}, \code{Classical.choice}, \code{Quot.sound}; there
-is no \code{sorry}. The model is one finite-capacity type
-(\lean{TypeInst}: $H>0$, $N$, jobs with \lean{rel}~$=r_j$ and $p\ge1$, running
-ends $\le H$, $R\le N$) and one graph (\lean{Graph}: $E\subseteq V$,
-$0,H\in E$, releases and running ends in $E$, $V\subseteq[0,H]$, \lean{nxt}
-the next event).
+\code{proofs/Proofs/CompressedFlow.lean} builds with \code{lake build} and has
+no \code{sorry}. Its model (\lean{TypeInst}) has unit-width jobs and unit
+running jobs, so it covers the results below only for $q_j\equiv1$,
+$u_\rho\equiv1$:
 
 \begin{center}
-\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.68\textwidth}@{}}
+\begin{tabular}{@{}l>{\raggedright\arraybackslash}p{0.62\textwidth}@{}}
 \toprule
-This document & Lean\\
+This document ($q\equiv1$) & Lean\\
 \midrule
 \Cref{lem:recurrences} & \lean{run\_succ}, \lean{busy\_succ}, \lean{run\_zero}, \lean{busy\_zero}, \lean{ends\_zero}, \lean{run\_last}, \lean{busy\_last}, \lean{starts\_last}\\
 \Cref{thm:ls} & \lean{exists\_leftShift}\\
 \Cref{thm:pattern} & \lean{leftShifted\_mem\_pattern}\\
-\Cref{lem:arcs} & \lean{arcIdle\_zero}, \lean{arc\_succ}, \lean{inLoss\_of\_not\_mem\_E}, \lean{inLoss\_of\_mem\_E}\\
-\Cref{thm:sound} & \lean{invariant}, \lean{sound} ($\ell\in\N$), \lean{invariantR}, \lean{soundR} ($\ell\in\R_{\ge0}$)\\
-\Cref{lem:idlemono} & \lean{idle\_mono}\\
-\Cref{thm:complete} & \lean{lossOf}, \lean{arcIdle\_lossOf}, \lean{complete}\\
-\Cref{thm:remove} & \lean{represent}, \lean{remove\_then\_leftShift}\\
+\Cref{thm:grid}, soundness & \lean{sound} with $E=V=[0,H]$\\
 \bottomrule
 \end{tabular}
 \end{center}
 
+The other lemmas of that file concern the compressed graph, which this version
+no longer uses.
+
 \subsection{Proved on paper only (this document)}
 
 \begin{enumerate}[label=(\roman*)]
-\item \Cref{lem:covering} (coverings preserve optima and the Pareto front).
-\item \Cref{thm:grid} (grid flow $\Leftrightarrow$ capacity). Soundness is the
-  Lean \lean{sound} with $E=V=[0,H]$; Lean's \lean{complete} assumes a
-  left-shifted schedule, which the grid does not need, so completeness for
-  arbitrary schedules is not machine-checked.
-\item \Cref{lem:fixed} (fixed-cost linking), \cref{lem:unbounded,lem:relocate}.
+\item The multi-node versions of \cref{lem:recurrences,thm:ls,thm:pattern}.
+  The changes from the Lean proofs are local: every count becomes a weighted
+  sum, ``slot full'' becomes ``$\Occ+q_j>N$'', and the key inequality of
+  \cref{thm:pattern} gains the term $q_j$ on both sides.
+\item \Cref{lem:covering}, \cref{thm:grid} (completeness),
+  \cref{lem:fixed,lem:unbounded,lem:relocate}.
 \item The reduction lemmas \cref{lem:R1,lem:R2,lem:R3shape,lem:R3move,lem:LXmove},
-  \cref{prop:LXall,prop:tol}, and the composition \cref{thm:main}, including
-  the multi-type decomposition and the assignment rows.
-\item \Cref{lem:computedP} (the code's grouped closure is a pattern set) and
-  the upper bound $\ell\le\bar N$ in \cref{thm:complete}, which the Lean
-  \lean{Conserve} omits (it holds since $\ell_q\le\Idle(q)\le\bar N$).
+  \cref{prop:LXall,prop:tol,prop:box}, and \cref{thm:main}.
+\item \Cref{lem:computedP} and the proposed rule E1 (\cref{prop:E1}).
 \end{enumerate}
 
 \subsection{Tested, not proved}
 
 \begin{itemize}
 \item \emph{Fidelity of the code to the rules stated here}: scan orders and
-  tie-breaking in \code{\_reduce}, \code{\_first\_start\_reaching},
-  \code{\_truncate}, and the C++ graph builder against the Python fallback
-  (\code{test\_cpp\_graph\_builder\_matches\_python\_fallback}).
-\item \emph{Brute-force oracle} (\code{tests/test\_spacetime\_oracle.py}):
-  12 random instances with 4 jobs and $H=11$, two capacitated types, one type
-  at exactly the unbounded threshold, 2--3 cloud types with ties, a fixed cost
-  on one cloud type, running jobs and weights in $\{0,1,2,3\}$. All
-  schedules are enumerated without any flow model. Checked: lex optima and six
-  weight pairs for the grid, N1 and N2; f1-capped weighted sums; lex under an
-  f1 cap; the full Pareto front; f2 caps. It caught all three mutations seeded
-  into the reductions. Together with \code{test\_spacetime\_reductions.py} and
-  \code{test\_spacetime\_options.py}: 168 tests pass (re-run 16 Oct 2026).
+  tie-breaking in \code{\_reduce}, \code{\_first\_start\_reaching} and
+  \code{\_truncate}.
+\item \emph{Unit-width brute-force oracle}
+  (\code{tests/test\_spacetime\_oracle.py}): random instances with $4$ jobs,
+  $H=11$, two capacitated types (one at the unbounded threshold), cloud types
+  with ties and a fixed cost, running jobs and weights in $\{0,1,2,3\}$;
+  all schedules enumerated without a flow model. It has no multi-node case,
+  which is why the N2 failure went unnoticed.
+\item \emph{Multi-node verification (this revision, 14 Dec 2026)}: on $150$
+  random instances ($3$--$6$ jobs of widths $1$--$3$, weights in
+  $\{0,1,2,3\}$, two capacitated types, one of them sometimes exactly at the
+  unbounded threshold, three cloud types with ties, deploy times and an
+  optional fixed cost, a running job of $1$--$2$ units, $H=16$), the default
+  model (R1--LX on) was compared with the model with all four off: lex
+  $(f_1,f_2)$, six weighted sums with their hints, and $\min f_1$ under three
+  $f_2$ caps with no hint, on the grid and on N1. $3000$ comparisons, no
+  mismatch. In addition, \code{solve\_weighted\_sum} (R3 with the Pareto box)
+  was compared with and without the reductions on $146$ non-degenerate
+  multi-node instances and six values of $\lambda\in[0,0.9]$, grid and N1:
+  $1752$ comparisons, no mismatch. The scripts are scratch files; their
+  checks belong in \code{tests/} (\cref{sec:open}, O5).
 \end{itemize}
 
-\subsection{Open points}
+\subsection{Open points}\label{sec:open}
 
-\begin{enumerate}[label=G\arabic*.]
-\item \textbf{Floating point in R3.} $\varphi$, $\rho$ and $\tau$ are computed
-  in double precision with no margin. A start whose exact score is below
-  $\rho_{jk}$ by a rounding error may be removed. The loss is bounded by that
-  rounding error (about $10^{-15}$ relative), so R3 is exact up to rounding.
-  R1, R2 and LX compare integers or the same floats Gurobi sees, and are exact.
-\item \textbf{N1/N2 require $w\ge0$ but are not gated by it.}
-  \code{normal\_patterns}/\code{compressed\_flow} are applied even when
-  \code{nonnegative\_data} is false. With a negative weight, a left shift can
-  increase $f_1$ and the restriction can cut the optimum.
-\item \textbf{LX tolerance.} Exact when $\delta=10^{-6}<w_{\min}$
-  (\cref{prop:tol}); an implicit assumption.
-\item \textbf{\code{cover\_ge} docstring} overclaims (\cref{prop:coverge}).
-\item \textbf{Coverage gaps of the oracle}: no fixed cost on a capacitated
-  type, horizons $\le11$, no adversarial float ties for R3.
-\item \textbf{Formalisation}: items (i)--(v) above. The hard combinatorial
-  step (stage 4) is already in Lean; the remaining statements are
-  per-job inequalities plus bookkeeping across types, and would be a
-  moderate extension of \code{CompressedFlow.lean}.
+\begin{enumerate}[label=O\arabic*.]
+\item \textbf{N1 requires $w\ge0$ but is not gated by it} (former G2).
+  \code{normal\_patterns} is applied even when \code{nonnegative\_data} is
+  false.
+\item \textbf{\code{cover\_ge} docstring} overclaims (former G4,
+  \cref{prop:coverge}): duplicates are possible when $\alpha w_j=0$ and
+  $\beta c_{jm}=0$.
+\item \textbf{N2 with multi-node jobs} (\cref{sec:excluded}): either refuse
+  \code{compressed\_flow} when \code{Instance.unit\_demand} is false, or route
+  loss arcs to the next node in that case and prove it; and rerun the
+  Supercloud configurations that use it.
+\item \textbf{E1} (\cref{sec:E1}): implement behind a flag if priced
+  capacitated types or zero-weight jobs matter in the experiments.
+\item \textbf{Tests}: add a multi-node case to the oracle and the two
+  verifications above as regular tests.
+\item \textbf{Formalisation}: extend \lean{TypeInst} with widths and units
+  (items (i) of the paper-only list), then the per-job relocation inequalities
+  and the multi-type bookkeeping of \cref{thm:main}.
 \end{enumerate}
+
+Closed since the October version: G1 (floating point in R3, by the margins of
+\cref{sec:R3}), G3 (LX tolerance, by integral weights and the integer bound
+row, \cref{prop:tol}).
 
 \end{document}
