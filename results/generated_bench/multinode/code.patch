@@ -1,0 +1,80 @@
+diff --git a/src/fedhpc/_ext/weighted_dispatch.hpp b/src/fedhpc/_ext/weighted_dispatch.hpp
+index 9cf9724..c9a3f86 100644
+--- a/src/fedhpc/_ext/weighted_dispatch.hpp
++++ b/src/fedhpc/_ext/weighted_dispatch.hpp
+@@ -489,8 +489,11 @@ inline void decode(const DProblem& P, const DScalar& S, const std::vector<char>&
+ 
+ // ── Fast dispatch engine (DF_REF_DECODE off) ─────────────────────────────────
+ //
+-// One capacity unit per job only: the run functions set DF_REF_DECODE when
+-// DProblem::unit is false (multi-node jobs), so DEngine never sees them.
++// Multi-node jobs (DProblem::nodes > 1) hold `need` units of a pool for their
++// whole footprint. maxrun / the fit filter / any_room count slots with at least
++// one free unit, a necessary condition for every job; a job with need > 1 that
++// passes it is then checked slot by slot (f[u] >= need), as dispatch() does, so
++// the decisions are the reference decoder's.
+ //
+ // Same decisions as dispatch(), cheaper per decode (2026-11-03,
+ // results/generated_bench/dispatch_study):
+@@ -543,7 +546,7 @@ struct DFast {
+     std::vector<uint64_t> fit;
+     // the room scan's job data by rank: options ropt[roff[r], roff[r + 1])
+     struct ROpt { int p, e, l, q, type; double cost; };
+-    struct RJob { double w, a, cs; int evt0, evt2, j; };
++    struct RJob { double w, a, cs; int evt0, evt2, j, need; };
+     std::vector<int> roff;
+     std::vector<ROpt> ropt;
+     std::vector<RJob> rjob;
+@@ -630,7 +633,7 @@ inline DFast build_dfast(const DProblem& P, const DScalar& S, bool deadline) {
+             F.ropt.push_back({o.p, o.earliest, o.latest, P.opt_pool[j][k], o.type, o.cost});
+         }
+         F.roff[r + 1] = (int)F.ropt.size();
+-        F.rjob[r] = {J.weight, J.arrival, S.cloud_score[j], F.evt0[j], F.evt2[j], j};
++        F.rjob[r] = {J.weight, J.arrival, S.cloud_score[j], F.evt0[j], F.evt2[j], j, P.nodes[j]};
+     }
+     F.sp.assign(H + 1, {});
+     for (int t = 0; t <= H; t++)
+@@ -776,6 +779,12 @@ struct DEngine {
+                                 const DFast::ROpt& o = F.ropt[k];
+                                 const int q = o.q;
+                                 if (t < o.e || t > o.l || o.p > maxrun[q]) continue;
++                                if (J.need > 1) {    // maxrun counts slots with >= 1 unit free
++                                    const int* f = free[q].data();
++                                    int u = t;
++                                    while (u < t + o.p && f[u] >= J.need) u++;
++                                    if (u < t + o.p) continue;
++                                }
+                                 const double s = S.w1 * J.w * (t + o.p - J.a) + S.w2 * o.cost;
+                                 const int fr = free[q][t];
+                                 bool better = !best || s < best_s - 1e-12;
+@@ -795,7 +804,7 @@ struct DEngine {
+                                 auto& f = free[q];
+                                 int newrun = maxrun[q];
+                                 for (int u = t; u < t + o.p; u++)
+-                                    if (--f[u] == 0 && u - t < newrun) newrun = u - t;
++                                    if ((f[u] -= J.need) == 0 && u - t < newrun) newrun = u - t;
+                                 if (fit && newrun != maxrun[q]) {   // narrow the rest of this word too
+                                     maxrun[q] = newrun; bucket(q);
+                                     if (filt) { x &= fits(w); used = true; }
+@@ -1355,8 +1364,6 @@ inline DispatchResult run_weighted_dispatch(
+     const DProblem& P, double w1, double w2, double f1_cap, int seed, int n_threads,
+     int K, int max_iters, int n_kicks, int kick_size, int flags_in, int ls, double mu,
+     int n_mu, int kick_patience = 0, int K_max = 0) {
+-    // DEngine models one unit per job: multi-node instances use the reference decoder
+-    if (!P.unit) flags_in |= DF_REF_DECODE;
+     py::gil_scoped_release release;
+     set_num_threads(n_threads);
+     const TimePoint t0 = Clock::now();
+diff --git a/src/fedhpc/_ext/weighted_memetic.hpp b/src/fedhpc/_ext/weighted_memetic.hpp
+index 26b5c5b..38493ea 100644
+--- a/src/fedhpc/_ext/weighted_memetic.hpp
++++ b/src/fedhpc/_ext/weighted_memetic.hpp
+@@ -149,8 +149,6 @@ inline MemeticResult run_weighted_memetic(
+     const Problem& prob, const DProblem& P, double w1, double w2, double f1_cap,
+     int pop_size, int n_gen, int seed, int n_threads, int ls_moves, int restart_patience,
+     int shortlist, int xover_mode, int flags, double mu, int ablate, int adapt) {
+-    // DEngine models one unit per job: multi-node instances use the reference decoder
+-    if (!P.unit) flags |= DF_REF_DECODE;
+     py::gil_scoped_release release;
+     set_num_threads(n_threads);
+     const TimePoint t0 = Clock::now();

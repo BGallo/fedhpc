@@ -489,8 +489,11 @@ inline void decode(const DProblem& P, const DScalar& S, const std::vector<char>&
 
 // ── Fast dispatch engine (DF_REF_DECODE off) ─────────────────────────────────
 //
-// One capacity unit per job only: the run functions set DF_REF_DECODE when
-// DProblem::unit is false (multi-node jobs), so DEngine never sees them.
+// Multi-node jobs (DProblem::nodes > 1) hold `need` units of a pool for their
+// whole footprint. maxrun / the fit filter / any_room count slots with at least
+// one free unit, a necessary condition for every job; a job with need > 1 that
+// passes it is then checked slot by slot (f[u] >= need), as dispatch() does, so
+// the decisions are the reference decoder's.
 //
 // Same decisions as dispatch(), cheaper per decode (2026-11-03,
 // results/generated_bench/dispatch_study):
@@ -543,7 +546,7 @@ struct DFast {
     std::vector<uint64_t> fit;
     // the room scan's job data by rank: options ropt[roff[r], roff[r + 1])
     struct ROpt { int p, e, l, q, type; double cost; };
-    struct RJob { double w, a, cs; int evt0, evt2, j; };
+    struct RJob { double w, a, cs; int evt0, evt2, j, need; };
     std::vector<int> roff;
     std::vector<ROpt> ropt;
     std::vector<RJob> rjob;
@@ -630,7 +633,7 @@ inline DFast build_dfast(const DProblem& P, const DScalar& S, bool deadline) {
             F.ropt.push_back({o.p, o.earliest, o.latest, P.opt_pool[j][k], o.type, o.cost});
         }
         F.roff[r + 1] = (int)F.ropt.size();
-        F.rjob[r] = {J.weight, J.arrival, S.cloud_score[j], F.evt0[j], F.evt2[j], j};
+        F.rjob[r] = {J.weight, J.arrival, S.cloud_score[j], F.evt0[j], F.evt2[j], j, P.nodes[j]};
     }
     F.sp.assign(H + 1, {});
     for (int t = 0; t <= H; t++)
@@ -776,6 +779,12 @@ struct DEngine {
                                 const DFast::ROpt& o = F.ropt[k];
                                 const int q = o.q;
                                 if (t < o.e || t > o.l || o.p > maxrun[q]) continue;
+                                if (J.need > 1) {    // maxrun counts slots with >= 1 unit free
+                                    const int* f = free[q].data();
+                                    int u = t;
+                                    while (u < t + o.p && f[u] >= J.need) u++;
+                                    if (u < t + o.p) continue;
+                                }
                                 const double s = S.w1 * J.w * (t + o.p - J.a) + S.w2 * o.cost;
                                 const int fr = free[q][t];
                                 bool better = !best || s < best_s - 1e-12;
@@ -795,7 +804,7 @@ struct DEngine {
                                 auto& f = free[q];
                                 int newrun = maxrun[q];
                                 for (int u = t; u < t + o.p; u++)
-                                    if (--f[u] == 0 && u - t < newrun) newrun = u - t;
+                                    if ((f[u] -= J.need) == 0 && u - t < newrun) newrun = u - t;
                                 if (fit && newrun != maxrun[q]) {   // narrow the rest of this word too
                                     maxrun[q] = newrun; bucket(q);
                                     if (filt) { x &= fits(w); used = true; }
@@ -914,6 +923,28 @@ struct DEngine {
         s.cv = cv; s.n_cloud = ncl; s.n_auto_off = noff;
         s.g = S.w1 * s.f1 + S.w2 * s.f2;
         s.pen_g = pen(S, s.f1, s.f2, s.cv);
+    }
+
+    // Full decode of gen into out, the schedule dispatch() builds (no `why`,
+    // no recording): the memetic GA's offspring decodes. f1/f2 are summed in
+    // decision order; callers that compare scores bit-exactly re-sum them
+    // (weighted_memetic.hpp's canon).
+    void decode_sched(const std::vector<char>& gen, DFlipWork& W, DSched& out) const {
+        const int np = (int)P.pool_type.size();
+        out.type.assign(P.n, -1); out.start.assign(P.n, -1); out.on.assign(P.n, 0); out.why.clear();
+        out.f1 = out.f2 = 0; out.cv = out.n_cloud = out.n_auto_off = 0;
+        auto decide = [&](int j, int ty, int st, int fe, double a, double b, int, int kind) {
+            out.type[j] = ty; out.start[j] = st; out.on[j] = fe > 0;
+            out.f1 += a; out.f2 += b;
+            if (kind == 2) out.cv++; else if (kind != 0) out.n_cloud++;
+            if (kind == 3) out.n_auto_off++;
+        };
+        init(gen, W.g0, W.g1, decide);
+        W.free = P.free0; W.wait.assign(F.nw, 0); W.maxrun.assign(np, 0);
+        int n_wait = 0;
+        run(0, W.free, W.wait, n_wait, gen, W.g0, W.g1, W.maxrun, nullptr, decide, [](int) { return false; });
+        out.g = S.w1 * out.f1 + S.w2 * out.f2;
+        out.pen_g = pen(S, out.f1, out.f2, out.cv);
     }
 
     // pen_g of a full decode of gen (no recording); with a finite thr, +inf
@@ -1355,8 +1386,6 @@ inline DispatchResult run_weighted_dispatch(
     const DProblem& P, double w1, double w2, double f1_cap, int seed, int n_threads,
     int K, int max_iters, int n_kicks, int kick_size, int flags_in, int ls, double mu,
     int n_mu, int kick_patience = 0, int K_max = 0) {
-    // DEngine models one unit per job: multi-node instances use the reference decoder
-    if (!P.unit) flags_in |= DF_REF_DECODE;
     py::gil_scoped_release release;
     set_num_threads(n_threads);
     const TimePoint t0 = Clock::now();

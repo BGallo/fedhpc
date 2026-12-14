@@ -357,8 +357,10 @@ PYBIND11_MODULE(_moea, m) {
            double w1, double w2, double f1_cap, int pop_size, int n_gen, int seed,
            int n_threads, int ls_moves, int restart_patience, int shortlist,
            int xover_mode, int flags, double mu, int ablate, int adapt, const std::vector<int>& nodes) {
-            // prob only seeds genomes (their on-prem / cloud split), so its unit model is harmless
-            const Problem prob = build_problem(n_jobs, job_slots, type_cap, init_occ, ablate);
+            // prob only seeds genomes (their on-prem / cloud split); its list-schedule seed
+            // holds Job.nodes units per job
+            Problem prob = build_problem(n_jobs, job_slots, type_cap, init_occ, ablate);
+            if (!nodes.empty()) prob.need = nodes;
             const DProblem P = build_dproblem(H, jobs, type_cap, init_occ, nodes);
             MemeticResult R = run_weighted_memetic(prob, P, w1, w2, f1_cap, pop_size, n_gen, seed,
                                                    n_threads, ls_moves, restart_patience, shortlist,

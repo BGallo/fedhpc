@@ -1,0 +1,8 @@
+{"name": "A_fedhpc_n100_lE_iM_mn", "solve": "lex_f1", "status": "optimal", "f1": 11221.039999758334, "f2": 14425.878, "t": 0.16342840099241585, "build_time": 0.025446282990742475, "solve_time": 0.1348900969605893}
+{"name": "A_fedhpc_n100_lE_iM_mn", "solve": "lex_f2", "status": "feasible", "f1": 23892.039999758334, "f2": 0.0, "t": 3610.5783866519923, "build_time": 1.1957306769909337, "solve_time": 3608.3855545840343}
+{"name": "A_fedhpc_n100_lE_iM_mn", "solve": "ws_0.25", "status": "optimal", "f1": 16184.039999758334, "f2": 1478.8942000000002, "t": 2063.8324218039634, "build_time": 0.2212370770284906, "solve_time": 2063.351135471952}
+{"name": "A_fedhpc_n100_lE_iM_mn", "solve": "ws_0.5", "status": "optimal", "f1": 12352.039999758334, "f2": 3998.9388000000004, "t": 2264.005298502976, "build_time": 0.09904109401395544, "solve_time": 2263.8223007460474}
+{"name": "A_fedhpc_n100_lE_iM_mn", "solve": "ws_0.75", "status": "optimal", "f1": 11680.039999758334, "f2": 5054.1915, "t": 58.59878496697638, "build_time": 0.05554806598229334, "solve_time": 58.508645399007946}
+{"name": "A_pos_n100_lE_iM_mn", "solve": "lex_f1", "status": "feasible", "f1": 44319.67, "f2": 53231.384300000005, "t": 13.931497211000078, "build_time": 0.05836843299994143, "solve_time": 13.85688581599993}
+{"name": "A_pos_n100_lE_iM_mn", "solve": "lex_f2_hint", "status": "heuristic", "f1": 346760.67000000033, "f2": 0.0, "t": 30.621368305000033, "build_time": null, "solve_time": null}
+{"name": "A_pos_n100_lE_iM_mn", "solve": "lex_f2", "status": "feasible", "f1": 306194.67, "f2": 0.0, "t": 3610.635192504, "build_time": 4.01569211900005, "solve_time": 3604.06877967}

@@ -1,0 +1,8 @@
+ M docs/literature_and_benchmarks_2026-11.md
+ M results/generated_bench/pls_ablation/stage2/rows.jsonl
+ M src/fedhpc/_ext/weighted_dispatch.hpp
+ M src/fedhpc/_ext/weighted_memetic.hpp
+ M src/fedhpc/bpc.py
+ M src/fedhpc/lp_backend.py
+ M src/fedhpc/lpfirst.py
+ M tests/test_multinode_gpu.py

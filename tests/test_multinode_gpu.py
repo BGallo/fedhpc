@@ -223,3 +223,99 @@ class TestUrgentFirstPriority:
                                           shortlist=48, pop_size=16, n_gen=20)
         inst.check_schedule(sol.assignment)
         assert sol.assignment[0][1] <= 4
+
+
+def _congested_instance(seed, n_jobs=90, capacity=16, horizon=60):
+    """Wide jobs (1-8 nodes) on two on-prem pools that cannot hold them all, a cloud type, and running jobs
+    holding several units: the dispatch decoder waits, offloads and places partial-width gaps."""
+    import random
+    rng = random.Random(seed)
+    jobs = [Job(id=j, arrival=float(rng.randint(0, 30)), exec_time=float(rng.randint(1, 9)), io_volume=0.0,
+                cpu=40.0, mem=1.0, stor=1.0, nodes=rng.choice([1, 1, 1, 2, 2, 4, 4, 8]), weight=float(rng.randint(1, 3)))
+            for j in range(n_jobs)]
+    types = [_type(0, capacity), _type(1, capacity // 2), _type(2, None, cost_vm=1.0)]
+    types[1].perf = 1.5
+    running = [RunningJob(id=1000, type_id=0, end=5, units=6), RunningJob(id=1001, type_id=1, end=9, units=3)]
+    return _inst(jobs, types, horizon=horizon, running=running)
+
+
+_CONGESTED_REFS = {}
+
+
+def _congested_refs(seed):
+    if seed not in _CONGESTED_REFS:
+        from fedhpc import moea
+        f1_T, f2_T, f1_0, f2_0 = moea.heuristic_weighted_sum_reference(_congested_instance(seed), n_threads=1)
+        _CONGESTED_REFS[seed] = dict(f1_T=f1_T, f2_T=f2_T, f1_0=f1_0, f2_0=f2_0)
+    return _CONGESTED_REFS[seed]
+
+
+class TestFastDecoderMultiNode:
+    """The fast dispatch engine (DEngine) on multi-node jobs: the same decisions as the reference decoder
+    (flags 16384), so every engine arm takes the same LS trajectory to the same schedule."""
+
+    # reference decoder, full fast decodes, restart (default), pruning, full record, late pruning, no fit filter
+    ENGINES = [16384, 32768, 0, 65536, 32768 | 65536, 262144, 524288, 1048576, 32768 | 1048576]
+
+    @pytest.mark.parametrize("lam", [0.25, 0.5, 0.75])
+    @pytest.mark.parametrize("seed", range(3))
+    def test_engines_decide_identically(self, seed, lam):
+        from fedhpc import moea
+        inst = _congested_instance(seed)
+        runs = [moea.weighted_solve_dispatch(inst, lam, flags=64 | 4096 | 8192 | e, n_kicks=4, kick_patience=0,
+                                             n_threads=1, return_stats=True, **_congested_refs(seed))
+                for e in self.ENGINES]
+        (a, sa), rest = runs[0], runs[1:]
+        inst.check_schedule(a.assignment)
+        assert sa["ls_moves"] > 0
+        for b, sb in rest:
+            assert (sb["decodes"], sb["ls_moves"]) == (sa["decodes"], sa["ls_moves"])
+            assert b.assignment == a.assignment
+            assert b.f1 == pytest.approx(a.f1, rel=1e-12) and b.f2 == pytest.approx(a.f2, rel=1e-12)
+
+    @pytest.mark.parametrize("flags", [64, 64 | 2048, 64 | 4096, 64 | 4096 | 8192 | (1 << 22)])
+    def test_default_flags_match_the_reference_decoder(self, flags):
+        from fedhpc import moea
+        inst = _congested_instance(7)
+        kw = dict(n_threads=1, **_congested_refs(7))
+        a = moea.weighted_solve_dispatch(inst, 0.5, flags=flags, **kw)
+        b = moea.weighted_solve_dispatch(inst, 0.5, flags=flags | 16384, **kw)
+        inst.check_schedule(a.assignment)
+        assert a.assignment == b.assignment
+
+    @pytest.mark.parametrize("lam,adapt,flags", [(0.25, 0, 64), (0.75, 7, 64 | 4096 | 8192),
+                                                 (0.25, 215, 12352), (0.5, 215, 12352 | (1 << 22))])
+    def test_memetic_ls_matches_the_reference_decoder(self, lam, adapt, flags):
+        from fedhpc import moea
+        inst = _congested_instance(3)
+        kw = dict(pop_size=8, n_gen=8, adapt=adapt, n_threads=1, **_congested_refs(3))
+        a = moea.weighted_solve_memetic(inst, lam, flags=flags, **kw)
+        b = moea.weighted_solve_memetic(inst, lam, flags=flags | 16384, **kw)
+        inst.check_schedule(a.assignment)
+        assert a.assignment == b.assignment
+        assert a.f1 == pytest.approx(b.f1, rel=1e-12) and a.f2 == pytest.approx(b.f2, rel=1e-12)
+
+    @pytest.mark.parametrize("adapt", [215, 215 | 8])   # 8: setting moves, scored by full decodes alone
+    @pytest.mark.parametrize("seed", range(3))
+    def test_memetic_without_cloud_matches_the_reference_decoder(self, seed, adapt):
+        # no cloud type and a short horizon: jobs miss it (cv > 0), so the fast full decodes'
+        # violation counts steer the GA too
+        import random
+        from fedhpc import moea
+        rng = random.Random(seed)
+        jobs = [_job(j, rng.randint(1, 9), nodes=rng.choice([1, 1, 2, 4, 8]), arrival=float(rng.randint(0, 10)))
+                for j in range(60)]
+        inst = _inst(jobs, [_type(0, 16), _type(1, 8)], horizon=24, running=[RunningJob(id=1000, type_id=0, end=5, units=6)])
+        moea._require_ext()
+
+        def run(flags, adapt):   # raw C++ result: the Python wrapper cannot hold unplaced jobs
+            return moea._ext.weighted_memetic(
+                n_jobs=len(inst.jobs), job_slots=moea._job_slots_ext(inst, require_unit=False),
+                type_cap=moea._type_cap(inst, require_unit=False), init_occ=moea._init_occ(inst), H=inst.horizon,
+                jobs=moea._dispatch_jobs(inst), w1=1.0, w2=0.0, pop_size=8, n_gen=8, seed=42, n_threads=1,
+                shortlist=48, flags=flags, adapt=adapt, nodes=moea._dispatch_nodes(inst))
+        asgn_a, f1_a, f2_a, _ga, sa = run(12352 | (1 << 22), adapt)
+        asgn_b, f1_b, f2_b, _gb, sb = run(12352 | (1 << 22) | 16384, adapt)
+        assert sa["cv"] > 0
+        assert (sa["cv"], asgn_a) == (sb["cv"], asgn_b)
+        assert f1_a == pytest.approx(f1_b, rel=1e-12)

@@ -1,0 +1,2 @@
+{"name": "A_pos_n100_lE_iM_s8_mn", "solve": "lex_f1", "status": "optimal", "f1": 4712.78, "f2": 6299.4484, "t": 1.2793087479994938, "build_time": 0.9638844869996319, "solve_time": 0.31286821699995926}
+{"name": "A_pos_n100_lE_iM_s8_mn", "solve": "lex_f2_hint", "status": "heuristic", "f1": 22350.779999999988, "f2": 0.0, "t": 1.729180346999783, "build_time": null, "solve_time": null}

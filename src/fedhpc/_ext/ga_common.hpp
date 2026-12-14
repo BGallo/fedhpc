@@ -126,6 +126,11 @@ struct Problem {
     // capped at PER_TYPE_K slots each, to keep every feasible type reachable
     // for congestion-relief moves while staying cheap enough to scan.
 
+    std::vector<int> need;
+    // [j] = capacity units job j holds (Job.nodes); empty = one each. Only the
+    // capacity-aware list-schedule seed reads it: the memetic GA sets it, the
+    // slot-genome GAs refuse multi-node instances (moea.require_unit_demand).
+
     std::vector<std::vector<std::array<int, 3>>> job_type_span;
     // [j] = list of {type_id, begin, end} — one entry per contiguous block of
     // job_slots[j] that shares a type_id. job_slots[j] is built type-by-type
@@ -527,6 +532,7 @@ inline Individual make_list_schedule(const Problem& prob) {
 
         for (auto& [_, j] : order) {
             const auto& slots = prob.job_slots[j];
+            const int need = prob.need.empty() ? 1 : prob.need[j];
             std::vector<int> cand_idx;  // indices with type_id == m, start ascending
             for (int k = 0; k < (int)slots.size(); k++)
                 if (slots[k].type_id == m) cand_idx.push_back(k);
@@ -540,7 +546,7 @@ inline Individual make_list_schedule(const Problem& prob) {
                 bool fits = true;
                 const int base = m * stride;
                 for (int t = s.start; t < s.start + s.p_occ; t++)
-                    if (occ[base + t] >= cap) { fits = false; break; }
+                    if (occ[base + t] + need > cap) { fits = false; break; }
                 if (fits) { chosen = k; break; }
             }
             if (chosen < 0) {
@@ -557,7 +563,7 @@ inline Individual make_list_schedule(const Problem& prob) {
             } else {
                 const SlotInfo& s = slots[chosen];
                 const int base = m * stride;
-                for (int t = s.start; t < s.start + s.p_occ; t++) occ[base + t]++;
+                for (int t = s.start; t < s.start + s.p_occ; t++) occ[base + t] += need;
             }
             ind.genes[j] = chosen;
         }

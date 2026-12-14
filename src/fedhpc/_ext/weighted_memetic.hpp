@@ -36,10 +36,11 @@
  * priority decode without the deadline offload (as the dispatch ILS's EDF
  * start), else their deadline bit applies as for any other priority.
  *
- * Decoding: the local search decodes with DEngine (one DFast table per priority
+ * Decoding: the local search and the full decodes (population, crossover /
+ * mutation children, setting moves) use DEngine (one DFast table per priority
  * scalar and deadline mode), as weighted_solve_dispatch does; same decisions as
- * the reference decoder. Serial-SGS individuals and the crossover/mutation
- * decodes use the reference decoder.
+ * the reference decoder, multi-node jobs included. Serial-SGS individuals and
+ * DF_REF_DECODE use the reference decoder.
  *
  * The heuristic seeds of ga_common are mapped to genomes by type class
  * (cloud type → 1, on-prem → 0), as are make_random individuals. Every flag
@@ -149,8 +150,6 @@ inline MemeticResult run_weighted_memetic(
     const Problem& prob, const DProblem& P, double w1, double w2, double f1_cap,
     int pop_size, int n_gen, int seed, int n_threads, int ls_moves, int restart_patience,
     int shortlist, int xover_mode, int flags, double mu, int ablate, int adapt) {
-    // DEngine models one unit per job: multi-node instances use the reference decoder
-    if (!P.unit) flags |= DF_REF_DECODE;
     py::gil_scoped_release release;
     set_num_threads(n_threads);
     const TimePoint t0 = Clock::now();
@@ -234,7 +233,24 @@ inline MemeticResult run_weighted_memetic(
     auto fast_of = [&](const MInd& x) -> const DFast* {
         return FF[2 * x.mu + !(fl(x) & DF_NO_DEADLINE)].get();
     };
-    auto run_decode = [&](MInd& x, DWork& W) { decode(P, SS[x.mu], x.gen, fl(x), W, x.s); canon(P, SS[x.mu], x.s); };
+    // Full decodes (population, offspring, setting moves): DEngine when the LS
+    // would use it for this individual's settings (dispatch decoder, no
+    // DF_REF_DECODE), else the reference decoder; the same schedule either way.
+    std::vector<DFlipWork> dfw(nt);
+    auto run_decode = [&](MInd& x, DWork& W) {
+        const int f = fl(x);
+        const DFast* F = fast_of(x);
+        if (F && !(f & (DF_REF_DECODE | DF_SERIAL | DF_BEST_OF | DF_WHY))) {
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            DEngine(P, SS[x.mu], *F, f).decode_sched(x.gen, dfw[tid], x.s);
+        } else {
+            decode(P, SS[x.mu], x.gen, f, W, x.s);
+        }
+        canon(P, SS[x.mu], x.s);
+    };
 
     // Decode + capped local search of one individual on this thread; with
     // MA_LS_MOVES a setting step is taken at each local optimum (one move).
