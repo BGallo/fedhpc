@@ -1,5 +1,9 @@
 # Where the BPC and LP-first solvers fit: literature, benchmarks, positioning (2026-11-26)
 
+The [December literature review](literature_review_exact_scheduling_2026-12.md)
+compares the current implementations with published algorithms component by
+component and identifies the closest offline cloud-bursting baseline.
+
 A companion to `research_plan_2026-11.md`. That plan ranks the thesis avenues
 (A: near-integrality theory, B: exact bi-objective search, C: Rm||TWCT+TMUC).
 This note answers different questions:
@@ -197,14 +201,13 @@ we don't model. Lower priority.
   - warm-starting lower bound sets: Forget, Gadegaard & Nielsen, *EJOR* 302(3)
     (2022) ([IDEAS](https://ideas.repec.org/a/eee/ejores/v302y2022i3p909-924.html));
   - warm-starting scalarisations ([arXiv 2507.21933](https://arxiv.org/abs/2507.21933)).
-- **No paper turned up that reuses columns across the scalarised
-  subproblems**, which this repo already does (one column pool and schedule
-  list per Pareto search), nor any that proves Pareto points with a
-  reduced-cost certificate instead of a MIP. With the measured numbers
-  (thousands of proven points at 964 and 3340 jobs), plan item B is a
-  credible *INFORMS JoC* or *Math. Prog. Computation* paper. The search for
-  "column reuse in criterion-space search" was thin, so check reference lists
-  before claiming priority.
+- Sarpong, Artigues and Jozefowiez (2015, §2.3.3) already reuse useful
+  columns across ε-scalarizations to compute an LP lower-bound set. FED-HPC
+  reuses schedules and columns across integer subproblems. The recorded
+  frontier experiments give thousands of proven points on the 964-job
+  trace, and the 3340-job results here concern scalarized solves.
+  [Sarpong et al.](https://www.numdam.org/item/10.1051/ro/2014054.pdf) ·
+  [December review](literature_review_exact_scheduling_2026-12.md)
 
 ## 3. Benchmark instance libraries
 

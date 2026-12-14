@@ -1,5 +1,4 @@
-"""LP/MIP backends for :mod:`fedhpc.lpfirst`'s restricted masters and
-placement MIPs: Gurobi (default) and HiGHS (``highspy``, licence-free).
+"""Sparse LP and MIP backends for the scheduling engines.
 
 The interface is the little column generation needs: rows with bounds,
 columns added in batches as CSC slices, an LP solve with row duals, and a
@@ -27,7 +26,9 @@ def make(name: str, threads: int = 0):
         return HighsBackend(threads)
     if name == "fedlp":
         return FedlpBackend(threads)
-    raise ValueError(f"unknown LP backend {name!r} (gurobi, highs, fedlp)")
+    if name == "fedmip":
+        return FedmipBackend(threads)
+    raise ValueError(f"unknown solver backend {name!r} (gurobi, highs, fedlp, fedmip)")
 
 
 def available(name: str) -> bool:
@@ -37,7 +38,11 @@ def available(name: str) -> bool:
         elif name == "highs":
             import highspy  # noqa: F401
         elif name == "fedlp":
-            from . import _fedlp  # noqa: F401
+            from .mip._native import _fedlp
+            return _fedlp is not None
+        elif name == "fedmip":
+            from .mip._native import _fedmip
+            return _fedmip is not None and hasattr(_fedmip, "solve")
         else:
             return False
     except ImportError:
@@ -230,9 +235,10 @@ class HighsBackend:
         import highspy
         self.hs = highspy
         h = self.h = highspy.Highs()
+        self.threads = int(threads)
         h.setOptionValue("output_flag", False)
-        if threads:
-            h.setOptionValue("threads", int(threads))
+        if self.threads:
+            h.setOptionValue("threads", self.threads)
         self.n_rows = 0
         self.n_cols = 0
         self.integer = False
@@ -276,9 +282,19 @@ class HighsBackend:
             return "limit"
         return "other"
 
+    def run(self) -> None:
+        status = self.h.run()
+        reset = getattr(self.h, "resetThreadScheduler", None)
+        if (self.threads and reset is not None and status == self.hs.HighsStatus.kError
+                and self.h.getModelStatus() == self.hs.HighsModelStatus.kNotset):
+            # A previous solver on this thread can have initialized HiGHS
+            # with a different worker count, even if it has been disposed.
+            reset(True)
+            self.h.run()
+
     def solve_lp(self) -> str:
         self.h.setOptionValue("solver", "simplex")
-        self.h.run()
+        self.run()
         st = self._status()
         if st != "optimal" and self.h.getModelStatus() in (
                 self.hs.HighsModelStatus.kNotset, self.hs.HighsModelStatus.kSolveError,
@@ -287,7 +303,7 @@ class HighsBackend:
             # next to costs scaled to 1e4 per unit) sometimes ends in kError;
             # from scratch it solves (B_fedhpc_n100_lE_iH, f2 at f1_T).
             self.h.clearSolver()
-            self.h.run()
+            self.run()
             st = self._status()
         self.last_status = self.h.modelStatusToString(self.h.getModelStatus())
         return "optimal" if st == "optimal" else "other"
@@ -310,7 +326,7 @@ class HighsBackend:
                 h.setSolution(len(idx), idx, val)      # sparse start (HiGHS >= 1.8)
             except TypeError:
                 pass
-        h.run()
+        self.run()
         st = self._status()
         if st == "optimal" and not self.has_solution():
             return "infeasible"
@@ -346,7 +362,10 @@ class FedlpBackend:
     name = "fedlp"
 
     def __init__(self, threads: int = 0):
-        from . import _fedlp
+        from .mip._native import _fedlp
+
+        if _fedlp is None:
+            raise ImportError("the _fedlp extension is not built")
         self._fedlp = _fedlp
         self.lp = None
         self._sense: list[str] = []
@@ -419,3 +438,166 @@ class FedlpBackend:
 
     def write(self, path: str) -> None:
         raise NotImplementedError
+
+
+class FedmipBackend(FedlpBackend):
+    """Collect the integer master in its LP's sparse format.
+
+    The native Python interface accepts neither a MIP start nor a focus
+    setting. The objective cutoff is an explicit row of the exported model.
+    """
+
+    name = "fedmip"
+
+    def __init__(self, threads: int = 0):
+        super().__init__(threads)
+        self.threads = threads or 1
+        self._integrality = []
+        self._result = None
+
+    def add_cols(self, cost, ub, integer, starts, index, value) -> None:
+        super().add_cols(cost, ub, np.zeros(len(cost), dtype=bool), starts, index, value)
+        self._integrality.append(np.asarray(integer, dtype=bool))
+
+    def solve_lp(self):
+        raise NotImplementedError("choose FedLP or HiGHS for the LP master")
+
+    def solve_mip(self, *, time_limit, cutoff, gap_abs, int_tol=1e-9, focus=0, start=None):
+        self._ensure()
+        integer = np.concatenate(self._integrality) if self._integrality else np.zeros(0, bool)
+        problem = mip_from_lp(self.lp, integer, cutoff=cutoff)
+        from .mip import solve
+
+        self._result = solve(problem, time_limit=max(0.0, time_limit), verbose=False,
+                             gap_rel=0.0, gap_abs=gap_abs, threads=self.threads)
+        if self._result.x is not None and not problem.is_feasible(self._result.x):
+            self._result = None
+            return "limit"
+        if self._result.status == "infeasible":
+            return "infeasible"
+        return "optimal" if self._result.status == "optimal" and self.has_solution() else "limit"
+
+    def has_solution(self) -> bool:
+        return self._result is not None and self._result.x is not None
+
+    def objective(self) -> float:
+        return self._result.objective
+
+    def col_values(self) -> np.ndarray:
+        return self._result.x
+
+
+class HighsPathLP:
+    """HiGHS implementation of the sparse LP interface used by path pricing."""
+
+    def __init__(self, sense, rhs):
+        self.backend = HighsBackend(1)
+        rhs = np.asarray(rhs, dtype=float)
+        self.backend.add_rows(np.where(np.asarray(sense) == "<", -INF, rhs), rhs)
+        self.h = self.backend.h
+
+    def add_column(self, cost, lb, ub, index, value):
+        return self.add_columns([cost], [lb], [ub], [0, len(index)], index, value)
+
+    def add_columns(self, cost, lb, ub, start, index, value):
+        first = self.backend.n_cols
+        self.backend.add_cols(cost, ub, np.zeros(len(cost), dtype=bool), start, index, value)
+        for i in np.flatnonzero(lb):
+            self.set_bounds(first + int(i), lb[i], ub[i])
+        return first
+
+    def set_bounds(self, col, lo, hi):
+        self.h.changeColBounds(col, lo, hi)
+
+    def remove_columns(self, cols):
+        # Keep IDs stable for the other paths still held by the master.
+        for col in cols:
+            self.set_bounds(col, 0.0, 0.0)
+
+    def export_model(self):
+        self.h.ensureColwise()
+        lp = self.h.getLp()
+        a = lp.a_matrix_
+        return dict(row_lo=lp.row_lower_, row_hi=lp.row_upper_, obj=lp.col_cost_,
+                    lb=lp.col_lower_, ub=lp.col_upper_, start=a.start_, idx=a.index_,
+                    val=a.value_, alive=np.ones(lp.num_col_, dtype=bool))
+
+    def solve(self):
+        self.backend.solve_lp()
+        status = self.backend._status()
+        if status == "other":
+            # Some big-M path masters fail after HiGHS presolve/postsolve.
+            # Retry the same LP from a cold basis with presolve disabled.
+            self.h.clearSolver()
+            self.h.setOptionValue("presolve", "off")
+            self.backend.run()
+            status = self.backend._status()
+            self.backend.last_status = self.h.modelStatusToString(self.h.getModelStatus())
+        return status
+
+    @property
+    def objective(self):
+        return self.backend.objective()
+
+    def x(self):
+        return self.backend.col_values()
+
+    def duals(self):
+        return self.backend.row_duals()
+
+    def reduced_costs(self):
+        return np.asarray(self.h.getSolution().col_dual)
+
+    def basic_columns(self):
+        return np.asarray(self.h.getBasis().col_status) == self.backend.hs.HighsBasisStatus.kBasic
+
+    def iterations(self):
+        return self.h.getInfo().simplex_iteration_count
+
+
+def mip_from_lp(lp, integer=None, *, cutoff=INF, fixed_zero=()):
+    """Convert a sparse LP master to a MIP without changing the LP."""
+    from scipy import sparse
+
+    from .mip import MipProblem
+
+    data = lp.export_model()
+    cost = np.asarray(data["obj"], dtype=float)
+    lo, hi = np.asarray(data["row_lo"]), np.asarray(data["row_hi"])
+    matrix = sparse.csc_matrix((data["val"], data["idx"], data["start"]),
+                               shape=(len(lo), len(cost)))
+    lb, ub = np.array(data["lb"], copy=True), np.array(data["ub"], copy=True)
+    dead = ~np.asarray(data["alive"], dtype=bool)
+    lb[dead] = ub[dead] = 0.0
+    fixed_zero = list(fixed_zero)
+    ub[fixed_zero] = 0.0
+    if integer is None:
+        integer = np.ones(len(cost), dtype=bool)
+        integer[fixed_zero] = False
+    if math.isfinite(cutoff):
+        matrix = sparse.vstack((matrix, sparse.csr_matrix(cost.reshape(1, -1))), format="csr")
+        lo, hi = np.r_[lo, -INF], np.r_[hi, cutoff]
+    return MipProblem(matrix, lo, hi, lb, ub, cost, integer)
+
+
+def highs_problem_backend(problem, threads=1):
+    """Load a sparse model already assembled in native model format."""
+    backend = HighsBackend(threads)
+    backend.add_rows(problem.row_lo, problem.row_hi)
+    matrix = problem.csc
+    backend.add_cols(problem.c, problem.ub, problem.integer, matrix.indptr,
+                     matrix.indices, matrix.data)
+    idx = np.flatnonzero(problem.lb).astype(np.int32)
+    if len(idx):
+        backend.h.changeColsBounds(len(idx), idx, problem.lb[idx], problem.ub[idx])
+    return backend
+
+
+def solve_highs_problem(problem, *, time_limit, threads=1, gap_abs=0.0):
+    """Solve a sparse MIP already assembled in native model format."""
+    backend = highs_problem_backend(problem, threads)
+    status = backend.solve_mip(time_limit=time_limit, cutoff=INF, gap_abs=gap_abs)
+    values = backend.col_values() if backend.has_solution() else None
+    if values is not None and not problem.is_feasible(values):
+        return "limit", None
+    return status, values

@@ -145,8 +145,10 @@ branch on class counts. Each node also rebuilds its LP from scratch
 
 Backends
 --------
-``LPFirstOptions.backend`` picks Gurobi or HiGHS (:mod:`fedhpc.lp_backend`)
-for every LP and MIP. Columns go in as CSC batches. HiGHS's duals give the
+``LPFirstOptions.backend`` selects Gurobi, HiGHS, or FedMIP for placement
+MIPs. With FedMIP the LP master defaults to FedLP, and
+``LPFirstOptions.lp_backend`` can select another LP backend. Columns go in
+as CSC batches. HiGHS's duals give the
 same Lagrangian bound (``tests/test_lp_backend.py``). Measured on the
 B_pos_n100_lE_iM master (4.5 k rows, 141 k columns, 4 threads): the LP from
 scratch takes 15.5 s with HiGHS and 6.5 s with Gurobi. At 180 s the MIP has
@@ -1390,6 +1392,8 @@ def solve_lpfirst(
     the final LP and of every schedule found, for the next solve.
     """
     opts = options or LPFirstOptions()
+    if opts.backend == "fedmip" and opts.lp_backend is None:
+        opts = replace(opts, lp_backend="fedlp")
     t0 = time.perf_counter()
     deadline = None if time_limit is None else t0 + time_limit
     st = stats if stats is not None else {}

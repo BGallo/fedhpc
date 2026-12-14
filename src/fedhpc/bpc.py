@@ -199,7 +199,7 @@ are active):
   perturbation plus phase-1 clean-up, and scaled dual tolerances.
 
   The compiled column generation reaches the LP only through a master
-  interface (``_GurobiMaster`` / ``_FedlpMaster``: ``solve``, ``duals``,
+  interface (``_GurobiMaster`` / ``_SparsePathMaster``: ``solve``, ``duals``,
   ``values``, ``add_columns``, ``keep``, ``integer_heuristic``). The
   integer heuristic still uses Gurobi, over the current columns.
 
@@ -686,12 +686,8 @@ from gurobipy import GRB
 
 from . import formulations
 from .data import Instance, Job
+from .mip._native import _fedlp
 from .model import Solution, grid_floor
-
-try:
-    from . import _fedlp  # type: ignore[attr-defined]
-except ImportError:  # extension not built: Gurobi masters only
-    _fedlp = None
 
 try:
     from . import _bpcprice  # type: ignore[attr-defined]
@@ -1561,7 +1557,9 @@ class PricingOptions:
     Gurobi otherwise) or ``"auto"``: fedlp for masters of at most
     ``_FEDLP_MAX_ROWS`` rows (the largest measured, rm_M10N50_1, has 570;
     past ~128 rows fedlp switches to its sparse product-form factor), else
-    Gurobi. The integer heuristic always uses Gurobi.
+    Gurobi. An explicit HiGHS master also supports compiled pricing without
+    subset-row cuts. The integer heuristic accepts Gurobi, HiGHS, or FedMIP.
+    HiGHS and FedMIP use an export of the sparse LP master.
 
     ``warm_nodes`` — with fedlp masters, keep one master for the whole
     search: each node re-targets its column and ``z_m`` bounds and
@@ -1599,6 +1597,7 @@ class PricingOptions:
     master: str = "auto"
     warm_nodes: bool = False
     purge_checks: int = 0
+    heuristic_backend: str = "gurobi"
 
 
 # Used wherever no ``pricing`` argument is given (e.g. under pareto.py's
@@ -1979,7 +1978,7 @@ class _RmpState:
     # columns taken out of the RMP by purging (_run_cg_compiled): still
     # inherited by children and pooled, and pricing may regenerate them
     purged: list[Column] = field(default_factory=list)
-    # the LP behind the rows above (_GurobiMaster or _FedlpMaster); the
+    # the LP behind the rows above (_GurobiMaster or _SparsePathMaster); the
     # compiled column generation goes through it only
     master: object = None
     bound_rhs: tuple = (None, None)     # right-hand sides of bound1 / bound2
@@ -2090,14 +2089,15 @@ def _build_rmp(
     per-job rows alone do not. Only the compiled pricing prices its dual.
 
     ``master="fedlp"`` builds the same rows and columns in fedlp instead
-    (:func:`_build_rmp_fedlp`; no subset-row cuts) and returns its
-    :class:`_FedlpMaster` in place of the Gurobi model."""
+    (:func:`_build_sparse_rmp`; no subset-row cuts) and returns its
+    :class:`_SparsePathMaster` in place of the Gurobi model."""
     prep = prep or _prepare(inst)
-    if master == "fedlp":
+    if master in ("fedlp", "highs"):
         if cuts or lm_cuts:
-            raise ValueError("the fedlp master does not take subset-row cuts")
-        return _build_rmp_fedlp(inst, weight1, weight2, bound1_value, bound2_value, big_m,
-                                extra_columns, forbidden_types, forced_types, prep, activation)
+            raise ValueError("the sparse path masters do not take subset-row cuts")
+        return _build_sparse_rmp(inst, weight1, weight2, bound1_value, bound2_value, big_m,
+                                extra_columns, forbidden_types, forced_types, prep, activation,
+                                backend=master)
     formulations.configure_env()
     mdl = gp.Model("bpc-rmp", env=formulations._shared_env)
     mdl.setParam("OutputFlag", 0)
@@ -2237,12 +2237,11 @@ def _fixed_cost_rows(inst: Instance, prep: _Prep, activation: bool):
     return links, act
 
 
-def _build_rmp_fedlp(inst, weight1, weight2, bound1_value, bound2_value, big_m, extra_columns,
-                     forbidden_types, forced_types, prep, activation):
-    """:func:`_build_rmp`'s master in fedlp: the same rows and columns, in
-    the same order. Rows are integer indices in the returned state."""
-    if _fedlp is None:
-        raise RuntimeError("the _fedlp extension is not built")
+def _build_sparse_rmp(inst, weight1, weight2, bound1_value, bound2_value, big_m, extra_columns,
+                     forbidden_types, forced_types, prep, activation, backend="fedlp"):
+    """Build the common sparse path master with indexed rows."""
+    from .lp_backend import HighsPathLP
+
     sense, rhs = [], []
 
     def row(sn, b):
@@ -2257,9 +2256,14 @@ def _build_rmp_fedlp(inst, weight1, weight2, bound1_value, bound2_value, big_m, 
     activation_rows = {m: row("<", 0.0) for m in act}
     state = _RmpState(coverage=coverage, fleet=fleet, bound1=bound1, bound2=bound2, art={},
                       fixed_link=fixed_link, activation=activation_rows, unbounded=prep.unbounded)
-    lp = _fedlp.Solver(sense, rhs)
-    m = _FedlpMaster(lp, state, (inst, weight1, weight2, bound1_value, bound2_value, big_m,
-                                 forbidden_types, forced_types, prep, activation))
+    if backend == "fedlp":
+        if _fedlp is None:
+            raise RuntimeError("the _fedlp extension is not built")
+        lp = _fedlp.Solver(sense, rhs)
+    else:
+        lp = HighsPathLP(sense, rhs)
+    m = _SparsePathMaster(lp, state, (inst, weight1, weight2, bound1_value, bound2_value, big_m,
+                                 forbidden_types, forced_types, prep, activation), backend)
     state.master = m
     state.bound_rhs = (bound1_value, bound2_value)
     for j in inst.jobs:   # artificials
@@ -2347,15 +2351,13 @@ class _GurobiMaster:
         return _rmp_heuristic_on_copy(self.model, state, inst, w1, w2, b1, b2, time_limit)
 
 
-class _FedlpMaster:
-    """The restricted master in fedlp (:func:`_build_rmp_fedlp`). Columns
-    are added in CSC batches; the integer heuristic builds a Gurobi master
-    over the current columns."""
+class _SparsePathMaster:
+    """The FedLP or HiGHS path master with batched sparse columns."""
+    heuristic_backend = "gurobi"
 
-    kind = "fedlp"
-
-    def __init__(self, lp, state: _RmpState, args: tuple):
+    def __init__(self, lp, state: _RmpState, args: tuple, backend="fedlp"):
         self.lp, self.args = lp, args
+        self.kind = backend
         self._cov = np.array(list(state.coverage.values()), dtype=np.int64)
         self._fleet = np.array(list(state.fleet.values()), dtype=np.int64)
         self._link = np.array(list(state.fixed_link.values()), dtype=np.int64)
@@ -2364,6 +2366,13 @@ class _FedlpMaster:
 
     def solve(self, state: _RmpState) -> tuple[float, int]:
         lp = self.lp
+        if self.kind == "highs":
+            status = lp.solve()
+            if status == "infeasible":
+                raise _RmpInfeasible
+            if status != "optimal":
+                raise RuntimeError(f"BPC RMP LP (HiGHS) not optimal: {lp.backend.last_status}")
+            return lp.objective, lp.iterations()
         lp.reset_stats()
         st = lp.solve()
         if st == int(_fedlp.Status.INFEASIBLE):
@@ -2460,12 +2469,26 @@ class _FedlpMaster:
 
     def basis_and_rc(self, state: _RmpState):
         ids = np.asarray(state.vars, dtype=np.int64)
-        return (self.lp.basis_status()[ids] == 0).tolist(), self.lp.reduced_costs()[ids].tolist()
+        basic = (self.lp.basis_status() == 0 if self.kind == "fedlp" else self.lp.basic_columns())
+        return basic[ids].tolist(), self.lp.reduced_costs()[ids].tolist()
 
     def integer_heuristic(self, state: _RmpState, time_limit: float, in_place: bool):
-        """The RMP integer heuristic on a Gurobi master over the current
-        columns (fedlp has no MIP)."""
+        """Solve a restricted MIP to obtain a feasible scheduling incumbent."""
         inst, w1, w2, b1, b2, big_m, forbidden_types, forced_types, prep, activation = self.args
+        if self.heuristic_backend != "gurobi":
+            from . import lp_backend
+            from .mip import solve
+
+            start = time.perf_counter()
+            problem = lp_backend.mip_from_lp(self.lp, fixed_zero=state.art.values())
+            limit = max(0.0, time_limit - (time.perf_counter() - start))
+            if self.heuristic_backend == "fedmip":
+                values = solve(problem, time_limit=limit, verbose=False, gap_rel=0.0, gap_abs=0.0).x
+            else:
+                _, values = lp_backend.solve_highs_problem(problem, time_limit=limit)
+            if values is None or not problem.is_feasible(values):
+                return None
+            return _rmp_assignment(state.columns, values[state.vars], inst, w1, w2, b1, b2)
         cols = (state.columns if not self._closed else
                 [c for c, v in zip(state.columns, state.vars) if v not in self._closed])
         mdl, gstate = _build_rmp(inst, w1, w2, b1, b2, big_m, extra_columns=cols,
@@ -2997,14 +3020,19 @@ def _rmp_integer_heuristic(
     mdl.optimize()
     if mdl.SolCount == 0 or sum(v.X for v in state.art.values()) > 1e-6:
         return None
+    return _rmp_assignment(state.columns, [v.X for v in state.vars], inst, weight1, weight2,
+                           bound1_value, bound2_value)
+
+
+def _rmp_assignment(columns, values, inst, weight1, weight2, bound1_value, bound2_value):
     assignment: dict[int, tuple[int, int]] = {}
-    for col, var in zip(state.columns, state.vars):
-        if var.X > 0.5:
+    for col, value in zip(columns, values):
+        if value > 0.5:
             for job_id, start in col.jobs:
                 if job_id in assignment:
                     return None
                 assignment[job_id] = (col.type_id, start)
-    if len(assignment) != len(inst.jobs):
+    if len(assignment) != len(inst.jobs) or inst.schedule_violations(assignment):
         return None
     completion = {jid: t + inst.p_occ[jid, mid] for jid, (mid, t) in assignment.items()}
     f1, f2 = inst.f1_of(completion), inst.f2_of(assignment)
@@ -3081,7 +3109,7 @@ def _solve_node(
     order). ``step``/``incumbent_cb`` — see :func:`_run_cg_compiled`.
     ``shared`` — the search's persistent fedlp master: the first node builds
     it, later ones re-target its column and ``z_m`` bounds to their branching
-    decisions (:meth:`_FedlpMaster.retarget`) and warm-start from the last
+    decisions (:meth:`_SparsePathMaster.retarget`) and warm-start from the last
     basis instead of rebuilding.
     Every node's master holds all of them; at depth up to
     ``opts.sr_depth`` the node separates more (:func:`_separate_lm_src`) and
@@ -3099,6 +3127,13 @@ def _solve_node(
         n_rows = (len(inst.jobs) + sum(len(prep.releases[m]) for m in prep.path_types)
                   + (bound1_value is not None) + (bound2_value is not None) + len(links) + len(act))
         use_fedlp = n_rows <= _FEDLP_MAX_ROWS
+    if opts.heuristic_backend not in ("gurobi", "highs", "fedmip"):
+        raise ValueError(f"unknown BPC integer heuristic backend {opts.heuristic_backend!r}")
+    use_highs = opts.master == "highs" and _compiled(opts, cuts) and not lm_cuts and opts.sr_cuts == 0
+    if opts.master == "highs" and not use_highs:
+        raise ValueError("the HiGHS path master needs compiled pricing without subset-row cuts")
+    if opts.heuristic_backend != "gurobi" and not (use_fedlp or use_highs):
+        raise ValueError("the selected BPC integer heuristic needs a sparse master without cuts")
     persistent = use_fedlp and shared is not None and opts.warm_nodes
     if persistent and "state" in shared:
         state = shared["state"]
@@ -3115,9 +3150,11 @@ def _solve_node(
                                  forbidden_types=forbidden_types, forced_types=forced_types,
                                  cuts=cuts, prep=prep, activation=_compiled(opts, cuts),
                                  lm_cuts=tuple(lm_cuts) if _compiled(opts, cuts) else (),
-                                 master="fedlp" if use_fedlp else "gurobi")
+                                 master="fedlp" if use_fedlp else "highs" if use_highs else "gurobi")
         if persistent:
             shared["state"] = state
+    if use_fedlp or use_highs:
+        state.master.heuristic_backend = opts.heuristic_backend
 
     def generate() -> _CGResult:
         return _run_column_generation(
