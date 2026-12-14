@@ -129,6 +129,39 @@ class _Capacity:
                 return t
         return None
 
+    def latest_start(self, jid: int, mid: int) -> int | None:
+        """Latest feasible start slot for job ``jid`` on type ``mid``, or
+        ``None`` if it cannot fit before the horizon."""
+        rng = self.inst.T[jid, mid]
+        t = rng.stop - 1
+        if self.cap[mid] is None:
+            return t if t >= rng.start else None
+        p = self.inst.p_occ[jid, mid]
+        q = self._units(jid)
+        row, c, fs = self.occ[mid], self.cap[mid], self.full[mid]
+        while t >= rng.start:
+            if q > 1:
+                bad = next((s for s in range(t + p - 1, t - 1, -1) if row[s] + q > c), None)
+            else:
+                i = bisect.bisect_left(fs, t + p) - 1
+                bad = fs[i] if i >= 0 and fs[i] >= t else None
+            if bad is None:
+                return t
+            t = bad - p                               # end just before the blocking slot
+        return None
+
+    def remove(self, jid: int, mid: int, t: int) -> None:
+        """Undo :meth:`place`."""
+        if self.cap[mid] is None:
+            return
+        row, c, fs = self.occ[mid], self.cap[mid], self.full[mid]
+        q = self._units(jid)
+        for s in range(t, t + self.inst.p_occ[jid, mid]):
+            before = row[s]
+            row[s] -= q
+            if before >= c > row[s]:
+                fs.pop(bisect.bisect_left(fs, s))
+
     def place(self, jid: int, mid: int, t: int) -> None:
         """Commit job ``jid`` to type ``mid`` starting at ``t``."""
         if self.cap[mid] is None:
@@ -277,6 +310,73 @@ def onprem_only_spt(inst: Instance) -> Solution:
         state.place(jid, mid, t)
         assignment[jid] = (mid, t)
 
+    return make_solution(inst, assignment)
+
+
+def onprem_only_spt_late(inst: Instance, *, max_rounds: int = 200, shift_passes: int = 3) -> Solution:
+    """List-schedule on the on-prem pools only, a tighter min-f1 free schedule
+    than :func:`onprem_only_spt` on congested instances.
+
+    SPT (shortest on-prem occupancy first, then arrival) at the earliest
+    completion; the jobs that no longer fit are moved ahead of the SPT list
+    and placed as late as their window allows, longest first, and the list is
+    rebuilt until every job fits (or ``max_rounds``). Late placement keeps the
+    front of the horizon for the short jobs, whose turnaround dominates f1.
+    Then left-shift passes move each job, in start order, to its earliest
+    completion on any on-prem type; no job moves later, so f1 only falls.
+
+    Least-slack order (:func:`onprem_only_spt`) instead runs the long jobs
+    first: on the congested generated instances (``B_pos_n100``, 3340 jobs)
+    its f1 is 100-240 % above the exact min-f1 free schedule, this one's
+    0.5-6.5 % (2026-12-14, MOSPACE review GA reference study). Partial when
+    some job fits nowhere on premises.
+    """
+    onprem = _onprem_ids(inst)
+    feas = {j.id: [m for m in inst.F[j.id] if m in onprem] for j in inst.jobs}
+    pmin = {jid: min(inst.p_occ[jid, m] for m in ms) for jid, ms in feas.items() if ms}
+    arr = {j.id: j.arrival for j in inst.jobs}
+    spt = sorted(pmin, key=lambda jid: (pmin[jid], arr[jid], jid))
+
+    def best_of(state, jid, late):
+        best = None
+        for mid in feas[jid]:
+            t = state.latest_start(jid, mid) if late else state.earliest_start(jid, mid)
+            if t is not None and (best is None or t + inst.p_occ[jid, mid] < best[0]):
+                best = (t + inst.p_occ[jid, mid], t, mid)
+        return best
+
+    promoted: list[int] = []
+    for _round in range(max_rounds):
+        state = _Capacity.fresh(inst)
+        assignment: dict[int, tuple[int, int]] = {}
+        missed: list[int] = []
+        pset = set(promoted)
+        for jid in promoted + [j for j in spt if j not in pset]:
+            best = best_of(state, jid, jid in pset)
+            if best is None:
+                missed.append(jid)
+                continue
+            state.place(jid, best[2], best[1])
+            assignment[jid] = (best[2], best[1])
+        new = [j for j in missed if j not in pset]
+        if not missed or not new:
+            break
+        promoted += sorted(new, key=lambda jid: -pmin[jid])
+
+    for _pass in range(shift_passes):
+        moved = False
+        for jid in sorted(assignment, key=lambda j: (assignment[j][1], j)):
+            mid0, t0 = assignment[jid]
+            state.remove(jid, mid0, t0)
+            best = best_of(state, jid, False)
+            if best is None or best[0] >= t0 + inst.p_occ[jid, mid0]:
+                best = (t0 + inst.p_occ[jid, mid0], t0, mid0)
+            state.place(jid, best[2], best[1])
+            if (best[2], best[1]) != (mid0, t0):
+                assignment[jid] = (best[2], best[1])
+                moved = True
+        if not moved:
+            break
     return make_solution(inst, assignment)
 
 

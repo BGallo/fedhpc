@@ -176,11 +176,40 @@ class TestDispatchHeuristics:
             sol = moea.weighted_solve_memetic(inst, 1.0, n_threads=1, **self.GA)
             assert sol.f1 <= 1.10 * solve_f1(inst).f1
 
-    def test_reference_points_come_from_the_dispatch_ils(self):
+    @pytest.mark.parametrize("estimators", [None, "ga_mid", "dispatch", ("dispatch", "greedy")])
+    def test_reference_points(self, estimators):
         from fedhpc import moea
         inst = _random_instance(1)
-        f1_T, f2_T, f1_0, f2_0 = moea.heuristic_weighted_sum_reference(inst, n_threads=1)
+        kw = {} if estimators is None else dict(estimators=estimators)
+        f1_T, f2_T, f1_0, f2_0 = moea.heuristic_weighted_sum_reference(inst, n_threads=1, **kw)
         assert f1_T <= f1_0 and f2_0 <= f2_T
+
+    def test_reference_points_take_the_best_estimator_on_each_point(self):
+        from fedhpc import moea
+        inst = _congested_instance(0)
+        best = moea.heuristic_weighted_sum_reference(inst, n_threads=1)
+        for name in ("ga_mid", "dispatch", "greedy"):
+            one = moea.heuristic_weighted_sum_reference(inst, n_threads=1, estimators=name)
+            assert best[0] <= one[0] + 0.5                       # f1_T
+            assert (best[3], best[2]) <= (one[3] + 1e-9, one[2] + 1e-6) or best[3] < one[3]   # (f2_0, f1_0)
+
+    def test_reference_points_refuse_unknown_estimator(self):
+        from fedhpc import moea
+        with pytest.raises(ValueError):
+            moea.heuristic_weighted_sum_reference(_random_instance(1), estimators="nope")
+
+    @pytest.mark.parametrize("seed", range(6))
+    def test_onprem_only_late_is_valid_on_wide_jobs(self, seed):
+        """Latest-start placement, removal and left shifts with multi-node jobs and running jobs."""
+        from fedhpc import baselines, moea
+        for inst in (_random_instance(seed), _congested_instance(seed)):
+            sol = baselines.onprem_only_spt_late(inst)
+            assert not inst.schedule_violations(sol.assignment, complete=False)   # partial when on-prem is short
+            onprem = baselines._onprem_ids(inst)
+            assert all(mid in onprem for mid, _t in sol.assignment.values())
+            if len(sol.assignment) == len(inst.jobs) and sol.f2 == 0:   # a free cost-first candidate
+                _f1_T, _f2_T, f1_0, f2_0 = moea.heuristic_weighted_sum_reference(inst, n_threads=1)
+                assert f2_0 == 0 and f1_0 <= sol.f1 + 1e-6
 
     def test_the_sgs_heuristics_refuse(self):
         from fedhpc import moea

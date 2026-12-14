@@ -19,6 +19,7 @@ from conftest import capacity_violations
 from fedhpc.baselines import (
     greedy_earliest_completion,
     onprem_only_spt,
+    onprem_only_spt_late,
     threshold_bursting,
     threshold_bursting_sweep,
 )
@@ -73,6 +74,12 @@ class TestValidity:
         greedy = greedy_earliest_completion(real_inst)
         burst0 = threshold_bursting(real_inst, 0)
         assert greedy.f1 == pytest.approx(burst0.f1)
+
+    def test_onprem_only_late(self, real_inst):
+        sol = onprem_only_spt_late(real_inst)
+        _assert_valid(real_inst, sol)
+        assert sol.f2 == 0.0
+        assert len(sol.assignment) == len(real_inst.jobs)
 
     def test_onprem_only_schedules_every_job_at_zero_cost(self, real_inst):
         """Least-slack-first ordering exists to schedule every job on-prem (see

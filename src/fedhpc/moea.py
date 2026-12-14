@@ -705,37 +705,156 @@ def _weighted_raw(
     )
 
 
+#: The ``ga_mid`` preset of the dispatch study (results/generated_bench/dispatch_study/README.md,
+#: final arms; overseer's ``fedhpc_solver = ga_mid``), for :func:`weighted_solve_memetic`.
+GA_MID = dict(flags=12352, adapt=215, shortlist=48, pop_size=16, n_gen=120)
+#: ``flags`` bit of the urgent-first WSPT priority (:func:`weighted_solve_memetic`).
+URGENT_FIRST = 1 << 22
+
+
+def _memetic_raw(inst: Instance, w1: float, w2: float, f1_cap: float, *, seed: int,
+                 n_threads: int, **kw) -> tuple[float, float]:
+    """``(f1, f2)`` of :func:`weighted_solve_memetic` at fixed raw weights and cap
+    (``kw``: its settings, ``ls_moves``/``restart_patience``/``xover_mode`` defaulted)."""
+    _require_ext()
+    kw = dict(dict(ls_moves=8, restart_patience=6, xover_mode=2, mu=-1.0, ablate=0), **kw)
+    _asgn, f1, f2, _g, _st = _ext.weighted_memetic(
+        n_jobs=len(inst.jobs), job_slots=_job_slots_ext(inst, require_unit=False),
+        type_cap=_type_cap(inst, require_unit=False), init_occ=_init_occ(inst), H=inst.horizon,
+        jobs=_dispatch_jobs(inst), w1=w1, w2=w2, f1_cap=f1_cap, seed=seed, n_threads=n_threads,
+        nodes=_dispatch_nodes(inst), **kw)
+    return f1, f2
+
+
+def _onprem_free_candidates(inst: Instance, *, seed: int, n_threads: int) -> list[tuple[float, float]]:
+    """``(f1, f2)`` of on-prem-only schedules, the cost-first candidates when
+    every job has an on-prem option: the urgent-first dispatch ILS on the
+    on-prem options alone, and :func:`baselines.onprem_only_spt_late`. The
+    plain priorities leave the long jobs to the end of the horizon there
+    (f1 +100-240 % above the exact min-f1 free schedule on congested
+    instances); these two are 0-5 % above it (2026-12-14). Complete
+    schedules only."""
+    from . import baselines
+    cap = _type_cap(inst, require_unit=False)
+    jobs = [(a, w, [o for o in opts if cap[o[0]] >= 0]) for a, w, opts in _dispatch_jobs(inst)]
+    if not all(opts for _a, _w, opts in jobs):
+        return []
+    out = []
+    asgn, f1, f2, _g, _st = _ext.weighted_dispatch(
+        H=inst.horizon, jobs=jobs, type_cap=cap, init_occ=_init_occ(inst), w1=1.0, w2=0.0,
+        f1_cap=1e18, seed=seed, n_threads=n_threads, K=64, n_kicks=16, kick_size=16,
+        flags=64 | 4096 | 8192 | URGENT_FIRST, mu=-1.0, kick_patience=5, K_max=256,
+        nodes=_dispatch_nodes(inst))
+    if len(asgn) == len(inst.jobs):
+        out.append((f1, f2))
+    sol = baselines.onprem_only_spt_late(inst)
+    if len(sol.assignment) == len(inst.jobs):
+        out.append((sol.f1, sol.f2))
+    return out
+
+
+#: Estimators of :func:`heuristic_weighted_sum_reference` by default.
+REFERENCE_ESTIMATORS = ("ga_mid", "dispatch", "greedy", "onprem")
+
+
 def heuristic_weighted_sum_reference(
     inst: Instance, *, seed: int = 42, n_threads: int = 0,
-    pop_size: int = 24, n_gen: int = 40, ls_moves: int = 6,
-    restart_patience: int = 6, shortlist: int = 24,
+    estimators: tuple[str, ...] | str = REFERENCE_ESTIMATORS,
+    pop_size: int | None = None, n_gen: int | None = None, ls_moves: int | None = None,
+    restart_patience: int | None = None, shortlist: int | None = None,
 ) -> tuple[float, float, float, float]:
     """Heuristic estimates of the four weighted-sum reference points
-    ``(f1_T, f2_T, f1_0, f2_0)``.
+    ``(f1_T, f2_T, f1_0, f2_0)``: the best of several heuristics on each.
 
     Mirrors ``pareto.weighted_sum_reference(min_cost_reference=True)`` (which
-    solves them exactly with Gurobi) using the memetic metaheuristic instead:
+    solves them exactly with Gurobi):
 
     - ``f1_T``  ≈ minimum total turnaround        (weights w1=1, w2=0)
     - ``f2_T``  ≈ minimum cost at that turnaround  (w1 huge, w2=1, f1 capped at f1_T)
     - ``f1_0``, ``f2_0`` ≈ the lex-min (f2, f1) point (w1=1, w2 huge): the
       turnaround and cost of the cheapest schedule found — f2_0 = 0 whenever
-      the search finds a free one
+      a free one is found
 
-    These are upper bounds on / close approximations of the true reference
-    points — good enough to scale the weighted-sum objective for
-    :func:`weighted_solve`, not a replacement for the exact values.
+    ``estimators`` (a name or a tuple of names), each giving a time-first and
+    a cost-first candidate:
+
+    - ``"ga_mid"``: :func:`weighted_solve_memetic` with the :data:`GA_MID`
+      preset (plus the urgent-first priority on multi-node instances, as
+      overseer's GA does) at the raw extreme weights. Its cost-first run is
+      skipped when an ``"onprem"`` candidate is free (nothing can be cheaper,
+      and its free schedules leave the long jobs late: f1 2-3x theirs).
+    - ``"dispatch"``: the dispatch ILS (:func:`weighted_solve_dispatch`),
+      same weights.
+    - ``"slot_ga"``: the slot-genome GA of :func:`weighted_solve` (one-node
+      instances only; the sole estimator before 2026-12-14). Slow (100-300 s
+      on 3340-job instances) and dominated on the generated bench; not a default.
+    - ``"greedy"``: the greedy earliest-completion schedule.
+    - ``"onprem"``: cost-first only, when every job has an on-prem option:
+      :func:`_onprem_free_candidates`.
+
+    Time-first pair: the smallest f1_T over the candidates (ties within 0.5,
+    the cap slack, go to the lower f2_T); a GA/ILS candidate pairs its f1-only
+    run's f1 with the cost of its run capped at that f1 + 0.5. Cost-first
+    pair: the smallest f2 (ties within half a cost unit go to the lower f1).
+    Each pair comes from one estimator, so it is attainable.
+
+    On the 23 B_pos generated instances (2026-12-14, MOSPACE review GA
+    reference study): f1_T exact or within 0.1 %, f2_T well below the slot
+    GA's, f1_0 0-5 % above exact (slot GA alone: 0-6.3 %), in ~10-30 s per
+    3340-job instance.
+
+    ``pop_size``, ``n_gen``, ``ls_moves``, ``restart_patience`` and
+    ``shortlist`` override the GA estimators' settings. Upper bounds on /
+    close approximations of the true reference points — good enough to scale
+    the weighted-sum objective, not a replacement for the exact values.
     """
-    kw = dict(pop_size=pop_size, n_gen=n_gen, seed=seed, n_threads=n_threads,
-              ls_moves=ls_moves, restart_patience=restart_patience, shortlist=shortlist,
-              xover_mode=2)
-    if inst.unit_demand:
-        solve = lambda w1, w2, cap: _weighted_raw(inst, w1, w2, cap, **kw)[1:3]  # noqa: E731
-    else:   # the slot-genome GA counts one unit per job: estimate on the dispatch ILS
-        solve = lambda w1, w2, cap: _dispatch_raw(inst, w1, w2, cap, seed=seed, n_threads=n_threads)  # noqa: E731
-    f1_T, _ = solve(1.0, 0.0, 1e18)
-    _, f2_T = solve(1e6, 1.0, f1_T + 0.5)
-    f1_0, f2_0 = solve(1.0, 1e6, 1e18)
+    from . import baselines
+
+    names = (estimators,) if isinstance(estimators, str) else tuple(estimators)
+    known = {"ga_mid", "dispatch", "slot_ga", "greedy", "onprem"}
+    if not names or set(names) - known:
+        raise ValueError(f"estimators must be a non-empty subset of {sorted(known)}, not {estimators!r}")
+    over = {k: v for k, v in dict(pop_size=pop_size, n_gen=n_gen, ls_moves=ls_moves,
+                                  restart_patience=restart_patience, shortlist=shortlist).items()
+            if v is not None}
+    half = 0.5 * inst.cost_resolution
+    time_first: list[tuple[float, float]] = []
+    cost_first: list[tuple[float, float]] = []
+    if "onprem" in names:
+        cost_first += _onprem_free_candidates(inst, seed=seed, n_threads=n_threads)
+    free = any(c2 <= half for _c1, c2 in cost_first)
+
+    solvers = []
+    if "ga_mid" in names:
+        kw = dict(GA_MID, **over)
+        if not inst.unit_demand:
+            kw["flags"] |= URGENT_FIRST
+        solvers.append((lambda w1, w2, cap, kw=kw: _memetic_raw(  # noqa: E731
+            inst, w1, w2, cap, seed=seed, n_threads=n_threads, **kw), free))
+    if "dispatch" in names:
+        solvers.append((lambda w1, w2, cap: _dispatch_raw(  # noqa: E731
+            inst, w1, w2, cap, seed=seed, n_threads=n_threads), False))
+    if "slot_ga" in names and inst.unit_demand:   # it counts one unit per job
+        kw = dict(dict(pop_size=24, n_gen=40, ls_moves=6, restart_patience=6, shortlist=24), **over)
+        solvers.append((lambda w1, w2, cap, kw=kw: _weighted_raw(  # noqa: E731
+            inst, w1, w2, cap, seed=seed, n_threads=n_threads, xover_mode=2, **kw)[1:3], False))
+    for solve, skip_cost_first in solvers:
+        f1_T, _ = solve(1.0, 0.0, 1e18)
+        _, f2_T = solve(1e6, 1.0, f1_T + 0.5)
+        time_first.append((f1_T, f2_T))
+        if not skip_cost_first:
+            cost_first.append(solve(1.0, 1e6, 1e18))
+    if "greedy" in names:
+        g = baselines.greedy_earliest_completion(inst)
+        if len(g.assignment) == len(inst.jobs):
+            time_first.append((g.f1, g.f2))
+            cost_first.append((g.f1, g.f2))
+    if not time_first or not cost_first:
+        raise ValueError(f"estimators {names!r} found no complete schedule for a reference point")
+    m1 = min(c[0] for c in time_first)
+    f1_T, f2_T = min((c for c in time_first if c[0] <= m1 + 0.5), key=lambda c: (c[1], c[0]))
+    m2 = min(c[1] for c in cost_first)
+    f1_0, f2_0 = min((c for c in cost_first if c[1] <= m2 + half), key=lambda c: (c[0], c[1]))
     return float(f1_T), float(f2_T), float(f1_0), float(f2_0)
 
 
@@ -754,13 +873,14 @@ def _dispatch_raw(inst: Instance, w1: float, w2: float, f1_cap: float, *, seed: 
 
 def heuristic_weighted_reference_points(
     inst: Instance, *, seed: int = 42, n_threads: int = 0,
-    pop_size: int = 24, n_gen: int = 40, ls_moves: int = 6,
-    restart_patience: int = 6, shortlist: int = 24,
+    estimators: tuple[str, ...] | str = REFERENCE_ESTIMATORS,
+    pop_size: int | None = None, n_gen: int | None = None, ls_moves: int | None = None,
+    restart_patience: int | None = None, shortlist: int | None = None,
 ) -> tuple[float, float, float]:
     """``(f1_T, f2_T, f1_0)`` of :func:`heuristic_weighted_sum_reference`,
     as ``pareto._reference_points`` is of ``pareto.weighted_sum_reference``."""
     return heuristic_weighted_sum_reference(
-        inst, seed=seed, n_threads=n_threads, pop_size=pop_size, n_gen=n_gen,
+        inst, seed=seed, n_threads=n_threads, estimators=estimators, pop_size=pop_size, n_gen=n_gen,
         ls_moves=ls_moves, restart_patience=restart_patience, shortlist=shortlist,
     )[:3]
 
@@ -773,7 +893,6 @@ def _heuristic_weights(inst, lam, f1_T, f2_T, f1_0, f2_0, *, seed, n_threads):
     f2_T, f1_0 None — are all estimated by
     :func:`heuristic_weighted_sum_reference`, f2_0 included."""
     if f1_T is None or f2_T is None or f1_0 is None:
-        # rough reference points only need light settings, not the solver's
         f1_T, f2_T, f1_0, f2_0 = heuristic_weighted_sum_reference(
             inst, seed=seed, n_threads=n_threads,
         )
