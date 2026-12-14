@@ -948,6 +948,7 @@ private:
                               "strong_iterations", "dive_iterations", "degeneracy_checks", "degenerate_nodes",
                               "node_lps_cold", "perturb_switches", "time_branches", "tree_cuts", "tree_cut_calls",
                               "cuts_aged", "cuts_readded", "cuts_restored", "node_rc_fixed", "lp_failures", "queue_nodes", "sb_orbital_children", "sb_orbital_fixed", "sb_children_empty", "unresolved_leaves",
+                              "sym_node_orbit_cols", "sym_orbit_nodes", "sym_orbits_gone", "sb_lp_infeasible", "sb_lp_cutoff",
                               "sb_calls", "sb_trials", "sb_trial_pivots", "sb_cross_learned", "sb_cross_bounded", "sb_cross_rejected",
                               "sb_winner_changes", "sb_dead_sides", "sb_trial_unfinished", "sb_budget_stops",
                               "br_decisions", "br_sb", "br_pc_reliable", "br_pc_budget", "br_pc_degenerate",
@@ -2457,7 +2458,7 @@ private:
         add("degeneracy_checks", es.degeneracy_checks);
         add("degenerate_nodes", es.degenerate_nodes);
         add("conflict_rows", es.conflict_rows), add("conflict_analyses", es.conflict_analyses), add("conflict_failed", es.conflict_failed), add("conflict_global", es.conflict_global), add("conflict_lits", es.conflict_lits), add("proofs", es.proofs), add("proofs_rejected", es.proofs_rejected), add("lp_cutoffs", es.lp_cutoffs), add("rc_fixed", es.rc_fixed), add("time_branches", es.time_branches);
-        add("sb_orbital_children", es.sb_orbital_children), add("sb_orbital_fixed", es.sb_orbital_fixed), add("sb_children_empty", es.sb_children_empty); add("degenerate_duals", es.degenerate_duals), add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
+        add("sb_orbital_children", es.sb_orbital_children), add("sb_orbital_fixed", es.sb_orbital_fixed), add("sb_children_empty", es.sb_children_empty); add("sym_root_orbit_cols", es.sym_root_orbit_cols), add("sym_node_orbit_cols", es.sym_node_orbit_cols), add("sym_orbit_nodes", es.sym_orbit_nodes), add("sym_orbits_gone", es.sym_orbits_gone), add("sb_lp_infeasible", es.sb_lp_infeasible), add("sb_lp_cutoff", es.sb_lp_cutoff); add("degenerate_duals", es.degenerate_duals), add("tree_cuts", es.tree_cuts), add("tree_cut_calls", es.tree_cut_calls), add("tree_cut_period", es.tree_cut_period); add("queue_nodes", es.queue_nodes);
         stats_.ints["cut_pool_hits"] += pool_.store_hits(), stats_.ints["cut_pool_stored"] = (long long)pool_.stored();
         add("cuts_aged", es.cuts_aged), add("cuts_readded", es.cuts_readded), add("cuts_restored", es.cuts_restored);
         if (es.sb.calls) {

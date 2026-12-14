@@ -21,12 +21,15 @@
 #include <cmath>
 #include <numeric>
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
 
 #include "lp_relaxation.hpp"
 #include "work.hpp"
 
 namespace fedmip {
 
+struct QueueCounts;
 class Pseudocosts {
 public:
     Pseudocosts(int n, int reliability) : reliability_(reliability) {
@@ -47,6 +50,12 @@ public:
     bool sb_weights() const { return sb_weights_; }
     bool hybrid() const { return hybrid_; }
     void set_degeneracy(double f) { degeneracy_ = std::max(1.0, f); }
+    double degeneracy() const { return degeneracy_; }
+    void set_combined_prior(bool on) { combined_prior_ = on; }
+    void set_queue_counts(const QueueCounts* q) { queue_ = q; }
+    const QueueCounts* queue_counts() const { return queue_; }
+    void set_inference_symmetry(bool on) { inference_symmetry_ = on; }
+    bool inference_symmetry() const { return inference_symmetry_; }
     void add_inference(int j, bool up, double n) {
         const int d = up ? 1 : 0;
         ++ninf_tot_, inf_tot_ += (n - inf_tot_) / (double)ninf_tot_;
@@ -81,6 +90,21 @@ public:
         const double conf = std::max(conf_[1][j] / conf_w_, t) * std::max(conf_[0][j] / conf_w_, t) / std::max(t, favg * favg);
         return map(cost) / degeneracy_ + degeneracy_ * (1e-2 * map(conf) + 1e-4 * (map(cut) + map(inf)));
     }
+    // (diagnostic) the hybrid score's mapped components: cost, conflict, cutoff, inference
+    void score_parts(int j, double down, double up, double out[4]) const {
+        constexpr double t = 1e-6;
+        auto map = [](double v) { return 1.0 - 1.0 / (1.0 + v); };
+        const long long nobs = tot_cnt_[0] + tot_cnt_[1];
+        const double ctot = nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0;
+        out[0] = map(std::max(up, t) * std::max(down, t) / std::max(t, ctot * ctot));
+        const double favg = conf_avg_ / (conf_w_ * (double)std::max<size_t>(1, conf_[0].size()));
+        out[1] = map(std::max(conf_[1][j] / conf_w_, t) * std::max(conf_[0][j] / conf_w_, t) / std::max(t, favg * favg));
+        const double cu = ncut_[1][j] / std::max(1.0, (double)(ncut_[1][j] + cnt_[1][j]));
+        const double cd = ncut_[0][j] / std::max(1.0, (double)(ncut_[0][j] + cnt_[0][j]));
+        const double cavg = ncut_tot_ / std::max(1.0, (double)(ncut_tot_ + nobs));
+        out[2] = map(std::max(cu, t) * std::max(cd, t) / std::max(t, cavg * cavg));
+        out[3] = map(std::max(inf_[1][j], t) * std::max(inf_[0][j], t) / std::max(t, inf_tot_ * inf_tot_));
+    }
     void update(int j, bool up, double gain, double change) {
         if (!(change > 1e-9) || !std::isfinite(gain)) return;
         const int d = up ? 1 : 0;
@@ -104,8 +128,10 @@ public:
     double mean(int d) const { return tot_cnt_[d] > 0 ? tot_sum_[d] / tot_cnt_[d] : 1.0; }
     double value(int d, int j) const {
         if (cnt_[d][j] > 0) return sum_[d][j] / cnt_[d][j];
-        if (lcnt_[d][j] > 0) return std::max(lsum_[d][j] / lcnt_[d][j], mean(d));
-        return mean(d);
+        const long long nobs = tot_cnt_[0] + tot_cnt_[1];
+        const double prior = combined_prior_ ? (nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0) : mean(d);
+        if (lcnt_[d][j] > 0) return std::max(lsum_[d][j] / lcnt_[d][j], prior);
+        return prior;
     }
     double score(int j, double f, double eps = 1e-6) const {
         if (hybrid_) return hybrid_score(j, f * value(0, j), (1 - f) * value(1, j));
@@ -189,6 +215,8 @@ private:
     bool hybrid_ = false;
     bool sb_weights_ = false;
     double degeneracy_ = 1.0;
+    bool combined_prior_ = false, inference_symmetry_ = false;
+    const QueueCounts* queue_ = nullptr;
     std::vector<double> inf_[2], conf_[2];
     std::vector<long long> ninf_[2], ncut_[2];
     double inf_tot_ = 0.0, conf_w_ = 1.0, conf_avg_ = 0.0;
@@ -211,10 +239,39 @@ struct BranchDecision {
 };
 
 // What one select_branch call did (the search's branching-mix statistics)
+// Per column, the open nodes (the node queue's) whose path moved its lower
+// bound up / its upper bound down (HiGHS's colLowerNodes / colUpperNodes)
+struct QueueCounts {
+    std::vector<int> up, down;
+};
+// HiGHS's selectBestScore comparison: a higher score, or one within tol
+// whose open nodes are more balanced between the directions (then more of them)
+struct TieBreak {
+    const QueueCounts* q = nullptr;
+    double best_s = -1.0, best_nodes = -1.0;
+    long long best_num = 0;
+    int best = -1;
+    bool offer(int k, int j, double s, double tol = 1e-6) {
+        double nodes = 0.0;
+        long long num = 0;
+        if (q) {
+            const long long u = q->up[j], d = q->down[j];
+            num = u + d;
+            if (num > 0) nodes = ((double)d / (double)num) * ((double)u / (double)num);
+        }
+        if (s > best_s || (q && s > best_s - tol && std::make_pair(nodes, num) > std::make_pair(best_nodes, best_num))) {
+            best_s = s, best = k, best_nodes = nodes, best_num = num;
+            return true;
+        }
+        return false;
+    }
+};
+
 struct SbCallStats {
     int unreliable = 0;    // candidates unreliable when it started
     int trials = 0;        // children solved (or proven empty by propagation)
     int partial = 0;       // ... stopped before optimality (iteration limit)
+    int lp_infeasible = 0, lp_cutoff = 0;   // ... proven empty by the LP
     bool node_bound = false;   // node_bound above the parent's LP value
 };
 // Called with the LP after a strong-branching child solved to optimality
@@ -259,8 +316,27 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 if ((int)to_test.size() >= max_strong) break;
             }
     BranchDecision dec;
+    {
+        static const bool strace = std::getenv("FEDMIP_SCORE_TRACE") != nullptr;
+        if (strace && pc.hybrid()) {
+            std::fprintf(stderr, "STRACE nc %d degen %.1f mean_down %.3g mean_up %.3g\n", nc, pc.degeneracy(), pc.mean(0), pc.mean(1));
+            for (int r = 0; r < std::min(nc, 6); ++r) {
+                const int k = order[r], j = cands[k];
+                double pt[4];
+                pc.score_parts(j, f[k] * pc.value(0, j), (1 - f[k]) * pc.value(1, j), pt);
+                std::fprintf(stderr, "  col %d f %.4f score %.6g cost %.3g conf %.3g cut %.3g inf %.3g n %lld/%lld\n", j, f[k], score[k],
+                             pt[0], pt[1], pt[2], pt[3], (long long)pc.count(0, j), (long long)pc.count(1, j));
+            }
+        }
+    }
     if (to_test.empty()) {
-        dec.var = cands[order[0]], dec.value = x[dec.var];
+        int b = order[0];
+        if (pc.queue_counts()) {
+            TieBreak tb{pc.queue_counts()};
+            for (int k = 0; k < nc; ++k) tb.offer(k, cands[k], score[k]);
+            b = tb.best;
+        }
+        dec.var = cands[b], dec.value = x[dec.var];
         return dec;
     }
     auto tested_mark = [](int) {};
@@ -310,11 +386,12 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
             // HiGHS's inference observation: the bound changes the child's
             // propagation implied
             // (with the learning hook - sb_learn - on)
-            if (on_trial && pc.hybrid() && child_domain && *child_domain && !symc[up]) pc.add_inference(j, up == 1, (double)extra.size());
+            if (((on_trial && !symc[up]) || pc.inference_symmetry()) && pc.hybrid() && child_domain && *child_domain) pc.add_inference(j, up == 1, (double)extra.size());
             for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
             lp.set_bound(j, cl, cu);
             const int st = lp.solve(iteration_limit, deadline);
             if (st == LP_INFEASIBLE) {
+                ++cs->lp_infeasible;
                 gains[up] = INFINITY, exact[up] = true, child_lb[up] = INFINITY;
             } else if (st == LP_OPTIMAL) {
                 gains[up] = std::max(lp.objective() - obj, 0.0), exact[up] = true;
@@ -322,6 +399,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 child_lb[up] = lp.objective();
                 if (on_trial && *on_trial) (*on_trial)(lp);
             } else if (st == LP_CUTOFF) {
+                ++cs->lp_cutoff;
                 gains[up] = std::max(cutoff - obj, 0.0), exact[up] = true, cut[up] = true;   // at least this
                 child_lb[up] = cutoff;
             } else {
@@ -363,8 +441,14 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
         // HiGHS: the strong-branched candidates' scores from their gains, the
         // others' from their pseudocosts, one comparison over all
         int b = order[0];
-        for (int k = 0; k < nc; ++k)
-            if (score[k] > score[b]) b = k;
+        if (pc.queue_counts()) {
+            TieBreak tb{pc.queue_counts()};
+            for (int k = 0; k < nc; ++k) tb.offer(k, cands[k], score[k]);
+            b = tb.best;
+        } else {
+            for (int k = 0; k < nc; ++k)
+                if (score[k] > score[b]) b = k;
+        }
         best_k = b;
     }
     dec.var = cands[best_k], dec.value = x[dec.var];
@@ -417,8 +501,7 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
     };
     double min_score = tol;
     auto select_best = [&](bool final_sel) {
-        int best = -1;
-        double bests = -1.0;
+        TieBreak tb{pc.queue_counts()};
         const double old_min = min_score;
         for (int k = 0; k < nc; ++k) {
             if (up[k] <= old_min) uprel[k] = 1;
@@ -432,9 +515,9 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
                 sc = final_sel ? pc.score(cands[k], f[k]) : INFINITY;
             else
                 sc = hscore(k, down[k], up[k]);
-            if (sc > bests) bests = sc, best = k;
+            tb.offer(k, cands[k], sc);
         }
-        return best;
+        return tb.best;
     };
     const LpState basis = lp.state();
     struct LimitGuard {

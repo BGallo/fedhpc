@@ -163,6 +163,12 @@ struct SearchStats {
     long long tree_cuts = 0, tree_cut_calls = 0;
     long long degenerate_duals = 0;   // basic columns given a degenerate dual for reduced-cost fixing   // rows added in the tree, separation calls
     long long sb_orbital_children = 0, sb_orbital_fixed = 0, sb_children_empty = 0;   // sb_child_domain
+    // symmetry kept along the tree: the whole group's orbit columns, and the
+    // nodes' stabilizer orbit columns summed (their mean against the first
+    // says how much symmetry the branchings broke); nodes left with none
+    long long sym_root_orbit_cols = 0, sym_node_orbit_cols = 0, sym_orbit_nodes = 0, sym_orbits_gone = 0;
+    // strong-branching children proven empty by their LP (infeasible, or past the cutoff)
+    long long sb_lp_infeasible = 0, sb_lp_cutoff = 0;
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
     // the branching mix: decisions by how the variable was chosen - strong
@@ -230,6 +236,12 @@ public:
     TreeSearch(MipModel model, Propagator prop, std::shared_ptr<LpRelaxation> lp, SearchOptions opt)
         : P_(std::move(model)), prop_(std::move(prop)), lpp_(std::move(lp)), opt_(opt), pc_(P_.n, opt.reliability) {
         pc_.set_hybrid(opt.branch_hybrid);
+        pc_.set_combined_prior(opt.pc_prior_combined);
+        if (opt.branch_queue_tiebreak) {
+            qc_.up.assign(P_.n, 0), qc_.down.assign(P_.n, 0), qc_stamp_.assign(2 * (size_t)P_.n, 0);
+            pc_.set_queue_counts(&qc_);
+        }
+        pc_.set_inference_symmetry(opt.inference_symmetry);
         pc_.set_sb_weights(opt.sb_dual_weights);
         if (prop_.cols() != P_.n) throw std::invalid_argument("propagator and model sizes differ");
         if (lpp_) lp0_ = lpp_->iterations();
@@ -403,6 +415,21 @@ private:
     double lps0_ = 0.0;
     SearchOptions opt_;
     Pseudocosts pc_;
+    // the open nodes' path changes per column (branch_queue_tiebreak)
+    QueueCounts qc_;
+    std::vector<unsigned> qc_stamp_;
+    unsigned qc_epoch_ = 0;
+    void queue_count(const Node& nd, int delta) {
+        if (qc_.up.empty()) return;
+        if (++qc_epoch_ == 0) std::fill(qc_stamp_.begin(), qc_stamp_.end(), 0u), qc_epoch_ = 1;
+        for (const PathSeg* s = nd.path.get(); s; s = s->parent.get())
+            for (const BoundChange& b : s->changes) {
+                unsigned& m = qc_stamp_[2 * (size_t)b.j + (b.up ? 1 : 0)];
+                if (m == qc_epoch_) continue;   // (a column tightened twice: once)
+                m = qc_epoch_;
+                (b.up ? qc_.up : qc_.down)[b.j] += delta;
+            }
+    }
     Callbacks cb_;
     SearchStats stats_;
     std::vector<int> down_locks_, up_locks_;
@@ -666,6 +693,7 @@ private:
         prop_holds_node_ = false;
         sym_seg_ = nullptr;
         node_orbits_ = StabilizerOrbits{};
+        size_t last_lev = prop_.level();
         for (; k < chain.size(); ++k) {
             const size_t lev = prop_.level();
             if (!apply(chain[k]->changes, 10)) {
@@ -676,13 +704,18 @@ private:
             stack_.push_back({chain[k], lev});
             // HiGHS's inference observation: the bound changes the
             // branching's propagation made
-            if (k + 1 == chain.size() && node.branch_j >= 0 && pc_.hybrid())
+            if (k + 1 == chain.size()) last_lev = lev;
+            if (!opt_.inference_symmetry && k + 1 == chain.size() && node.branch_j >= 0 && pc_.hybrid())
                 pc_.add_inference(node.branch_j, node.branch_up,
                                   (double)std::max<long long>(0, (long long)(prop_.level() - lev) - (long long)chain[k]->changes.size()));
         }
         prop_holds_node_ = true;
-        if (sym_ && opt_.symmetry && tb_.jobs() == 0 && !symmetry_fixing(node, chain)) return false;
-        return true;
+        const bool sym_ok = !(sym_ && opt_.symmetry && tb_.jobs() == 0) || symmetry_fixing(node, chain);
+        // HiGHS (evaluateNode): the observation counts the orbital fixings too
+        if (opt_.inference_symmetry && !chain.empty() && node.branch_j >= 0 && pc_.hybrid())
+            pc_.add_inference(node.branch_j, node.branch_up,
+                              (double)std::max<long long>(0, (long long)(prop_.level() - last_lev) - (long long)chain.back()->changes.size()));
+        return sym_ok;
     }
 
     // Orbitopal fixing on the orbitopes the node's branchings touched, then
@@ -787,6 +820,11 @@ private:
         StabilizerOrbits so;
         if (S.numPerms > 0) so = stabilizer_orbits(S, stabilized, P_, root_lb_.data(), root_ub_.data());
         node_orbits_ = so;   // the strong-branching children's (sb_child_domain)
+        if (S.numPerms > 0) {
+            if (brcols.empty()) stats_.sym_root_orbit_cols = std::max<long long>(stats_.sym_root_orbit_cols, (long long)so.orbitCols.size());
+            ++stats_.sym_orbit_nodes, stats_.sym_node_orbit_cols += (long long)so.orbitCols.size();
+            if (so.orbitCols.empty()) ++stats_.sym_orbits_gone;
+        }
         const size_t lev = prop_.level();
         std::vector<BoundChange> all;
         std::vector<std::pair<int, double>> fix;
@@ -822,6 +860,15 @@ private:
             prop_.undo(lev);
             ++stats_.sym_infeasible;
             return false;
+        }
+        {
+            static const bool otrace = std::getenv("FEDMIP_ORB_TRACE") != nullptr;
+            if (otrace && brcols.empty()) {
+                long long gfix = 0;
+                for (int j : P_.int_idx) gfix += root_lb_[j] == root_ub_[j];
+                std::fprintf(stderr, "ORBTRACE root-level node depth %d: orbits %zu orbit cols %zu, global fixed ints %lld, orbital fixed %zu\n",
+                             node.depth, so.orbitStarts.empty() ? (size_t)0 : so.orbitStarts.size() - 1, so.orbitCols.size(), gfix, all.size());
+            }
         }
         if (all.empty()) return true;
         auto seg = std::make_shared<PathSeg>();
@@ -1233,8 +1280,10 @@ private:
     SearchResult search(double root_obj) {
         std::vector<Node> heap;
         heap_ = &heap;
+        std::fill(qc_.up.begin(), qc_.up.end(), 0), std::fill(qc_.down.begin(), qc_.down.end(), 0);
         Later later;
         auto push = [&](Node&& nd) {
+            queue_count(nd, +1);
             heap.push_back(std::move(nd));
             std::push_heap(heap.begin(), heap.end(), later);
         };
@@ -1315,6 +1364,7 @@ private:
                 std::pop_heap(heap.begin(), heap.end(), later);
                 node = std::move(heap.back());
                 heap.pop_back();
+                queue_count(node, -1);
                 warm = false;
                 ++stats_.queue_nodes;
                 // the learned rows age at each node from the queue (HiGHS
@@ -1783,6 +1833,7 @@ private:
                 const int db = node.depth <= 0 ? 0 : node.depth < 4 ? 1 : node.depth < 8 ? 2 : node.depth < 16 ? 3 : node.depth < 32 ? 4 : 5;
                 ++stats_.br_decisions, ++stats_.br_depth[db];
                 stats_.sb_children += cs.trials, stats_.sb_partial += cs.partial;
+                stats_.sb_lp_infeasible += cs.lp_infeasible, stats_.sb_lp_cutoff += cs.lp_cutoff;
                 if (cs.trials > 0 || (opt_.sb_adaptive && lp().iterations() > it0)) ++stats_.br_sb, ++stats_.br_sb_depth[db];
                 else if (cs.unreliable == 0 && !opt_.sb_adaptive) ++stats_.br_pc_reliable;
                 else if (degen_block) ++stats_.br_pc_degenerate;
@@ -1811,9 +1862,9 @@ private:
             {
                 static const bool btrace = std::getenv("FEDMIP_BRANCH_TRACE") != nullptr;
                 if (btrace)
-                    std::fprintf(stderr, "BTRACE node %lld depth %d col %d val %.4f nodelb %.4f lpobj %.4f down %.4f up %.4f nfrac %d fix %d%d\n",
+                    std::fprintf(stderr, "BTRACE node %lld depth %d col %d val %.4f nodelb %.4f lpobj %.4f down %.4f up %.4f nfrac %d fix %d%d degen %.2f\n",
                                  nodes, node.depth, j, v, node.bound, lp_obj, dec.down_bound, dec.up_bound, (int)frac.size(),
-                                 (int)dec.fix_down, (int)dec.fix_up);
+                                 (int)dec.fix_down, (int)dec.fix_up, pc_.degeneracy());
             }
             if (dbg_here && (dec.fix_down || dec.fix_up)) {
                 const bool lost = (dec.fix_down && dec.fix_up) || (dec.fix_down && dbg_x[j] < std::ceil(v) - 1e-6) ||
