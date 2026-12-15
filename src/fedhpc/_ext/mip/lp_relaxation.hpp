@@ -215,6 +215,9 @@ public:
         const double ipm_left = std::chrono::duration<double>(ipm_deadline - Clock::now()).count();
         S_.reset_stats();
         const fedlp::Status st = S_.barrier(std::max(0.01, left), 1LL << 62, std::max(0.01, ipm_left), (double)std::max(0LL, ipm_work));
+#ifdef FEDLP_PROFILE
+        accumulate_timers();
+#endif
         ++solves_;
         iterations_ += S_.stats().iterations;
         dual_iterations_ += S_.stats().dual_iterations;
@@ -245,6 +248,9 @@ public:
         const double left = std::chrono::duration<double>(deadline - Clock::now()).count();
         const fedlp::Status st = S_.solve_counted(iteration_limit > 0 ? iteration_limit : (1LL << 62),
                                                   std::max(0.01, left), std::max(0LL, work_limit));
+#ifdef FEDLP_PROFILE
+        accumulate_timers();
+#endif
         ++solves_;
         iterations_ += S_.stats().iterations;
         work_ += S_.stats().work, add_work(S_.stats().work);
@@ -281,6 +287,31 @@ public:
     long long dse_inits() const { return dse_inits_; }
     long long dse_ensured() const { return dse_ensured_; }
     double seconds() const { return seconds_; }
+#ifdef FEDLP_PROFILE
+    // The LP resets its stats on every solve, including strong branching trials.
+    fedlp::Stats timers;
+    void accumulate_timers() {
+        const auto& s = S_.stats();
+        timers.t_select += s.t_select;
+        timers.t_ftran += s.t_ftran;
+        timers.t_ratio += s.t_ratio;
+        timers.t_pivot += s.t_pivot;
+        timers.t_refactor += s.t_refactor;
+        timers.t_sift += s.t_sift;
+        timers.t_btran += s.t_btran;
+        timers.t_rowwise += s.t_rowwise;
+        timers.t_colwise += s.t_colwise;
+        timers.t_fupdate += s.t_fupdate;
+        timers.t_dchuzr += s.t_dchuzr;
+        timers.t_dbtran += s.t_dbtran;
+        timers.t_dprice += s.t_dprice;
+        timers.t_dratio += s.t_dratio;
+        timers.t_dftran += s.t_dftran;
+        timers.t_dupdate += s.t_dupdate;
+        timers.t_dfactor += s.t_dfactor;
+        timers.t_dseinit += s.t_dseinit;
+    }
+#endif
     long long solves() const { return solves_; }
     long long rebuilds() const { return rebuilds_; }
 

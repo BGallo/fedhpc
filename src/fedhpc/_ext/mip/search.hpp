@@ -194,6 +194,9 @@ struct SearchResult {
 };
 
 struct Callbacks {
+#ifdef FEDLP_PROFILE
+    std::function<void(long long, double, size_t)> sample;
+#endif
     // a new incumbent (the search has taken it and fixed by reduced cost)
     std::function<void(const std::vector<double>& x, double obj, const std::string& source)> incumbent;
     // kind "rins", "schedule" or "user" at their frequencies; may call try_solution
@@ -1316,6 +1319,9 @@ private:
         if (dbg_on) std::fprintf(stderr, "DEBUG_SOL tree start: obj %.9g, in global bounds %d\n", dbg_obj,
                                  (int)dbg_in(prop_.lb(), prop_.ub()));
         if (dbg_on) dbg_x_ = dbg_x, dbg_obj_ = dbg_obj;
+#ifdef FEDLP_PROFILE
+        double next_sample = 0;
+#endif
         while (!heap.empty() || nxt) {
             if (cpool_ && !cpool_->global.empty()) apply_global_conflicts();
             if (cpool_ && cpool_->infeasible) rc_closed_ = true;
@@ -1326,6 +1332,14 @@ private:
             double best_bound = INFINITY;
             if (!heap.empty()) best_bound = heap.front().bound;
             if (nxt) best_bound = std::min(best_bound, nxt->bound);
+#ifdef FEDLP_PROFILE
+            if (cb_.sample && elapsed() >= next_sample) {
+                double unresolved;
+                unresolved_open(unresolved);
+                cb_.sample(nodes, std::min(best_bound, unresolved), heap.size() + (nxt ? 1 : 0));
+                next_sample = elapsed() + 1.0;
+            }
+#endif
             if (gap_closed(best_bound)) break;
             if (elapsed() > opt_.time_limit) {
                 status = "time_limit";
@@ -1392,6 +1406,9 @@ private:
                 continue;
             }
             ++nodes;
+#ifdef FEDLP_PROFILE
+            stats_.nodes = nodes;
+#endif
             if (!activate(node)) {
                 leaf(1, node.depth);
                 if (node.branch_j >= 0 && pc_.hybrid()) pc_.add_cutoff(node.branch_j, node.branch_up);

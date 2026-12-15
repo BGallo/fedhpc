@@ -723,6 +723,13 @@ py::dict solve_stats_out(const fedmip::SolveStats& st) {
         d["cliques"] = c;
     }
     if (st.have_presolve) d["presolve"] = presolve_stats_out(st.presolve);
+#ifdef FEDLP_PROFILE
+    py::list events;
+    for (const auto& e : st.events)
+        events.append(py::make_tuple(e.seconds, e.nodes, e.objective, e.bound, e.open, e.source));
+    d["profile_events"] = events;
+    d["fedlp"] = st.fedlp;
+#endif
     if (st.restart) d["restart"] = solve_stats_out(*st.restart);
     return d;
 }

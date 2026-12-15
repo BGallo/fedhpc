@@ -73,6 +73,15 @@ inline bool set_option(SolverOptions& o, const std::string& name, double v) {
 
 // MipResult.stats: named numbers in groups, as the Python solver keeps them
 struct SolveStats {
+#ifdef FEDLP_PROFILE
+    struct Event {
+        double seconds, objective, bound;
+        long long nodes, open;
+        std::string source;
+    };
+    std::vector<Event> events;
+    std::map<std::string, double> fedlp;
+#endif
     std::map<std::string, long long> ints;
     std::map<std::string, double> reals;
     std::map<std::string, std::string> strs;
@@ -193,6 +202,7 @@ public:
             if (P.feasible(y.data(), o.feas_tol, o.int_tol) && P0_.feasible(e.data(), o.feas_tol, o.int_tol) &&
                 v <= inc_obj_ + 1e-9 * std::max(1.0, std::fabs(v))) {
                 inc_obj_ = std::min(inc_obj_, v), inc_ = std::move(y), have_inc_ = true, start_inc_ = true;
+                record_incumbent("start");
                 ++stats_.heuristic_solutions["start"];
             } else {
                 ++stats_.ints["start_rejected"];
@@ -202,6 +212,7 @@ public:
         log("presolved: " + summary(P), true);
         if (P.n == 0) {
             inc_.clear(), inc_obj_ = P.offset, have_inc_ = true;
+            record_incumbent("presolve");
             return result("optimal", true, inc_obj_);
         }
         int_obj_ = P.objective_is_integral(), obj_step_ = 1.0;
@@ -657,6 +668,12 @@ private:
         ++stats_.ints["repair_lps"];
         return ok;
     }
+    void record_incumbent(const char* source) {
+#ifdef FEDLP_PROFILE
+        const long long nodes = tree_ ? tree_->stats().nodes : stats_.ints["nodes"];
+        stats_.events.push_back({elapsed(), P_.reported(inc_obj_), NAN, nodes, -1, source});
+#endif
+    }
     bool try_solution(const std::vector<double>& x, const char* source) {
         if ((int)x.size() != P_.n) return false;
         if (tree_) return tree_->try_solution(x, source);
@@ -667,6 +684,7 @@ private:
         if (!feasible_in_original(y, v)) return false;
         if (!(v < inc_obj_ - 1e-9)) return false;   // (a repaired point's own objective)
         inc_obj_ = v, inc_ = std::move(y), have_inc_ = true, start_inc_ = false;
+        record_incumbent(source);
         ++stats_.heuristic_solutions[source];
         char buf[160];
         std::snprintf(buf, sizeof buf, "incumbent %.6g from %s", P_.reported(v), source);
@@ -848,6 +866,9 @@ private:
         log("unbounded relaxation: checking feasibility", true);
         MipSolver sub(F, so, cb_);
         SolveResult r = sub.solve();
+#ifdef FEDLP_PROFILE
+        for (const auto& [k, v] : r.stats.fedlp) stats_.fedlp[k] += v;
+#endif
         stats_.ints["unbounded_check_nodes"] = r.nodes;
         SolveResult out = result(r.status == "infeasible" ? "infeasible" : r.have_x ? "unbounded" : "infeasible_or_unbounded", false,
                                  r.status == "infeasible" ? INFINITY : -INFINITY);
@@ -927,6 +948,19 @@ private:
             if ((int)xh.size() == Q.n) sub.set_root_hint(std::move(xh));
         }
         SolveResult r = sub.solve();
+#ifdef FEDLP_PROFILE
+        for (const auto& [k, v] : r.stats.fedlp) stats_.fedlp[k] += v;
+#endif
+#ifdef FEDLP_PROFILE
+        // Restarts continue the main search. A heuristic sub-MIP, in
+        // contrast, only supplies an incumbent when its solution is accepted.
+        for (auto e : r.stats.events) {
+            if (e.source == "start") continue;
+            e.seconds += std::chrono::duration<double>(sub.t0_ - t0_).count();
+            e.nodes += stats_.ints["nodes"];
+            stats_.events.push_back(std::move(e));
+        }
+#endif
         auto rs = std::make_shared<SolveStats>();
         rs->ints["nodes"] = r.nodes;
         if (r.stats.reals.count("root_bound")) rs->reals["root_bound"] = r.stats.reals.at("root_bound");
@@ -2138,6 +2172,9 @@ private:
         sd.sub_depth = opt_.sub_depth + 1;
         MipSolver sub(Q, sd, scb);
         SolveResult r = sub.solve();
+#ifdef FEDLP_PROFILE
+        for (const auto& [k, v] : r.stats.fedlp) stats_.fedlp[k] += v;
+#endif
         if (std::getenv("FEDMIP_SUB_TRACE")) {
             std::fprintf(stderr, "sub-MIP %s obj %g bound %g nodes %lld presolved %d x %d lp_its %lld |", r.status.c_str(), r.objective,
                          r.bound, (long long)r.nodes, sub.presolved().m, sub.presolved().n, (long long)r.stats.ints["lp_iterations"]);
@@ -2401,6 +2438,7 @@ private:
         Callbacks cb;
         cb.incumbent = [this](const std::vector<double>& x, double obj, const std::string& source) {
             inc_ = x, inc_obj_ = obj, have_inc_ = true, start_inc_ = false;
+            record_incumbent(source.c_str());
             ++stats_.heuristic_solutions[source];
             char buf[160];
             std::snprintf(buf, sizeof buf, "incumbent %.6g from %s", P_.reported(obj), source.c_str());
@@ -2428,6 +2466,12 @@ private:
         cb.poll = cb_.poll;
         if (opt_.tree_cut_frequency > 0 || opt_.tree_cut_queue) cb.separate = [this](const std::vector<double>& x) { return separate_in_tree(x); };
         cb.accept = [this](const std::vector<double>& x, double& obj) { return feasible_in_original(x, obj); };
+#ifdef FEDLP_PROFILE
+        cb.sample = [this](long long nodes, double bound, size_t open) {
+            stats_.events.push_back({elapsed(), have_inc_ ? P_.reported(inc_obj_) : NAN,
+                                     P_.reported(bound), nodes, (long long)open, ""});
+        };
+#endif
         tree_ = &tree;
         SearchResult sr;
         try {
@@ -2502,6 +2546,27 @@ private:
             stats_.ints["lp_restores_updated"] = lp_->restores_updated();
             stats_.ints["lp_restore_failures"] = lp_->restore_failures();
             stats_.ints["lp_restores_refactored"] = lp_->restores_refactored();
+#ifdef FEDLP_PROFILE
+            stats_.fedlp["solves"] += lp_->solves();
+            stats_.fedlp["t_select"] += lp_->timers.t_select;
+            stats_.fedlp["t_ftran"] += lp_->timers.t_ftran;
+            stats_.fedlp["t_ratio"] += lp_->timers.t_ratio;
+            stats_.fedlp["t_pivot"] += lp_->timers.t_pivot;
+            stats_.fedlp["t_refactor"] += lp_->timers.t_refactor;
+            stats_.fedlp["t_sift"] += lp_->timers.t_sift;
+            stats_.fedlp["t_btran"] += lp_->timers.t_btran;
+            stats_.fedlp["t_rowwise"] += lp_->timers.t_rowwise;
+            stats_.fedlp["t_colwise"] += lp_->timers.t_colwise;
+            stats_.fedlp["t_fupdate"] += lp_->timers.t_fupdate;
+            stats_.fedlp["t_dchuzr"] += lp_->timers.t_dchuzr;
+            stats_.fedlp["t_dbtran"] += lp_->timers.t_dbtran;
+            stats_.fedlp["t_dprice"] += lp_->timers.t_dprice;
+            stats_.fedlp["t_dratio"] += lp_->timers.t_dratio;
+            stats_.fedlp["t_dftran"] += lp_->timers.t_dftran;
+            stats_.fedlp["t_dupdate"] += lp_->timers.t_dupdate;
+            stats_.fedlp["t_dfactor"] += lp_->timers.t_dfactor;
+            stats_.fedlp["t_dseinit"] += lp_->timers.t_dseinit;
+#endif
             stats_.ints["lp_dse_inits"] = lp_->dse_inits();
             stats_.ints["lp_dse_ensured"] = lp_->dse_ensured();
         }

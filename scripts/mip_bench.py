@@ -106,6 +106,38 @@ def build(args) -> None:
 
 
 # ----------------------------------------------------------------------- run
+def _profile(r, problem, seconds, check):
+    """Keep native timers and accepted solutions. Null gaps have no finite pair."""
+    def finite(v):
+        return v if v is not None and math.isfinite(v) else None
+
+    def gap(o, b):
+        if finite(o) is None or finite(b) is None:
+            return None
+        return abs(o - b) / max(abs(o), 1e-10)
+
+    st = r.stats.copy()
+    incumbents, samples = [], []
+    for t, n, obj, bound, opened, source in st.pop("profile_events"):
+        if source:
+            # A restarted solve also returns its last improvement to the parent.
+            if source == "restart" and incumbents and incumbents[-1]["objective"] == obj:
+                continue
+            incumbents.append(dict(seconds=t, nodes=n, objective=obj, source=source))
+        else:
+            samples.append(dict(seconds=t, nodes=n, open=opened, objective=finite(obj),
+                                bound=finite(bound), gap=gap(obj, bound)))
+    first = incumbents[0] if incumbents else {}
+    st["work_phase"] = {k[5:]: st.pop(k) for k in list(st) if k.startswith("work.")}
+    st["peak_rss_mb"] = _peak_rss_mb()
+    return dict(status=r.status, objective=finite(r.objective), bound=finite(r.bound),
+                gap=gap(r.objective, r.bound), nodes=r.nodes, seconds=seconds, solve_seconds=r.seconds,
+                first_incumbent_seconds=first.get("seconds"), first_incumbent_nodes=first.get("nodes"),
+                first_incumbent_objective=first.get("objective"), first_incumbent_source=first.get("source"),
+                incumbents=incumbents, tree_samples=samples, check=check, extra=st,
+                rows=problem.m, cols=problem.n, integer_cols=int(problem.integer.sum()), nnz=problem.A.nnz)
+
+
 def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
     t0 = time.perf_counter()
     if solver.startswith("fedmip"):
@@ -131,6 +163,8 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
         if r.x is not None:
             row, bnd, intg = P.violations(r.x)
             check = dict(feasible=bool(P.is_feasible(r.x)), row=float(row), bound=float(bnd), integrality=float(intg))
+        if "profile_events" in st:
+            return _profile(r, P, seconds, check)
         return dict(status=r.status, objective=r.objective, bound=r.bound, nodes=r.nodes,
                     seconds=seconds, check=check,
                     extra={k: st.get(k) for k in ("root_bound_no_cuts", "root_bound", "cuts_added", "presolve",
@@ -324,8 +358,10 @@ def run(args) -> None:
         with lock:
             with out.open("a") as f:
                 f.write(json.dumps(r, default=str) + "\n")
+        detail = (f" nodes {r['nodes']} gap {r['gap']} first {r['first_incumbent_seconds']} "
+                  f"via {r['first_incumbent_source']}" if "incumbents" in r else "")
         print(f"{key[0]:34s} {solver:7s} {r.get('status')!s:11s} obj {r.get('objective')} "
-              f"bound {r.get('bound')} {r.get('seconds', 0):.1f}s", flush=True)
+              f"bound {r.get('bound')} {r.get('seconds', 0):.1f}s{detail}", flush=True)
 
     with ThreadPoolExecutor(max_workers=len(cpus)) as ex:
         list(ex.map(go, tasks))
