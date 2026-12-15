@@ -1,16 +1,19 @@
 // Time repeated solves and basis changes on reproducible sparse triangular
 // models. Compile with -O3 -DNDEBUG -std=c++17 -Isrc/fedhpc/_ext/lp.
 // Arguments are row count, extra entries per column and refactorizations.
+// Append --check for untimed transpose residual checks after each pivot.
 // Output gives the program, rows, width, factor seconds, solve seconds,
 // update seconds and a checksum over both solutions.
 #include "lu_ft.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 int main(int argc, char **argv) {
-    if (argc != 4)
+    const bool check = argc == 5 && std::strcmp(argv[4], "--check") == 0;
+    if (argc != 4 && !check)
         return 1;
     int m = atoi(argv[1]), width = atoi(argv[2]), repeats = atoi(argv[3]);
     if (m <= 0 || width < 0 || repeats <= 0)
@@ -57,6 +60,29 @@ int main(int argc, char **argv) {
             checksum +=
                 std::accumulate(v.begin(), v.end(), 0.) + std::accumulate(alpha.begin(), alpha.end(), 0.);
             h[i] = q;
+            if (check) {
+                // Probe the moved column, then alternate between dense and
+                // unit right-hand sides to catch stale scratch entries.
+                for (int r : {i, -1, 0, m - 1}) {
+                    const double* y;
+                    if (r < 0) {
+                        std::fill(v.begin(), v.end(), 1.0);
+                        f.btran_inplace(v.data());
+                        y = v.data();
+                    } else {
+                        y = f.row(r);
+                    }
+                    for (int j = 0; j < m; ++j) {
+                        const double rhs = r < 0 || r == j ? 1.0 : 0.0;
+                        const double error = M.dot(y, h[j]) - rhs;
+                        if (!(std::fabs(error) <= 1e-9)) {
+                            std::fprintf(stderr, "BTRAN residual %g at repeat %d pivot %d rhs %d column %d\n",
+                                         error, k, z, r, j);
+                            return 4;
+                        }
+                    }
+                }
+            }
         }
     }
     printf("%s %d %d %.6f %.6f %.6f %.12g\n", argv[0], m, width, B, F, U, checksum);

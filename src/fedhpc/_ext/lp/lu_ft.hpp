@@ -901,11 +901,14 @@ public:
         std::vector<double>& z = bz_;
         if ((int)z.size() != m_) z.assign(m_, 0.0);
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        if (!startb_given_) {
+        if (hyper() && !startb_given_) {
             startb_.clear();
             for (int c = 0; c < m_; ++c)
                 if (y[c] != 0.0) startb_.push_back(c);
         }
+        // In U transpose, fill only reaches later ranks. For a unit RHS
+        // the maintained rank includes all column moves since factorization.
+        const int first = startb_given_ ? pos_ord_[startb_.front()] : 0;
         startb_given_ = false;
         row_valid_ = false;
         if (hyper() && (int)startb_.size() * 10 < m_) {
@@ -943,8 +946,9 @@ public:
             }
             return;
         }
-        for (int c : ord_) {
-            if (c < 0) continue;
+        for (int k = first; k < (int)ord_.size(); ++k) {
+            const int c = ord_[k];
+            if (c < 0 || y[c] == 0.0) continue;
             const double zc = y[c] / diag_[c];
             z[prow_[c]] = zc;
             if (zc == 0.0) continue;
@@ -1097,7 +1101,6 @@ public:
         // Fill always lands at a later rank. A bit per pending rank
         // coalesces duplicate entries on cancellation and reinsertion.
         // For very tall bases a heap avoids scanning empty words.
-        rtarget_.push_back(pk);
         double mu_max = 0.0;
         auto eliminate = [&](int i, auto&& enqueue) {
             const int cj = ord_[i];
@@ -1138,7 +1141,12 @@ public:
                 });
             }
         }
-        rstart_.push_back((int)ridx_.size());
+        // Empty transformations are identities. Keep counting the basis
+        // update below, but omit it from both forward and transpose scans.
+        if (rstart_.back() != (int)ridx_.size()) {
+            rtarget_.push_back(pk);
+            rstart_.push_back((int)ridx_.size());
+        }
         const double d = w_[c];
         for (int c2 : wnz) w_[c2] = 0.0;
         w_[c] = 0.0;
