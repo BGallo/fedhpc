@@ -51,7 +51,6 @@ public:
     bool hybrid() const { return hybrid_; }
     void set_degeneracy(double f) { degeneracy_ = std::max(1.0, f); }
     double degeneracy() const { return degeneracy_; }
-    void set_combined_prior(bool on) { combined_prior_ = on; }
     void set_queue_counts(const QueueCounts* q) { queue_ = q; }
     const QueueCounts* queue_counts() const { return queue_; }
     void set_inference_symmetry(bool on) { inference_symmetry_ = on; }
@@ -79,7 +78,7 @@ public:
         constexpr double t = 1e-6;
         auto map = [](double v) { return 1.0 - 1.0 / (1.0 + v); };
         const long long nobs = tot_cnt_[0] + tot_cnt_[1];
-        const double ctot = nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0;
+        const double ctot = pooled_mean();
         const double cost = std::max(up, t) * std::max(down, t) / std::max(t, ctot * ctot);
         const double inf = std::max(inf_[1][j], t) * std::max(inf_[0][j], t) / std::max(t, inf_tot_ * inf_tot_);
         const double cu = ncut_[1][j] / std::max(1.0, (double)(ncut_[1][j] + cnt_[1][j]));
@@ -95,7 +94,7 @@ public:
         constexpr double t = 1e-6;
         auto map = [](double v) { return 1.0 - 1.0 / (1.0 + v); };
         const long long nobs = tot_cnt_[0] + tot_cnt_[1];
-        const double ctot = nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0;
+        const double ctot = pooled_mean();
         out[0] = map(std::max(up, t) * std::max(down, t) / std::max(t, ctot * ctot));
         const double favg = conf_avg_ / (conf_w_ * (double)std::max<size_t>(1, conf_[0].size()));
         out[1] = map(std::max(conf_[1][j] / conf_w_, t) * std::max(conf_[0][j] / conf_w_, t) / std::max(t, favg * favg));
@@ -128,8 +127,9 @@ public:
     double mean(int d) const { return tot_cnt_[d] > 0 ? tot_sum_[d] / tot_cnt_[d] : 1.0; }
     double value(int d, int j) const {
         if (cnt_[d][j] > 0) return sum_[d][j] / cnt_[d][j];
-        const long long nobs = tot_cnt_[0] + tot_cnt_[1];
-        const double prior = combined_prior_ ? (nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0) : mean(d);
+        // A zero mean in one direction would put every unseen candidate
+        // on the score floor there, favoring near-integral branches.
+        const double prior = pooled_mean();
         if (lcnt_[d][j] > 0) return std::max(lsum_[d][j] / lcnt_[d][j], prior);
         return prior;
     }
@@ -207,6 +207,11 @@ public:
     }
 
 private:
+    double pooled_mean() const {
+        const long long nobs = tot_cnt_[0] + tot_cnt_[1];
+        return nobs > 0 ? (tot_sum_[0] + tot_sum_[1]) / (double)nobs : 1.0;
+    }
+
     std::vector<double> sum_[2], lsum_[2];
     std::vector<long long> cnt_[2], lcnt_[2];
     double tot_sum_[2] = {0.0, 0.0};
@@ -215,7 +220,7 @@ private:
     bool hybrid_ = false;
     bool sb_weights_ = false;
     double degeneracy_ = 1.0;
-    bool combined_prior_ = false, inference_symmetry_ = false;
+    bool inference_symmetry_ = false;
     const QueueCounts* queue_ = nullptr;
     std::vector<double> inf_[2], conf_[2];
     std::vector<long long> ninf_[2], ncut_[2];

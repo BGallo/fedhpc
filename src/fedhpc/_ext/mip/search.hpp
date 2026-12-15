@@ -236,7 +236,6 @@ public:
     TreeSearch(MipModel model, Propagator prop, std::shared_ptr<LpRelaxation> lp, SearchOptions opt)
         : P_(std::move(model)), prop_(std::move(prop)), lpp_(std::move(lp)), opt_(opt), pc_(P_.n, opt.reliability) {
         pc_.set_hybrid(opt.branch_hybrid);
-        pc_.set_combined_prior(opt.pc_prior_combined);
         if (opt.branch_queue_tiebreak) {
             qc_.up.assign(P_.n, 0), qc_.down.assign(P_.n, 0), qc_stamp_.assign(2 * (size_t)P_.n, 0);
             pc_.set_queue_counts(&qc_);

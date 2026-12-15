@@ -10,8 +10,8 @@ from mip_branch_bench import CASES, VARIANTS
 from mip_branch_summary import load, solved
 
 
-def complete(block):
-    return set(block) == set(VARIANTS)
+# The archived factorial experiment predates the unconditional pooled prior.
+HISTORICAL = "B P I Q PI PQ IQ PIQ A".split()
 
 
 def clean(block):
@@ -19,8 +19,8 @@ def clean(block):
                for r in block.values())
 
 
-def comparisons(blocks, fraction=1.0, common_stop=False):
-    # Use the same resampling indices for all eight paired contrasts.
+def comparisons(blocks, fraction=1.0, common_stop=False, variants=VARIANTS):
+    # Use the same resampling indices for all paired contrasts.
     costs, finishes = [], []
     for _, block in sorted(blocks.items()):
         budget = block["B"]["budget"] * fraction
@@ -31,9 +31,9 @@ def comparisons(blocks, fraction=1.0, common_stop=False):
             budget = min([budget] + [r["work"] for r in block.values() if not solved(r)])
             if budget <= 0:
                 raise ValueError("Cannot compare a zero-work timeout")
-        success = [solved(block[v]) and block[v]["work"] <= budget for v in VARIANTS]
+        success = [solved(block[v]) and block[v]["work"] <= budget for v in variants]
         costs.append([max(1, block[v]["work"]) / budget if ok else 1.
-                      for v, ok in zip(VARIANTS, success)])
+                      for v, ok in zip(variants, success)])
         finishes.append(success)
     costs, finishes = np.array(costs), np.array(finishes)
     delta = np.log(costs[:, 1:] / costs[:, :1])
@@ -44,7 +44,7 @@ def comparisons(blocks, fraction=1.0, common_stop=False):
     alpha = .025 / delta.shape[1]
     lower, upper = np.exp(np.quantile(sims, [alpha, 1-alpha], axis=0))
     ratios = np.exp(delta.mean(axis=0))
-    for i, v in enumerate(VARIANTS[1:]):
+    for i, v in enumerate(variants[1:]):
         w = int((finishes[:, i+1] & ~finishes[:, 0]).sum())
         l = int((finishes[:, 0] & ~finishes[:, i+1]).sum())
         p = binomtest(w, w+l, .5).pvalue if w+l else 1.
@@ -58,13 +58,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
     parser.add_argument("--csv", type=Path)
-    parser.add_argument("--partial", action="store_true", help="Use only complete nine-setting blocks")
+    parser.add_argument("--partial", action="store_true", help="Use only complete blocks")
     args = parser.parse_args()
     blocks = load(args.file)
+    variants = HISTORICAL if any("P" in v for b in blocks.values() for v in b) else VARIANTS
+    expected = set(variants)
     if args.partial:
-        blocks = {k: b for k, b in blocks.items() if complete(b)}
+        blocks = {k: b for k, b in blocks.items() if set(b) == expected}
     else:
-        assert len(blocks) == 240 and all(map(complete, blocks.values()))
+        assert len(blocks) == 240 and all(set(b) == expected for b in blocks.values())
     assert all(k[1] == 0 for k in blocks)
     subsets = dict(all=blocks, common=blocks,
                    remaining={k: b for k, b in blocks.items() if k[0] not in CASES},
@@ -76,7 +78,7 @@ def main():
             continue
         for fraction in ([1., .75, .5] if group == "all" else [1.]):
             print(group, len(subset), fraction)
-            for r in comparisons(subset, fraction, common_stop=group == "common"):
+            for r in comparisons(subset, fraction, common_stop=group == "common", variants=variants):
                 rows.append(dict(group=group, budget_fraction=fraction, **r))
                 print(r["variant"], r["proofs"], r["gained"], r["lost"], r["ratio"],
                       r["lower"], r["upper"], r["adjusted_sign_p"])

@@ -1,5 +1,4 @@
-"""Branching on degenerate and symmetric trees: the combined pseudocost prior
-(pc_prior_combined), inference observations that count orbital fixings
+"""Branching on degenerate and symmetric trees: inference observations that count orbital fixings
 (inference_symmetry) and the node-queue tie-break (branch_queue_tiebreak)
 change only which candidate is branched on, never what is pruned. Every
 solve must reach the plain solve's optimum."""
@@ -21,7 +20,7 @@ pytestmark = pytest.mark.skipif(_fedmip is None or not hasattr(_fedmip, "solve")
 
 Q = dict(verbose=False, time_limit=30, gap_rel=1e-9)
 # no heuristics: the tree has to find and prove the optimum
-_ALL = dict(pc_prior_combined=True, inference_symmetry=True, branch_queue_tiebreak=True, heuristics=False)
+_ALL = dict(inference_symmetry=True, branch_queue_tiebreak=True, heuristics=False)
 
 
 def _bin_packing(rng, items, bins):
@@ -62,11 +61,10 @@ def _packing(seed):
     return _bin_packing(rng, rng.randint(6, 9), rng.randint(4, 6))
 
 
-@pytest.mark.parametrize("opts", [dict(pc_prior_combined=True, heuristics=False),
-                                  dict(inference_symmetry=True, heuristics=False),
+@pytest.mark.parametrize("opts", [dict(inference_symmetry=True, heuristics=False),
                                   dict(branch_queue_tiebreak=True, heuristics=False), _ALL,
                                   dict(_ALL, sb_adaptive=True)],
-                         ids=["prior", "inference", "tiebreak", "all", "all+adaptive"])
+                         ids=["inference", "tiebreak", "all", "all+adaptive"])
 @pytest.mark.parametrize("make", [_random, _packing], ids=["random", "packing"])
 @pytest.mark.parametrize("seed", range(10))
 def test_branching_variants_keep_the_optimum(seed, make, opts):

@@ -169,7 +169,10 @@ near-parallel ones (|cos| > 0.99) rejected. All root cuts are global. At
 the end of the root, cuts with basic (slack) logicals are removed.
 
 **Branching** (Achterberg, Koch & Martin 2005). Reliability pseudocosts
-with the product score. Unreliable candidates are strong-branched with the
+with the product score. Each variable keeps separate up and down estimates.
+A direction with no exact observations uses the mean unit gain across all
+variables and both directions. This avoids favoring near-integral values
+when one direction has seen only zero gains. Unreliable candidates are strong-branched with the
 dual simplex under an iteration limit, within a budget: strong-branching
 pivots stay within 50 % of the node LPs' plus 20 k. Only optimal or
 infeasible strong-branch children may prune or fix: fedlp's objective at

@@ -17,8 +17,8 @@ CASES = """app1-1 assign1-5-8 binkar10_1 bppc4-08 fastxgemm-n2r6s0t2
 fhnw-binpack4-4 fhnw-binpack4-48 gen-ip002 glass4 graphdraw-domain mad
 markshare_4_0 mas74 mas76 mik-250-20-75-4 neos-3083819-nubu neos-3046615-murg
 neos17 neos859080 nu25-pr12 pg reblock115 timtab1 tr12-30 ns1208400""".split()
-FLAGS = dict(P="pc_prior_combined", I="inference_symmetry", Q="branch_queue_tiebreak", A="sb_adaptive")
-VARIANTS = "B P I Q PI PQ IQ PIQ A".split()
+FLAGS = dict(I="inference_symmetry", Q="branch_queue_tiebreak", A="sb_adaptive")
+VARIANTS = "B I Q IQ A".split()
 
 
 def pin(queue):
@@ -43,7 +43,7 @@ def run(task, wall=120, emit=None):
                        **{flag: code in variant for code, flag in FLAGS.items()})
         elapsed = time.perf_counter() - start
         stats = result.stats
-        rows.append(dict(instance=name, seed=seed, repeat=repeat, variant=variant, budget=budget,
+        rows.append(dict(instance=name, prior="pooled", seed=seed, repeat=repeat, variant=variant, budget=budget,
                          cpu=next(iter(os.sched_getaffinity(0))), seconds=elapsed,
                          status=result.status, nodes=result.nodes, objective=result.objective,
                          bound=result.bound, wall=wall, work=stats.get("work", 0), root=stats.get("root_bound"),

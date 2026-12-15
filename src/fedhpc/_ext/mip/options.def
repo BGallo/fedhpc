@@ -299,13 +299,6 @@ FEDMIP_OPTION(BOTH, int, sb_highs_reliability, 8)
 // of 210 (ns1208400 2 copies won, mik 2 lost), mean gap 0.1100 vs
 // 0.1172. On
 FEDMIP_OPTION(BOTH, bool, branch_hybrid, true)
-// A column's unobserved pseudocost side is priced with the mean unit gain
-// over both directions (HiGHS's cost_total), not that direction's own mean.
-// On a dual degenerate LP every down gain is 0: the per-direction prior
-// prices every unobserved down side at 0, the product score then rises
-// with 1-f and branches on the least fractional values (ns1208400: 53% of
-// decisions at min(f,1-f) < 0.01, plunges 824 deep, bound frozen at 0).
-FEDMIP_OPTION(BOTH, bool, pc_prior_combined, false)
 // inference observations count the orbital fixings a branching enables, at
 // the node (after symmetry fixing) and in every strong-branching child
 // (HiGHS's evaluateNode and strongBranch)

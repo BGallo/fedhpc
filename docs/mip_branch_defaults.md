@@ -4,7 +4,13 @@ The implementation under test is fef2e03, with benchmark data through 78638d0.
 The question is whether a switch should be enabled for general MIPs. The case
 that motivated the changes, ns1208400, is also reported separately.
 
-**Keep all four options off by default.** None improved proof counts
+**Current behavior.** FedMILP now pools the unit gains from both directions
+for a direction with no exact observations. This fixes a scoring bias toward
+near-integral candidates on degenerate LPs. The old prior switch has been
+removed. The other three switches remain off. New benchmark rows record
+`prior="pooled"`, and B now corresponds to historical P.
+
+**Historical performance recommendation.** None improved proof counts
 consistently across the full benchmark, the screen and the fresh orderings.
 The combined prior has the best full-suite point estimate, but gains one
 proof in the archive and loses one on fresh orderings. Use adaptive strong
@@ -144,7 +150,9 @@ branching test modules passed all 132 tests.
 
 ## Reproduction
 
-Use a Linux environment with the matching native build. These commands
+For the historical commands below, check out commit `8c70639` and build
+its native extensions in a Linux environment. The old checkpoint requires
+that revision. The current runner uses a separate output file. These commands
 recreate the matrix in a scratch directory. CPU placement can vary by host.
 To reproduce the historical replay, keep its eight variants as listed.
 The IQ supplement was added after the first eight variants, on the same
@@ -167,7 +175,7 @@ bench=.venv/bin/python
 
 ## Longer benchmark stopped on 15 December 2026
 
-Keep the defaults unchanged. The [checkpoint](../results/mip_bench/branch_full.jsonl)
+The [checkpoint](../results/mip_bench/branch_full.jsonl)
 contains 1,020 of 2,160 planned solves. The 104 complete sets contain 936
 records, including 96 models outside the original screen. The other 84 records
 cover 20 models. The runner prioritized historically slow models, so these

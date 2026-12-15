@@ -12,7 +12,7 @@ from mip_branch_bench import ROOT, VARIANTS, physical_cpus, run
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("results/mip_bench/branch_full.jsonl"))
+    parser.add_argument("--out", type=Path, default=Path("results/mip_bench/branch_full_pooled.jsonl"))
     parser.add_argument("--budget", type=int, default=48_000_000_000)
     parser.add_argument("--wall", type=int, default=360)
     parser.add_argument("--seed", type=int, default=0)
@@ -26,6 +26,8 @@ def main():
     if args.out.exists():
         for line in args.out.read_text().splitlines():
             d = json.loads(line)
+            if d.get("prior") != "pooled":
+                parser.error("Historical branching checkpoint. Use a new output file for the pooled prior.")
             assert (d["seed"], d["budget"], d["wall"]) == (args.seed, args.budget, args.wall)
             key = d["instance"], d["variant"]
             assert key not in done
