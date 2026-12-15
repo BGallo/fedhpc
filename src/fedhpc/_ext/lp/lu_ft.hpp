@@ -25,6 +25,7 @@
 // in rank order, so both cost what the nonzeros they touch cost.
 #pragma once
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -220,8 +221,13 @@ public:
     bool finish_factor(int m) {
         // U by rows, packed with room for a few update entries a row
         for (int c = 0; c < m; ++c)
-            for (auto [p, x] : ucol_[c]) urow_[p].push_back({c, x});
-        if (flat_u_) build_flat_u();
+            for (int k = 0; k < (int)ucol_[c].size(); ++k) {
+                auto& e = ucol_[c][k];
+                auto& row = urow_[e.index];
+                e.reverse = (int)row.size();
+                row.emplace_back(c, e.value, k);
+            }
+        build_flat_u();
         rowcol_.assign(m, -1);
         for (int c = 0; c < m; ++c) rowcol_[prow_[c]] = c;
         if ((int)mark_.size() != m) mark_.assign(m, 0);
@@ -774,9 +780,13 @@ public:
         for (int i : spike_nz_) v[i] = 0.0;   // the last spike's entries: v is zero elsewhere
         const int* ix = M.col_idx(j);
         const double* val = M.col_val(j);
-        nzf_.clear();
+        // Build the saved spike and the triangular solve's input together.
+        // The scratch vector is zero between solves.
+        auto& pattern = spike_nz_;
+        pattern.clear();
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        if (l_col_dense_ >= kHyperDensity || !l_sparse_ok()) {
+        spike_sorted_ = l_col_dense_ >= kHyperDensity || !l_sparse_ok();
+        if (spike_sorted_) {
             // the spike (L and R applied) has been dense: plain passes, then
             // its pattern by one scan (the heap of the sparse L solve paid
             // per entry it reached: with dense cut rows in the basis it was
@@ -785,23 +795,18 @@ public:
             apply_L(v.data());
             apply_R(v.data());
             for (int i = 0; i < m_; ++i)
-                if (v[i] != 0.0) nzf_.push_back(i);
+                if (v[i] != 0.0) pattern.push_back(i), ftmp_[i] = v[i];
         } else {
             for (int k = 0, n = M.col_nnz(j); k < n; ++k) {
                 v[ix[k]] = val[k];
-                if (!seenf_[ix[k]]) seenf_[ix[k]] = 1, nzf_.push_back(ix[k]);
+                if (!seenf_[ix[k]]) seenf_[ix[k]] = 1, pattern.push_back(ix[k]);
             }
-            apply_L_sparse(v.data(), nzf_, seenf_);
-            apply_R_pattern(v.data(), nzf_, seenf_);
-            for (int i : nzf_) seenf_[i] = 0;
+            apply_L_sparse(v.data(), pattern, seenf_);
+            apply_R_pattern(v.data(), pattern, seenf_);
+            for (int i : pattern) seenf_[i] = 0, ftmp_[i] = v[i];
         }
-        l_col_dense_ = 0.9 * l_col_dense_ + 0.1 * (double)nzf_.size() / m_;
-        spike_nz_.assign(nzf_.begin(), nzf_.end());   // the spike (M a_j) is zero outside it
-        // keep the spike for update(); solve U into out from a copy in
-        // ftmp_, which the solves leave all zero (clear_rows), so only the
-        // spike's entries are copied
-        for (int i : nzf_) ftmp_[i] = v[i];
-        if (hyper() && (int)nzf_.size() * kSparseU < m_ && col_dense_ < kHyperDensity && u_sparse_ok()) {
+        l_col_dense_ = 0.9 * l_col_dense_ + 0.1 * (double)pattern.size() / m_;
+        if (hyper() && (int)pattern.size() * kSparseU < m_ && col_dense_ < kHyperDensity && u_sparse_ok()) {
             // the same buffer as the last call, untouched since (the simplex's
             // alpha): zero outside the last result's pattern, cleared by it
             // instead of an O(m) fill (snp-02-004-104, 78 k rows: 8 % of the dual)
@@ -811,10 +816,10 @@ public:
                 std::fill(out, out + m_, 0.0);
             }
             out_nz_.clear();
-            solve_U_sparse(ftmp_.data(), out, nzf_, out_nz_, true);
+            solve_U_sparse(ftmp_.data(), out, pattern, out_nz_, true);
         } else {
             out_nz_.clear();
-            solve_U(ftmp_.data(), out, &out_nz_, true);
+            solve_U<true>(ftmp_.data(), out, &out_nz_);
         }
         last_out_ = out, last_out_m_ = m_;
         col_dense_ = 0.9 * col_dense_ + 0.1 * (double)out_nz_.size() / m_;
@@ -862,7 +867,7 @@ public:
                 if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok())
                     solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
                 else
-                    solve_U(ftmp_.data(), x, &inplace_nz_, true);
+                    solve_U<true>(ftmp_.data(), x, &inplace_nz_);
             } else {
                 std::copy(x, x + m_, tmp_.begin());
                 if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok()) {
@@ -915,7 +920,7 @@ public:
                 const int p = prow_[c];
                 z[p] = zc;
                 nzb_.push_back(p), seenf_[p] = 1;
-                for (auto [c2, x] : urow_[p]) y[c2] -= x * zc;
+                for (auto [c2, slot, x] : urow_[p]) y[c2] -= x * zc;
             }
             apply_Rt_pattern(z.data(), nzb_, seenf_);
             if ((int)nzb_.size() * 10 < m_ && lt_dense_ < 0.1) {
@@ -943,7 +948,7 @@ public:
             const double zc = y[c] / diag_[c];
             z[prow_[c]] = zc;
             if (zc == 0.0) continue;
-            for (auto [c2, x] : urow_[prow_[c]]) y[c2] -= x * zc;
+            for (auto [c2, slot, x] : urow_[prow_[c]]) y[c2] -= x * zc;
         }
         apply_Rt(z.data());
         nzb_.clear();
@@ -1046,21 +1051,29 @@ public:
         // the old one, which checks the update's accuracy
         const double expected = alpha[r] * diag_[c];
         // 1. drop c's old U column
-        for (auto [p, x] : ucol_[c]) erase_from(urow_[p], c);
+        for (const auto& e : ucol_[c]) erase_entry(urow_[e.index], e.reverse, ucol_);
         ucol_[c].clear();
         // 2. gather pivot row pk (now last) into w, by position
         std::vector<int>& wnz = wnz_;
         wnz.clear();
-        for (auto [c2, x] : urow_[pk]) {
+        for (auto [c2, slot, x] : urow_[pk]) {
             w_[c2] = x;
             wnz.push_back(c2);
-            erase_from(ucol_[c2], pk);
+            erase_entry(ucol_[c2], slot, urow_);
+            // Mirror the same swap-pop in the flat factor. Its other
+            // entries retain their slots until the next factorization.
+            const int rank = pos_ord_[c2];
+            if (rank < fu_m_) {
+                const int last = --fu_end_[rank], dest = fu_start_[rank] + slot;
+                fu_row_[dest] = fu_row_[last];
+                fu_val_[dest] = fu_val_[last];
+            }
         }
         urow_[pk].clear();
         // 3. the spike becomes column c: its entry at pk joins w, the rest U
         // the spike is zero outside its pattern: walk that, in row order
         // (the order the U entries are appended in, so solves sum as before)
-        std::sort(spike_nz_.begin(), spike_nz_.end());
+        if (!spike_sorted_) std::sort(spike_nz_.begin(), spike_nz_.end());
         for (int p : spike_nz_) {
             const double x = spike_[p];
             if (std::fabs(x) <= 1e-14) continue;
@@ -1068,54 +1081,62 @@ public:
                 w_[c] += x;
                 wnz.push_back(c);
             } else {
-                ucol_[c].push_back({p, x});
-                urow_[p].push_back({c, x});
+                const int slot = (int)ucol_[c].size();
+                ucol_[c].emplace_back(p, x, (int)urow_[p].size());
+                urow_[p].emplace_back(c, x, slot);
             }
         }
         // 4. move c to the end of the order: its old slot becomes a tombstone
         // (-1; the dense loops skip it), its position is the new last one.
         // An erase and a find were O(m) a pivot (uccase12, 88 k rows: the
         // memmove and the scan of step 5 were a fifth of the dual's time)
-        if (!pos_valid_) {
-            pos_ord_.assign(m_, -1);
-            for (int i = 0; i < (int)ord_.size(); ++i)
-                if (ord_[i] >= 0) pos_ord_[ord_[i]] = i;
-            pos_valid_ = true;
-        }
         const int k = pos_ord_[c];
         ord_[k] = -1;
         ord_.push_back(c);
         pos_ord_[c] = (int)ord_.size() - 1;
-        // 5. eliminate row pk's entries left of the new diagonal, in order of
-        // position: a min-heap over w's nonzeros (fill lands only at later
-        // positions, U being upper triangular), not a scan of every position
+        // Fill always lands at a later rank. A bit per pending rank
+        // coalesces duplicate entries on cancellation and reinsertion.
+        // For very tall bases a heap avoids scanning empty words.
         rtarget_.push_back(pk);
         double mu_max = 0.0;
-        std::vector<int>& heap = uheap_;
-        heap.clear();
-        for (int c2 : wnz)
-            if (c2 != c && w_[c2] != 0.0) heap.push_back(pos_ord_[c2]);
-        std::make_heap(heap.begin(), heap.end(), std::greater<int>());
-        while (!heap.empty()) {
-            std::pop_heap(heap.begin(), heap.end(), std::greater<int>());
-            const int i = heap.back();
-            heap.pop_back();
+        auto eliminate = [&](int i, auto&& enqueue) {
             const int cj = ord_[i];
-            if (cj < 0) continue;
             const double x = w_[cj];
-            if (x == 0.0) continue;   // a duplicate entry, already eliminated
+            if (x == 0.0) return;
             w_[cj] = 0.0;
             const int pj = prow_[cj];
             const double mu = x / diag_[cj];
-            for (auto [c2, y] : urow_[pj]) {
+            for (auto [c2, slot, y] : urow_[pj]) {
                 if (w_[c2] == 0.0) {
                     wnz.push_back(c2);
-                    if (c2 != c) heap.push_back(pos_ord_[c2]), std::push_heap(heap.begin(), heap.end(), std::greater<int>());
+                    if (c2 != c) enqueue(pos_ord_[c2]);
                 }
                 w_[c2] -= mu * y;
             }
             ridx_.push_back(pj), rval_.push_back(mu);
             mu_max = std::max(mu_max, std::fabs(mu));
+        };
+        if (ord_.size() <= RankQueue::capacity) {
+            RankQueue pending;
+            for (int c2 : wnz)
+                if (c2 != c && w_[c2] != 0.0) pending.push(pos_ord_[c2]);
+            while (pending.words)
+                eliminate(pending.pop(), [&](int pos) { pending.push(pos); });
+        } else {
+            auto& heap = uheap_;
+            heap.clear();
+            for (int c2 : wnz)
+                if (c2 != c && w_[c2] != 0.0) heap.push_back(pos_ord_[c2]);
+            std::make_heap(heap.begin(), heap.end(), std::greater<int>());
+            while (!heap.empty()) {
+                std::pop_heap(heap.begin(), heap.end(), std::greater<int>());
+                const int pos = heap.back();
+                heap.pop_back();
+                eliminate(pos, [&](int p) {
+                    heap.push_back(p);
+                    std::push_heap(heap.begin(), heap.end(), std::greater<int>());
+                });
+            }
         }
         rstart_.push_back((int)ridx_.size());
         const double d = w_[c];
@@ -1149,22 +1170,49 @@ public:
     int updates() const { return updates_; }
 
 private:
+    // Two levels of bits give constant-time insert and extract-min.
+    // Only initialize a word when its first rank is enqueued.
+    struct RankQueue {
+        static constexpr size_t capacity = 64 * 64;
+        uint64_t words = 0, bits[64];
+        void push(int i) {
+            const int w = i >> 6;
+            const uint64_t mask = uint64_t(1) << w;
+            if (!(words & mask)) bits[w] = 0;
+            words |= mask;
+            bits[w] |= uint64_t(1) << (i & 63);
+        }
+        int pop() {
+            const int w = __builtin_ctzll(words);
+            const int i = __builtin_ctzll(bits[w]);
+            bits[w] &= bits[w] - 1;
+            if (!bits[w]) words &= words - 1;
+            return w * 64 + i;
+        }
+    };
     static constexpr double kMaxGrowth = 1e4;
     static constexpr double kMaxPivotThreshold = 0.5;
     int m_ = 0, updates_ = 0;
-    bool have_spike_ = false;
+    bool have_spike_ = false, spike_sorted_ = false;
     std::vector<int> lpiv_, lstart_, lidx_;
     std::vector<double> lval_;
     std::vector<int> rtarget_, rstart_, ridx_;
     std::vector<double> rval_;
     std::vector<double> diag_;
     std::vector<int> prow_, ord_;   // ord_: U's column order; -1 where update() moved one out
-    std::vector<int> pos_ord_, uheap_;   // each column's slot in ord_ (valid when pos_valid_)
-    bool pos_valid_ = false;
+    std::vector<int> pos_ord_, uheap_;   // column ranks and update scratch
     bool pattern_complete_ = false;
     const double* last_out_ = nullptr;   // ftran()'s last output buffer: zero outside out_nz_
     int last_out_m_ = -1;   // ftran_pattern's nzf_ is x's whole support
-    std::vector<std::vector<std::pair<int, double>>> ucol_, urow_;
+    // The reverse slot occupies the padding between a 32-bit index
+    // and the double. Row and column deletions can both swap-pop in O(1).
+    struct Entry {
+        int index, reverse;
+        double value;
+        Entry(int i, double v, int r = -1) : index(i), reverse(r), value(v) {}
+    };
+    using Lines = std::vector<std::vector<Entry>>;
+    Lines ucol_, urow_;
     std::vector<int> ur_cnt_;
     std::vector<double> spike_, tmp_, rowbuf_, w_, bz_;
     std::vector<int> rowbuf_pat_;
@@ -1347,18 +1395,15 @@ private:
     void clear() {
         lpiv_.clear(), lidx_.clear(), lval_.clear(), lstart_.assign(1, 0);
         rtarget_.clear(), ridx_.clear(), rval_.clear(), rstart_.assign(1, 0);
-        ord_.clear(), pos_valid_ = false;
+        ord_.clear();
         have_spike_ = false;
-        fu_ok_ = false;   // until finish_factor rebuilds the flat U
     }
-    template <class V>
-    static void erase_from(V&& v, int key) {
-        for (size_t i = 0; i < v.size(); ++i)
-            if (v[i].first == key) {
-                v[i] = v.back();
-                v.pop_back();
-                return;
-            }
+    static void erase_entry(std::vector<Entry>& line, int slot, Lines& opposite) {
+        if (slot != (int)line.size() - 1) {
+            auto& moved = line[slot] = line.back();
+            opposite[moved.index][moved.reverse].reverse = slot;
+        }
+        line.pop_back();
     }
 
     void apply_L(double* v) const {
@@ -1434,7 +1479,7 @@ private:
                 const auto& E = transposed ? urow_[prow_[c]] : ucol_[c];
                 int nxt = -1;
                 while (e < (int)E.size()) {
-                    const int t = transposed ? E[e].first : rowcol_[E[e].first];
+                    const int t = transposed ? E[e].index : rowcol_[E[e].index];
                     ++e, ++edges;
                     if (!mark_[t]) {
                         nxt = t;
@@ -1482,55 +1527,22 @@ private:
             if (xc == 0.0) continue;
             x[c] = xc;
             nz.push_back(c);
-            for (auto [p, u] : ucol_[c]) v[p] -= u * xc;
+            for (auto [p, slot, u] : ucol_[c]) v[p] -= u * xc;
         }
     }
 
-    // U x = v (v by rows, consumed), x by position; nz collects x's pattern
-    void solve_U(double* v, double* x, std::vector<int>* nz = nullptr, bool clear_rows = false) const {
-        if (fu_ok_) {
-            solve_U_flat(v, x, nz, clear_rows);
-            return;
-        }
-        long long ne = 0;
-        for (int i = (int)ord_.size() - 1; i >= 0; --i) {
-            const int c = ord_[i];
-            if (c < 0) continue;
-            const int p = prow_[c];
-            const double vp = v[p];
-            if (vp == 0.0) {   // (no division for the zeros, most of a sparse result)
-                x[c] = 0.0;
-                continue;
-            }
-            const double xc = vp / diag_[c];
-            if (clear_rows) v[p] = 0.0;
-            x[c] = xc;
-            if (nz) nz->push_back(c);
-            ne += (long long)ucol_[c].size();
-            for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
-        }
-        note_u_edges(ne);
-    }
-
-    // U as the factorization left it, flat and in rank order (fu_*): the
-    // dense backward solve reads it sequentially instead of one heap block
-    // per column (chromaticindex512-7: 45 % of solve_U's samples were the
-    // first load of a column's entries). Forrest-Tomlin updates leave it
-    // exact for the ranks they keep: a replaced column's slot is a
-    // tombstone in ord_ (skipped), its new column sits past fu_m_ (solved
-    // from ucol_, first), and the entries an update erases lie in the
-    // replaced column's pivot row, which that new column has already
-    // consumed by the time a stale entry writes into it (the rows are
-    // rtarget_'s; cleared at the end when the caller wants v zero).
-    bool flat_u_ = true;
-    bool fu_ok_ = false;   // the flat copy matches this factorization
+    // Split the read-mostly original columns from those appended by
+    // updates. For the former, store rows and coefficients separately
+    // in rank order with mutable ends and direct column-to-rank lookup.
     int fu_m_ = 0;
     std::vector<int> fu_start_, fu_prow_, fu_col_, fu_row_;
     std::vector<double> fu_diag_, fu_val_;
-    size_t fu_rt0_ = 0;   // rtarget_'s size at the factorization
+    std::vector<int> fu_end_;
     void build_flat_u() {
         fu_m_ = (int)ord_.size();
         fu_start_.assign(fu_m_ + 1, 0);
+        pos_ord_.resize(m_);
+        fu_end_.resize(fu_m_);
         fu_prow_.assign(fu_m_, 0), fu_col_.assign(fu_m_, -1), fu_diag_.assign(fu_m_, 1.0);
         size_t nnz = 0;
         for (int k = 0; k < fu_m_; ++k)
@@ -1540,15 +1552,17 @@ private:
         for (int k = 0; k < fu_m_; ++k) {
             const int c = ord_[k];
             if (c >= 0) {
+                pos_ord_[c] = k;
                 fu_prow_[k] = prow_[c], fu_col_[k] = c, fu_diag_[k] = diag_[c];
-                for (auto [q, u] : ucol_[c]) fu_row_[e] = q, fu_val_[e] = u, ++e;
+                for (auto [q, slot, u] : ucol_[c]) fu_row_[e] = q, fu_val_[e] = u, ++e;
             }
-            fu_start_[k + 1] = (int)e;
+            fu_end_[k] = fu_start_[k + 1] = (int)e;
         }
-        fu_rt0_ = rtarget_.size();
-        fu_ok_ = true;
     }
-    void solve_U_flat(double* v, double* x, std::vector<int>* nz, bool clear_rows) const {
+    // Keep the original rank lengths for the density predictor so that
+    // shortening the active spans does not change sparse solve selection.
+    template<bool clear_rows = false>
+    void solve_U(double* v, double* x, std::vector<int>* nz = nullptr) const {
         long long ne = 0;
         for (int i = (int)ord_.size() - 1; i >= fu_m_; --i) {   // columns the updates appended
             const int c = ord_[i];
@@ -1564,7 +1578,7 @@ private:
             x[c] = xc;
             if (nz) nz->push_back(c);
             ne += (long long)ucol_[c].size();
-            for (auto [q, u] : ucol_[c]) v[q] -= u * xc;
+            for (auto [q, slot, u] : ucol_[c]) v[q] -= u * xc;
         }
         const int* st = fu_start_.data();
         const int* fr = fu_row_.data();
@@ -1582,10 +1596,8 @@ private:
             x[c] = xc;
             if (nz) nz->push_back(c);
             ne += st[k + 1] - st[k];
-            for (int e = st[k], f = st[k + 1]; e < f; ++e) v[fr[e]] -= fv[e] * xc;
+            for (int e = st[k], f = fu_end_[k]; e < f; ++e) v[fr[e]] -= fv[e] * xc;
         }
-        if (clear_rows)
-            for (size_t t = fu_rt0_; t < rtarget_.size(); ++t) v[rtarget_[t]] = 0.0;
         note_u_edges(ne);
     }
 };
