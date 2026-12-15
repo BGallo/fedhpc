@@ -133,7 +133,7 @@ P gained fiball and neos-3402294-bobin but lost air05. A gained fiball,
 swath3 and ns1208400, losing air05, neos-1445765, neos-4413714-turia and
 neos859080. PIQ lost neos-933966.
 
-One historical reference discrepancy deserves separate investigation.
+The [binkar10_1 follow-up](milp_serial_profile_2026-12-15.md#checking-the-binkar10_1-reference) explains the tolerance discrepancy in v37.
 All four archived binkar10_1 objectives (6742.20–6742.224) exceed the
 bundled v37 reference (6741.380024) by slightly more than the relative
 gap target. The saved primal checks pass. Excluding this model gives

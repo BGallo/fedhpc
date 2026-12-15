@@ -25,7 +25,7 @@ Of nine iterative KKT runs, two solved. Basis preparation alone took 233 s on gr
 
 ## MILP validation
 
-MIPLIB returned 49 optimal, 190 time limits and one infeasibility proof (neos859080, confirmed). All 182 incumbents passed the original-model check. **48 optimal objectives matched the bundled v37 reference within the requested gap.** The [known discrepancy](mip_branch_defaults.md#validation) on binkar10_1 remains. The solver reported 6742.200024 and a lower bound of 6741.525804, both above the bundled optimum 6741.380024. The previous pooled run also has this discrepancy. Five timeouts exceeded 65 s, with a maximum of 85.1 s.
+MIPLIB returned 49 optimal, 190 time limits and one infeasibility proof (neos859080, confirmed). All 182 incumbents passed the original-model check. **48 optimal objectives matched the bundled v37 reference within the requested gap.** The [reference discrepancy on binkar10_1](milp_serial_profile_2026-12-15.md#checking-the-binkar10_1-reference) was traced to the tolerance of the archived submission. The solver reported 6742.200024 and a lower bound of 6741.525804, both above the bundled optimum 6741.380024. The previous pooled run also has this discrepancy. Five timeouts exceeded 65 s, with a maximum of 85.1 s.
 
 All 36 Kramer incumbents passed the feasibility check and all 26 optimal objectives agreed with archived Gurobi within the target gap. The remaining ten reached the time limit. The longest took 65.6 s.
 

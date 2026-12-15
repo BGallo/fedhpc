@@ -1,6 +1,6 @@
 # Serial FedMIP profile, December 15, 2026
 
-**The highest-impact speed target is repeated dual simplex work in the tree. The clearest search weakness is finding a first feasible solution after root heuristics fail.** Separately, the invalid lower bound on binkar10_1 needs a correctness investigation.
+**The highest-impact speed target is repeated dual simplex work in the tree. The clearest search weakness is finding a first feasible solution after root heuristics fail.** The binkar10_1 reference discrepancy is explained below.
 
 [Per-instance CSV](../results/mip_bench/serial_profile_20261215.csv) · [Incumbents and sampled tree progress](../results/mip_bench/serial_profile_20261215_timeline.csv) · [Full profile JSONL](../results/mip_bench/serial_profile_20261215.jsonl)
 
@@ -8,7 +8,13 @@
 
 FedMIP processed 5,816,267 nodes across 240 models. It reported 54 optimal, 185 time limits and one infeasibility proof (neos859080, confirmed). All 183 incumbents passed the original-model row, bound and integrality checks. **53 of the 54 optimal objectives agreed with the bundled v37 reference within the configured tolerance.**
 
-On binkar10_1, the incumbent was 6742.200024 and the reported lower bound was 6741.525804. Both exceed the reference minimum 6741.380024. This repeats the [known discrepancy](mip_branch_defaults.md#validation). A valid incumbent does not establish a valid proof. Reproduce this case with the reference solution before changing pruning rules.
+### Checking the binkar10_1 reference
+
+The serial run returned an incumbent of 6742.200024 and a lower bound of 6741.525804. Both exceed the bundled objective 6741.380024. The [official MIPLIB solution table](https://miplib.zib.de/instance_details_binkar10_1.html) records integrality and constraint violations of 8 × 10⁻⁷ for submission 3 and gives 6742.2 in the Exact column. Submission 2 has zero reported violations at 6742.20. The local and official uncompressed MPS files have identical SHA-256 hashes (`71dc18a14f1d26f39473eaf64b81c12691a0c0d4ab00dec43679071ed7f3e09c`).
+
+Independent checks used one thread on the original MPS. FedMIP with relative gap, absolute gap, feasibility and integrality tolerances set to 10⁻⁹ returned 6742.200024 with bound 6742.200017259 and maximum original-model violation below 4 × 10⁻¹⁴. HiGHS 1.16.0 with a 10⁻⁹ relative gap returned 6742.200024 with the same dual bound as its objective. With presolve disabled, a 10⁻⁹ MIP feasibility tolerance and the additional constraint cᵀx ≤ 6742.1999, HiGHS reported infeasibility.
+
+The original FedMIP bound is consistent with these checks. The evidence points to the tolerance of the archived submission. These are numerical checks, not a formal rational certificate. The raw v37 comparison remains visible for reproducibility. No pruning change was warranted.
 
 The [previous run](../results/mip_bench/kkt240.jsonl) reported 49 optimal. All were retained, with five additional optimal statuses on air05, cod105, neos-3402294-bobin, neos-4413714-turia and qap10. The serial run had different system load and timer overhead. The five extra solves cannot be attributed to the KKT changes.
 
