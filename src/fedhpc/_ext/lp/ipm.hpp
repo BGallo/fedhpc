@@ -61,6 +61,7 @@ struct IpmOptions {
     // repaired by logicals). Not under a work budget (the MIP's runs need
     // deterministic costs): those keep refusing. 2: always (tests)
     int iterative = 1;
+    bool allow_crossover = false;  // caller finishes from a basis with the simplex
     double cg_tol = 1e-6;   // CG's relative residual (the direction's refinement passes go further)
     // Gondzio's (1996) multiple centrality correctors per iteration (0: none)
     int correctors = 2;
@@ -89,19 +90,26 @@ struct IpmOptions {
 inline constexpr double kIpmWorkPerFlop = 0.25;   // blocked dense kernels: ~4 flops per work unit
 
 struct IpmResult {
-    enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4 };
+    enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4, kCrossoverReady = 5 };
     int status = kRefused;
     int iterations = 0;
     double primal_obj = 0.0, dual_obj = 0.0, pinf = 0.0, dinf = 0.0;
+    bool residuals_measured = false;
+    bool ready_for_crossover() const {
+        return residuals_measured && pinf < 1e-6 && dinf < 1e-6 &&
+               std::fabs(primal_obj - dual_obj) < 1e-5 * (1.0 + std::fabs(primal_obj));
+    }
     double seconds = 0.0, analyse_seconds = 0.0;
     double profile = 0.0, flops = 0.0;
     int dense_rows = 0;
     bool supernodal = false;
     int correctors = 0;   // centrality correctors accepted
     int dense_cols = 0;   // columns kept out of the factor (conjugate gradients)
+    double basis_seconds = 0.0, basis_factor_seconds = 0.0;
+    long long basis_factors = 0, basis_trials = 0, basis_swaps = 0;
     long long cg_iterations = 0;
-    bool rel_tiny_on = false;
-    bool iterative = false;     // the normal equations went to preconditioned CG (IpmOptions::iterative)   // the dependent-pivot test was switched on (collapsed steps)
+    bool rel_tiny_on = false;   // the dependent-pivot test was switched on (collapsed steps)
+    bool iterative = false;     // the normal equations went to preconditioned CG
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
 
@@ -240,12 +248,6 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     }
     const int n = (int)act.size();
     // ---- pattern of A A' and the ordering
-    std::vector<std::vector<int>> rowcols(m);
-    for (int k = 0; k < n; ++k) {
-        const int j = act[k];
-        const int* ix = M.col_idx(j);
-        for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) rowcols[ix[t]].push_back(k);
-    }
     std::vector<char> dcol(n, 0);
     int ndcol = 0;
     if (o.dense_col_mult > 0) {
@@ -265,28 +267,45 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     res.dense_cols = ndcol;
     const bool itr_ok = o.iterative && o.max_work <= 0.0;
     bool itr = itr_ok && o.iterative == 2;   // 2: always (tests)
+    // Each column contributes nz^2 visits in the adjacency builder.
+    // Decide the cap before materializing hundreds of millions of edges.
+    double pattern_work = 0.0;
+    for (int k = 0; k < n; ++k) {
+        const double nz = M.col_nnz(act[k]);
+        if (!dcol[k]) pattern_work += nz * nz;
+    }
+    if (pattern_work > 5e8) {
+        if (!itr_ok) {
+            res.seconds = secs();
+            return res;
+        }
+        itr = true;
+    }
     std::vector<std::vector<int>> adj(m);
     if (!itr) {
         std::vector<int> mark(m, -1);
-        double work = 0.0;
+        std::vector<std::vector<int>> rowcols(m);
+        for (int k = 0; k < n; ++k) {
+            if (dcol[k]) continue;
+            const int j = act[k];
+            const int* ix = M.col_idx(j);
+            for (int t = 0; t < M.col_nnz(j); ++t) rowcols[ix[t]].push_back(k);
+        }
         for (int i = 0; i < m; ++i) {
             for (int k : rowcols[i]) {
-                if (dcol[k]) continue;
                 const int j = act[k];
                 const int* ix = M.col_idx(j);
                 const int nz = M.col_nnz(j);
-                work += nz;
                 for (int t = 0; t < nz; ++t)
                     if (ix[t] != i && mark[ix[t]] != i) mark[ix[t]] = i, adj[i].push_back(ix[t]);
             }
-            if (work > 5e8 || secs() > 0.25 * o.time_limit) {
+            if (secs() > 0.25 * o.time_limit) {
                 if (!itr_ok) {
                     res.status = IpmResult::kRefused;
                     res.seconds = secs();
                     return res;
                 }
-                itr = true;   // the analysis below runs on an empty pattern
-                for (auto& a : adj) a.clear();
+                itr = true;
                 break;
             }
         }
@@ -334,7 +353,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // factor only wins on small banded matrices, where all of it is cheap
     SupernodalCholesky sn;
     double sn_secs = 0.0;
-    if (o.chol != 1) {
+    if (!itr && o.chol != 1) {
         const double t_sn = secs();
         sn.analyse(m, adj, amd_order(m, adj));
         sn_secs = secs() - t_sn;
@@ -343,7 +362,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     std::vector<int> order, best_order;
     int ndense = 0;
     bool ch_done = false;
-    if (o.chol != 2) {
+    if (!itr && o.chol != 2) {
         const double t_ch = secs();
         double best = INFINITY;
         std::vector<int> thrs = {m + 1};
@@ -368,10 +387,11 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // it is kept unless it needs over 4x the flops (scpm1, set-cover-model:
     // dense normal matrices, equal flops, the profile one taken and refused)
     const bool use_sn = o.chol == 2 || (o.chol == 0 && (!ch_done || sn.flops() < 4.0 * ch.flops()));
-    if (std::getenv("FEDLP_IPM_LOG"))
-        std::fprintf(stderr, "ipm analysis: supernodal flops %.3e nnz %.3e (%.2fs), profile flops %.3e (%s), %s\n", sn.flops(), sn.nnz(), sn_secs,
+    if (!itr && std::getenv("FEDLP_IPM_LOG"))
+        std::fprintf(stderr, "ipm analysis: supernodal flops %.3e nnz %.3e (%.2fs), profile flops %.3e (%s), %s\n", sn.flops(), o.chol == 1 ? 0.0 : sn.nnz(), sn_secs,
                      ch_done ? ch.flops() : 0.0, ch_done ? "done" : "skipped", use_sn ? "supernodal" : "profile");
-    const double cflops = use_sn ? sn.flops() : ch.flops(), cprofile = use_sn ? sn.nnz() : ch.profile();
+    const double cflops = itr ? 0.0 : use_sn ? sn.flops() : ch.flops();
+    const double cprofile = itr ? 0.0 : use_sn ? sn.nnz() : ch.profile();
     res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
     const double iter_work = kIpmWorkPerFlop * std::max(1.0, cflops);
@@ -387,15 +407,19 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         itr = true;
     }
     res.iterative = itr;
-    if (itr) std::fill(dcol.begin(), dcol.end(), 0), ndcol = 0, res.dense_cols = 0;
+    if (itr) {
+        std::fill(dcol.begin(), dcol.end(), 0);
+        ndcol = res.dense_cols = 0;
+        res.supernodal = false;
+    }
     const int max_iter = o.max_work > 0.0 ? std::min<int>(o.max_iter, (int)(o.max_work / iter_work)) : o.max_iter;
     if (!itr) {
         if (use_sn) sn.allocate();
         else ch.allocate();
     }
-    auto POS = [&](int r) { return use_sn ? sn.pos(r) : ch.pos(r); };
-    auto ROW = [&](int p) { return use_sn ? sn.row_at(p) : ch.row_at(p); };
-    adj.clear(), adj.shrink_to_fit(), rowcols.clear(), rowcols.shrink_to_fit();
+    auto POS = [&](int r) { return itr ? r : use_sn ? sn.pos(r) : ch.pos(r); };
+    auto ROW = [&](int p) { return itr ? p : use_sn ? sn.row_at(p) : ch.row_at(p); };
+    adj.clear(), adj.shrink_to_fit();
     // columns' entries by position (sorted descending), for assembly
     std::vector<int> cstart(n + 1, 0), cpos;
     std::vector<double> cval;
@@ -473,14 +497,25 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     kb_lu.set_lu_auto(true);
     kb_lu.reset(m);
     std::vector<int> kb_head;
-    std::vector<double> kb_w2, kp_diag, kreg, k_t, k_r, k_z, k_p, k_q, k_x;
+    std::vector<double> kb_w2, kp_diag, kreg, k_r, k_z, k_p, k_q, k_x;
     const std::vector<double>* kd = nullptr;
     int kp_mode = 0, k_cg_max = 0;   // 0 diagonal, 1 basis; the last iteration's most CG steps a solve
+    // Apply A D A' one column at a time. Singleton columns (including
+    // logicals) contribute only to the diagonal, constant for all RHSs.
+    std::vector<int> coupled;
+    if (itr)
+        for (int k = 0; k < n; ++k)
+            if (cstart[k + 1] - cstart[k] > 1) coupled.push_back(k);
     auto kkt_matvec = [&](const std::vector<double>& v, std::vector<double>& out) {
-        ATy(v, k_t);
-        for (int k = 0; k < n; ++k) k_t[k] *= (*kd)[k];
-        Ax(k_t, out);
-        for (int i = 0; i < m; ++i) out[i] += kreg[i] * v[i];
+        out.resize(m);
+        for (int i = 0; i < m; ++i) out[i] = kreg[i] * v[i];
+        for (int k : coupled) {
+            const int lo = cstart[k], hi = cstart[k + 1];
+            double a = 0.0;
+            for (int t = lo; t < hi; ++t) a += cval[t] * v[cpos[t]];
+            a *= (*kd)[k];
+            for (int t = lo; t < hi; ++t) out[cpos[t]] += cval[t] * a;
+        }
     };
     auto kkt_prec = [&](std::vector<double>& r) {
         if (kp_mode == 0) {
@@ -492,14 +527,19 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         kb_lu.btran_inplace(r.data());
     };
     // the basis: kept across iterations (the first one from the m heaviest
-    // columns, dependent ones repaired by logicals), refactorised on the new
-    // weights, then improved by max-volume swaps (ipx's Maxvolume): a
+    // columns, dependent ones repaired by logicals), reweighted and
+    // improved by max-volume swaps (ipx's Maxvolume): a
     // nonbasic j enters at p when |(B^-1 a_j)_p| w_j / w_Bp > 2. An
     // equality row's logical (no column of A D A') weighs ~nothing, so the
     // first column with any weight through its row takes its place
     auto kb_factor = [&]() -> bool {
         for (int attempt = 0; attempt < 8; ++attempt) {
-            if (kb_lu.factorize(M, kb_head)) return true;
+            const double start = secs();
+            if (start >= o.time_limit) return false;
+            const bool ok = kb_lu.factorize(M, kb_head);
+            ++res.basis_factors;
+            res.basis_factor_seconds += secs() - start;
+            if (ok) return true;
             const auto* sg = kb_lu.singular();
             if (!sg || sg->empty()) return false;
             std::vector<char> basic(N, 0);
@@ -510,8 +550,35 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         return false;
     };
     std::vector<double> kb_alpha;
+    bool kb_valid = false;
     auto kkt_basis = [&]() -> bool {
         const std::vector<double>& dv = *kd;
+        if (kb_head.empty() && m >= 500000) {
+            // A free row for every accepted column makes the pivot block
+            // triangular. Fill the remaining positions with logicals.
+            // This avoids a huge dense kernel in the first LU (bharat).
+            kb_head.resize(m);
+            std::iota(kb_head.begin(), kb_head.end(), 0);
+            std::vector<char> used(m, 0);
+            std::vector<int> order(n);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return dv[a] > dv[b]; });
+            for (int k : order) {
+                const int j = act[k];
+                const int* ix = M.col_idx(j);
+                const double* val = M.col_val(j);
+                int pivot = -1;
+                double best = 0, largest = 0;
+                for (int t = 0; t < M.col_nnz(j); ++t) {
+                    const double a = std::fabs(val[t]);
+                    largest = std::max(largest, a);
+                    if (!used[ix[t]] && a > best) best = a, pivot = ix[t];
+                }
+                if (best <= 1e-9 || best < 0.1 * largest) continue;
+                kb_head[pivot] = j;
+                for (int t = 0; t < M.col_nnz(j); ++t) used[ix[t]] = 1;
+            }
+        }
         if ((int)kb_head.size() != m) {
             std::vector<int> cand(n);
             std::iota(cand.begin(), cand.end(), 0);
@@ -526,7 +593,9 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 kb_head[p] = r < m ? r : 0, inb[kb_head[p]] = 1;
             }
         }
-        if (!kb_factor()) return false;
+        // LU factors B itself. Changes to D only require new weights.
+        if (secs() >= o.time_limit || (!kb_valid && !kb_factor())) return false;
+        kb_valid = false;
         double wmax = 0.0;
         for (int k = 0; k < n; ++k) wmax = std::max(wmax, dv[k]);
         const double wart = 1e-12 * (1.0 + wmax);   // an artificial logical's weight
@@ -547,6 +616,16 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         // in the first iteration)
         long long tried = 0;
         const long long max_tried = std::max<long long>(2000, m / 4);
+        // On very tall models a full LU every 50 swaps can cost more
+        // than all the CG solves. Still refactor on any unstable update
+        // and before applying the preconditioner to the first RHS.
+        const int update_limit = std::clamp(m / 500, 50, 500);
+        const bool bulk = m >= 100000;
+        // Keep the first 64 greedy exchanges sequential for quality,
+        // except on the largest bases where even these updates are costly.
+        bool batch = m >= 500000;
+        std::vector<char> changed(bulk ? m : 0);
+        long long visits = 0;
         for (int pass = 0; pass < 2; ++pass) {
             int pass_swaps = 0;
             double wbmin = INFINITY;
@@ -559,7 +638,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 // basic one cannot pass the test by a factor 2 unless it does
                 if (wj * 1e6 < wbmin) break;
                 if (++tried > max_tried) break;
-                if ((tried & 63) == 0 && secs() > o.time_limit) break;
+                if ((tried & 63) == 0 && secs() > o.time_limit) return false;
+                // Bound work on dense FTRAN results as well as trial count.
+                if (bulk && visits > 16LL * m) break;
+                ++res.basis_trials;
                 kb_lu.ftran(M, j, kb_alpha.data());
                 int pb = -1;
                 double best = 4.0;   // (squared ratio test against 2)
@@ -569,17 +651,24 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                     const double r2 = a * a * wj / kb_w2[p];
                     if (r2 > best && std::fabs(a) > 1e-7) best = r2, pb = p;
                 };
-                if (const std::vector<int>* nzp = kb_lu.last_nz()) {   // the result's pattern, not all m
-                    for (int p : *nzp) test(p);
-                } else {
-                    for (int p = 0; p < m; ++p) test(p);
-                }
+                const auto& nz = *kb_lu.last_nz();
+                visits += nz.size();
+                for (int p : nz) test(p);
                 if (pb < 0) continue;
+                // The old FTRAN is still exact if its coefficients at
+                // every replaced position vanish. Other candidates can
+                // wait for the next pass on the refactored basis.
+                if (batch) {
+                    if (std::any_of(nz.begin(), nz.end(), [&](int i) { return changed[i] && kb_alpha[i] != 0; })) continue;
+                    changed[pb] = 1;
+                }
+                ++res.basis_swaps;
                 const int jl = kb_head[pb];
-                const bool ok = kb_lu.update(pb, kb_alpha.data());
+                const bool ok = batch || kb_lu.update(pb, kb_alpha.data());
                 kb_head[pb] = j, basic[j] = 1, basic[jl] = 0, kb_w2[pb] = wj;
                 ++swaps, ++pass_swaps;
-                if (!ok || ++since >= 50) {
+                if (bulk && swaps >= 64) batch = true;
+                if (!ok || (!batch && ++since >= update_limit)) {
                     since = 0;
                     if (!kb_factor()) return false;
                     for (int p = 0; p < m; ++p) kb_w2[p] = wof(kb_head[p]);
@@ -589,11 +678,20 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 wbmin = std::min(wbmin, wj);
             }
             if (pass_swaps == 0) break;
+            if (batch) {
+                if (!kb_factor()) return false;
+                since = 0;
+                std::fill(changed.begin(), changed.end(), 0);
+                std::fill(basic.begin(), basic.end(), 0);
+                for (int p = 0; p < m; ++p) kb_w2[p] = wof(kb_head[p]), basic[kb_head[p]] = 1;
+            }
         }
+        if (secs() >= o.time_limit) return false;
         if (swaps && since) {   // a fresh factor for the solves
             if (!kb_factor()) return false;
             for (int p = 0; p < m; ++p) kb_w2[p] = wof(kb_head[p]);
         }
+        kb_valid = true;
         if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "    kkt basis: %d max-volume swaps\n", swaps);
         if (std::getenv("FEDLP_KKT_CHECK")) {
             std::vector<double> xr(m), y(m), bx(m, 0.0);
@@ -638,14 +736,23 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             kreg[i] = row_rel ? reg * (1.0 + dg[i]) : std::max(reg * (1.0 + mx), 1e-12 * (1.0 + dg[i]));
             kp_diag[i] = dg[i] + kreg[i];
         }
+        for (int k = 0; k < n; ++k) {
+            const int t = cstart[k];
+            if (cstart[k + 1] == t + 1) kreg[cpos[t]] += dinv[k] * cval[t] * cval[t];
+        }
         // the basis preconditioner once the diagonal one needed many steps
-        if (kp_mode == 0 && k_cg_max > 50) kp_mode = 1;
-        if (kp_mode == 1 && !kkt_basis()) kp_mode = 0;
+        if (kp_mode == 0 && k_cg_max > (m >= 100000 ? 150 : 50)) kp_mode = 1;
+        if (kp_mode == 1) {
+            const double start = secs();
+            if (!kkt_basis()) kp_mode = 0;
+            res.basis_seconds += secs() - start;
+        }
         if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "    kkt: last iteration's most CG steps %d, preconditioner %s, CG total %lld\n", k_cg_max, kp_mode ? "basis" : "diagonal", (long long)res.cg_iterations);
         k_cg_max = 0;
         return 0;
     };
-    auto kkt_solve = [&](std::vector<double>& v) {
+    auto kkt_solve = [&](std::vector<double>& v, double target) {
+        if (secs() >= o.time_limit) return;
         k_r = v;
         k_x.assign(m, 0.0);
         double rn0 = 0.0;
@@ -656,12 +763,15 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         k_p = k_z;
         double rz = 0.0;
         for (int i = 0; i < m; ++i) rz += k_r[i] * k_z[i];
+        // Do not oversolve early Newton systems. Refinement below checks
+        // the true, unregularized residual against the same target.
+        const double tol = std::max(o.cg_tol * rn0, std::min(1e-3 * rn0, 0.5 * target));
         const int maxit = kp_mode == 0 ? 500 : 2000;
         int it = 0;
         for (; it < maxit; ++it) {
             // past the limit the outer loop stops at its next check (one CG
             // solve took graph40-40 past 300 s by 380 s)
-            if ((it & 15) == 15 && secs() > o.time_limit) break;
+            if ((it & 3) == 3 && secs() > o.time_limit) break;
             kkt_matvec(k_p, k_q);
             double pq = 0.0;
             for (int i = 0; i < m; ++i) pq += k_p[i] * k_q[i];
@@ -669,7 +779,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             const double al = rz / pq;
             double rn = 0.0;
             for (int i = 0; i < m; ++i) k_x[i] += al * k_p[i], k_r[i] -= al * k_q[i], rn = std::max(rn, std::fabs(k_r[i]));
-            if (rn <= o.cg_tol * rn0) {
+            if (rn <= tol) {
                 ++it;
                 break;
             }
@@ -743,9 +853,9 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     // A D A' v = r: the factor's solve, or (dense columns) conjugate
     // gradients on the whole matrix preconditioned with it
     std::vector<double> cg_r, cg_z, cg_p, cg_q, cg_t, cg_x;
-    auto SOLVE = [&](std::vector<double>& v) {
+    auto SOLVE = [&](std::vector<double>& v, double target = 0.0) {
         if (itr) {
-            kkt_solve(v);
+            kkt_solve(v, target);
             return;
         }
         if (!ndcol || !cur_dinv) {
@@ -919,7 +1029,6 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         if (feas)
             for (int i = 0; i < m; ++i) rhs[i] += rb[i];
         DY = rhs;
-        SOLVE(DY);
         // iterative refinement against the unregularised A D^-1 A': as mu
         // falls D spreads over many decades and one solve leaves residuals
         // the primal infeasibility then stalls at (AF_N100_M2_R0: 8e-7)
@@ -933,14 +1042,16 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             else
                 for (double v : rhs) rbn = std::max(rbn, 1e-5 * std::fabs(v));
             const double target = 1e-3 * rbn + 1e-13 * (1.0 + bnorm);
+            SOLVE(DY, target);
             for (int pass = 0; pass < 6; ++pass) {
+                if (itr && secs() >= o.time_limit) return;
                 ATy(DY, q);
                 for (int k = 0; k < n; ++k) q[k] *= dinv[k];
                 Ax(q, res_);
                 double rn = 0.0;
                 for (int i = 0; i < m; ++i) res_[i] = rhs[i] - res_[i], rn = std::max(rn, std::fabs(res_[i]));
                 if (!(rn > target)) break;
-                SOLVE(res_);
+                SOLVE(res_, target);
                 for (int i = 0; i < m; ++i) DY[i] += res_[i];
             }
         }
@@ -977,6 +1088,11 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     double best_score = INFINITY, best_pinf = 0, best_dinf = 0, best_pobj = 0, best_dobj = 0;
     int best_it = -1;
     std::vector<double> bx, by, bzl, bzu, bxl, bxu;
+    auto kkt_expired = [&]() {
+        if (!itr || secs() < o.time_limit) return false;
+        res.status = IpmResult::kTimeLimit;
+        return true;
+    };
     res.status = IpmResult::kIterationLimit;
     for (int it = 0; it < max_iter; ++it) {
         if (secs() > o.time_limit) {
@@ -1001,10 +1117,18 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (hu[k]) dobj -= u[k] * zu[k];
         }
         res.iterations = it, res.primal_obj = pobj, res.dual_obj = dobj;
+        res.residuals_measured = true;
         res.pinf = pinf / (1.0 + bnorm), res.dinf = dinf / (1.0 + cnorm);
         const double gap = std::fabs(pobj - dobj) / (1.0 + std::fabs(pobj));
         if (res.pinf <= o.tol && res.dinf <= o.tol && gap <= o.tol) {
             res.status = IpmResult::kOptimal;
+            break;
+        }
+        // In late iterative solves a single extra Newton step can cost
+        // thousands of CG iterations. Hand off at the existing crossover
+        // tolerances. Only a subsequent simplex solve can certify optimality.
+        if (itr && o.allow_crossover && res.ready_for_crossover()) {
+            res.status = IpmResult::kCrossoverReady;
             break;
         }
         if (const double sc = std::max({res.pinf, res.dinf, gap}); sc < best_score) {
@@ -1025,12 +1149,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             dinv[k] = 1.0 / (dk + 1e-12);
         }
         const int nbad = factorize(dinv, o.reg, 1e-30);
+        if (kkt_expired()) break;
         // predictor
         for (int k = 0; k < n; ++k) {
             rl[k] = hl[k] ? -xl[k] * zl[k] : 0.0;
             ru[k] = hu[k] ? -xu[k] * zu[k] : 0.0;
         }
         direction(rl, ru, dxa, dy, dzla, dzua);
+        if (kkt_expired()) break;
         double apa, ada;
         steps(dxa, dzla, dzua, apa, ada);
         double mua = 0.0;
@@ -1046,13 +1172,17 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             ru[k] = hu[k] ? sigma * mu - xu[k] * zu[k] - (rub[k] - dxa[k]) * dzua[k] : 0.0;
         }
         direction(rl, ru, dx, dy, dzl, dzu);
+        if (kkt_expired()) break;
         double ap, ad;
         steps(dx, dzl, dzu, ap, ad);
         // Gondzio's centrality correctors: from the trial point a longer
         // step would reach, pull the complementarity products outside
         // [0.1, 10] sigma mu back to that band; kept while both step
         // lengths grow by at least a tenth of the trial increase
-        for (int kc = 0; kc < o.correctors && (ap < 1.0 || ad < 1.0); ++kc) {
+        // Additional centering solves are cheap with a direct factor.
+        // With long CG runs spend those solves on the next predictor.
+        const int correctors = itr && k_cg_max > 50 ? 0 : o.correctors;
+        for (int kc = 0; kc < correctors && (ap < 1.0 || ad < 1.0); ++kc) {
             const double da = 0.2;
             const double at = std::min(1.0, ap + da), adt = std::min(1.0, ad + da);
             const double tg = sigma * mu, lo = 0.1 * tg, hi = 10.0 * tg;
@@ -1068,6 +1198,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 }
             }
             direction(rl, ru, dxc_, dyc_, dzlc_, dzuc_, false);
+            if (itr && secs() >= o.time_limit) break;
             for (int k = 0; k < n; ++k) dxc_[k] += dx[k], dzlc_[k] += dzl[k], dzuc_[k] += dzu[k];
             for (int i = 0; i < m; ++i) dyc_[i] += dy[i];
             double ap2, ad2;
@@ -1077,6 +1208,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             ap = ap2, ad = ad2;
             ++res.correctors;
         }
+        if (kkt_expired()) break;
         ap = std::min(1.0, 0.995 * ap), ad = std::min(1.0, 0.995 * ad);
         if (log) {
             double mdx = 0, mdi = 0, mdy = 0, mz = 0; int kdx = -1;
@@ -1131,7 +1263,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         for (int i = 0; i < m; ++i) y[i] += ad * dy[i];
     }
-    if (res.status != IpmResult::kOptimal && best_it >= 0 && best_it < res.iterations) {
+    if (res.status != IpmResult::kOptimal && res.status != IpmResult::kCrossoverReady && best_it >= 0 && best_it < res.iterations) {
         const double gap = std::fabs(res.primal_obj - res.dual_obj) / (1.0 + std::fabs(res.primal_obj));
         if (best_score < 0.5 * std::max({res.pinf, res.dinf, gap})) {
             x.swap(bx), y.swap(by), zl.swap(bzl), zu.swap(bzu), xl.swap(bxl), xu.swap(bxu);

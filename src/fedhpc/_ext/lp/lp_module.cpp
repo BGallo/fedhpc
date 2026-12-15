@@ -251,6 +251,13 @@ PYBIND11_MODULE(_fedlp, mod) {
             d["dense_cols"] = r.dense_cols, d["cg_iterations"] = r.cg_iterations;
             d["rel_tiny_on"] = r.rel_tiny_on, d["iterative"] = r.iterative;
             d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
+            d["reverse_pushes"] = S.push_stats_.reverse_pushes;
+            d["basis_trials"] = r.basis_trials, d["basis_swaps"] = r.basis_swaps;
+            d["basis_factors"] = r.basis_factors, d["basis_factor_seconds"] = r.basis_factor_seconds;
+            d["eta_pivots"] = S.push_stats_.eta_pivots, d["push_refactors"] = S.push_stats_.refactors;
+            d["basis_seconds"] = r.basis_seconds;
+            d["push_seconds"] = S.push_stats_.seconds, d["push_ok"] = S.push_stats_.ok;
+            d["dual_push_pivots"] = S.push_stats_.dual_pivots, d["primal_push_pivots"] = S.push_stats_.primal_pivots;
             d["crossover_fixed"] = S.crossover_fixed_;
             d["crossover_skipped"] = S.crossover_skipped_;
             d["face_pivots"] = S.crossover_face_pivots_, d["face_seconds"] = S.crossover_face_seconds_;

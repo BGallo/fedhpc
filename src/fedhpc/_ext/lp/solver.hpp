@@ -208,6 +208,11 @@ public:
         const auto t0 = Clock::now();
         fix_scaling();
         S_->opt = opt_;
+        push_stats_ = {};
+        crossover_fixed_ = crossover_face_pivots_ = 0;
+        crossover_seconds_ = crossover_face_seconds_ = 0.0;
+        crossover_dual_infeasible_ = -1;
+        crossover_skipped_ = false;
         IpmOptions io;
         io.time_limit = ipm_time_limit > 0 ? std::min(ipm_time_limit, time_limit) : 0.8 * time_limit;
         io.max_work = ipm_max_work;
@@ -215,6 +220,7 @@ public:
         io.start = opt_.ipm_start;
         io.slacks = opt_.ipm_slacks;
         io.iterative = opt_.ipm_iterative;
+        io.allow_crossover = true;
         io.correctors = opt_.ipm_correctors;
         last_ipm_ = ipm_solve(*M_, io);
         const IpmResult& r = last_ipm_;
@@ -222,23 +228,36 @@ public:
         // a numerical stop (a non-finite step near the end) leaves the last
         // finite iterate: the crossover starts from it when it is roughly
         // converged, the simplex finishes (Netlib capri stopped at gap 6e-4,
-        // pinf 1e-6, whether it did turned on rounding). Iteration and time
-        // limits keep the strict test: the MIP bounds the work with them
+        // pinf 1e-6, whether it did turned on rounding). A stalled CG
+        // solve can also leave a useful point just outside primal tolerance
+        // (fit2p). The time-limit case keeps the strict handoff test.
         const bool close = r.status == IpmResult::kOptimal ||
-                           (r.status != IpmResult::kRefused && r.pinf < 1e-6 && r.dinf < 1e-6 && gap < 1e-5) ||
+                           r.ready_for_crossover() ||
+                           (r.status == IpmResult::kIterationLimit && r.residuals_measured && r.cg_iterations > 0 &&
+                            r.pinf < 1e-5 && r.dinf < 1e-6 && gap < 1e-5) ||
                            (r.status == IpmResult::kNumerical && r.pinf < 1e-3 && r.dinf < 1e-3 && gap < 1e-3);
-        if (!close) return Status::IterationLimit;
+        if (!close || std::chrono::duration<double>(Clock::now() - t0).count() >= time_limit) return Status::IterationLimit;
         const int m = M_->rows(), n = M_->cols();
+        // Include unsuccessful pushes, basis construction and cleanup on
+        // every exit, including a skipped face or a deadline during a push.
+        struct CrossoverTimer {
+            double& elapsed;
+            Clock::time_point start = Clock::now();
+            ~CrossoverTimer() { elapsed = std::chrono::duration<double>(Clock::now() - start).count(); }
+        } timer{crossover_seconds_};
         if (opt_.crossover_push) {
             const auto dl = t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(time_limit));
             const auto t1 = Clock::now();
-            const auto ps = S_->push_crossover(r.x, r.z, r.y, opt_.crossover_ztol, dl);
+            auto ps = S_->push_crossover(r.x, r.z, r.y, opt_.crossover_ztol, dl);
+            ps.seconds = std::chrono::duration<double>(Clock::now() - t1).count();
             push_stats_ = ps;
             const bool tr = std::getenv("FEDLP_XO_TRACE") != nullptr;
             if (tr)
                 std::fprintf(stderr, "XO push ok %d basic_z %lld then %lld dual pushes %lld pivots %lld superbasic %lld primal pushes %lld pivots %lld refactors %lld repairs %lld %.2fs\n",
                              (int)ps.ok, ps.basic_nonzero_z, ps.basic_nonzero_z2, ps.dual_pushes, ps.dual_pivots, ps.superbasic, ps.primal_pushes,
                              ps.primal_pivots, ps.refactors, ps.repairs, ps.seconds);
+            if (std::chrono::duration<double>(Clock::now() - t0).count() >= time_limit)
+                return Status::IterationLimit;
             if (ps.ok) {
                 crossover_fixed_ = 0, crossover_skipped_ = false;
                 const double left = time_limit - std::chrono::duration<double>(Clock::now() - t0).count();
@@ -306,7 +325,6 @@ public:
         }
         crossover_skipped_ = false;
         S_->warm_start(want);
-        crossover_seconds_ = 0.0;
         const auto t1 = Clock::now();
         const double left = time_limit - std::chrono::duration<double>(t1 - t0).count();
         // (no work cap: a previous solve_counted's - the MIP root's dual
@@ -344,7 +362,6 @@ public:
             S_->opt.dual = opt_.dual;
             if (std::getenv("FEDLP_XO_TRACE")) std::fprintf(stderr, "XO unfix status %d pivots %lld stall %lld\n", (int)st, (long long)S_->stats().iterations, (long long)S_->stats().dual_stall_switches);
         }
-        crossover_seconds_ = std::chrono::duration<double>(Clock::now() - t1).count();
         return st;
     }
     const IpmResult& last_ipm() const { return last_ipm_; }

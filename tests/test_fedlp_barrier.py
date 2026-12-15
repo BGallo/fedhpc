@@ -92,3 +92,89 @@ def test_barrier_iterative_kkt(seed):
     assert info["iterative"] and info["cg_iterations"] > 0, info
     assert sb == 0, info
     assert abs(a.objective - b.objective) <= 1e-6 * (1 + abs(a.objective))
+
+
+@pytest.mark.parametrize("chol", [0, 1, 2])
+def test_iterative_singletons_and_empty_column(chol):
+    """Forced CG bypasses both symbolic orderings. Include signed, non-unit
+    singleton columns and an empty bounded column with a nonzero cost."""
+    A = sp.csr_matrix([[2., -3., 0., 0.], [1., 0., 4., 0.]])
+    b = np.array([1., 3.])
+    P = MipProblem(A, b, b, np.zeros(4), np.ones(4), np.array([1., 1., 1., -1.]), np.zeros(4, bool))
+    lp = LpRelaxation(P, {"threads": 1, "ipm_iterative": 2, "ipm_chol": chol}, network=False)
+    assert lp.lp.barrier(10) == 0
+    info = lp.lp.ipm_info()
+    assert info["iterative"] and info["cg_iterations"] > 0
+    assert info["profile"] == 0
+    np.testing.assert_allclose(lp.x(), [0.5, 0., 0.625, 1.], atol=1e-7)
+
+
+def test_crossover_flat_face_and_stats_reset():
+    """Both bounds are eligible for a zero-cost variable. Crossover must
+    preserve feasibility and a later timeout must not report stale pushes."""
+    rng = np.random.default_rng(5)
+    m, n = 8, 40
+    A = sp.csr_matrix(rng.integers(0, 3, (m, n)).astype(float))
+    b = A @ rng.random(n)
+    P = MipProblem(A, b, b, np.zeros(n), np.ones(n), np.zeros(n), np.zeros(n, bool))
+    lp = LpRelaxation(P, {"threads": 1}, network=False)
+    assert lp.lp.barrier(10) == 0
+    info = lp.lp.ipm_info()
+    assert info["push_ok"] and info["reverse_pushes"] > 0
+    assert 0 < info["push_seconds"] <= info["crossover_seconds"]
+    x = lp.x()
+    np.testing.assert_allclose(A @ x, b, rtol=0, atol=1e-7)
+    assert np.all((x >= -1e-7) & (x <= 1 + 1e-7))
+    assert lp.lp.barrier(0.0) == 3
+    info = lp.lp.ipm_info()
+    assert not info["push_ok"] and info["reverse_pushes"] == 0
+    assert info["push_seconds"] == info["crossover_seconds"] == 0
+    assert lp.lp.solve() == 0
+
+
+def test_kkt_batched_exchanges():
+    """The path block drives CG past the diagonal preconditioner. The
+    other rows each have two competing columns and an analytic optimum."""
+    m, k = 100_000, 220
+    path = sp.diags([1., -1.], [0, -1], shape=(k, k))
+    eye = sp.eye(m - k)
+    A = sp.block_diag((path, sp.hstack([eye, 3 * eye])), format="csr")
+    n = A.shape[1]
+    x0 = np.random.default_rng(1).random(n)
+    b = A @ x0
+    P = MipProblem(A, b, b, np.zeros(n), np.ones(n), np.ones(n), np.zeros(n, bool))
+    lp = LpRelaxation(P, {"threads": 1, "ipm_iterative": 2}, network=False)
+    assert lp.lp.barrier(30) == 0
+    info = lp.lp.ipm_info()
+    assert info["basis_swaps"] > 64
+    assert 0 < info["basis_factors"] < info["basis_swaps"]
+    # For x + 3y = b with unit costs, maximize y.
+    y = np.minimum(1., b[k:] / 3)
+    expected = x0[:k].sum() + (b[k:] - 2 * y).sum()
+    assert lp.objective == pytest.approx(expected, abs=1e-5)
+    np.testing.assert_allclose(A @ lp.x(), b, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("width", [7, 9])
+def test_crossover_large_flat_face(width):
+    """Repeated blocks force many pivots and multiple refactorizations."""
+    m = 50_000
+    rng = np.random.default_rng(13)
+    block = rng.normal(size=(4, width))
+    A = sp.kron(sp.eye(m // 4), block, format="csr")
+    n = A.shape[1]
+    b = A @ rng.random(n)
+    P = MipProblem(A, b, b, np.zeros(n), np.ones(n), np.zeros(n), np.zeros(n, bool))
+    lp = LpRelaxation(P, {"threads": 1}, network=False)
+    assert lp.lp.barrier(30) == 0
+    info = lp.lp.ipm_info()
+    assert info["push_ok"] and info["primal_push_pivots"] > 4096
+    if n <= 2 * m:
+        assert info["eta_pivots"] > 4096
+        assert 0 < info["push_refactors"] < info["eta_pivots"] // 1000
+    else:
+        # More superbasics than rows use model order and standard LU updates.
+        assert info["eta_pivots"] == 0
+    x = lp.x()
+    assert np.all((x >= -1e-7) & (x <= 1 + 1e-7))
+    np.testing.assert_allclose(A @ x, b, atol=1e-7, rtol=0)

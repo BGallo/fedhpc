@@ -1,0 +1,1 @@
+{"instance": "supportcase19", "solver": "gurobi-relax", "status": 2, "objective": 12677205.997862957, "seconds": 12.602784156799316, "threads": 2, "time_limit": 180, "crossover": false}

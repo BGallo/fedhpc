@@ -70,7 +70,7 @@ if solver.startswith("fedlp"):
     t0 = time.perf_counter()
     st = int(lp.barrier(tl)) if solver == "fedlp-ipm" else int(lp.solve())
     out["seconds"] = time.perf_counter() - t0
-    out["status"] = {0: "optimal", 1: "infeasible", 2: "unbounded", 3: "limit", 4: "numerical"}.get(st, str(st))
+    out["status"] = {0: "optimal", 1: "infeasible", 2: "unbounded", 3: "limit", 5: "numerical"}.get(st, str(st))
     s = lp.stats()
     out["iterations"] = s.get("iterations")
     x = np.asarray(lp.x(), float) if st == 0 else None
@@ -78,6 +78,11 @@ if solver.startswith("fedlp"):
         info = lp.ipm_info()
         out.update(ipm_status=info["status"], ipm_iterations=info["iterations"], ipm_seconds=info["seconds"],
                    crossover_seconds=info["crossover_seconds"], iterative=info["iterative"])
+        for k in ("basis_trials", "basis_swaps", "basis_factors", "basis_factor_seconds", "eta_pivots",
+                  "push_refactors", "analyse_seconds", "cg_iterations", "basis_seconds", "pinf", "dinf", "push_seconds",
+                  "push_ok", "reverse_pushes", "dual_push_pivots", "primal_push_pivots", "face_seconds", "face_pivots"):
+            if k in info:
+                out[k] = info[k]
 else:
     import highspy
     h = highspy.Highs()

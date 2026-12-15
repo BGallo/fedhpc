@@ -1327,7 +1327,8 @@ public:
     struct PushStats {
         bool ok = false;
         long long dual_pushes = 0, dual_pivots = 0, primal_pushes = 0, primal_pivots = 0, refactors = 0;
-        long long superbasic = 0, basic_nonzero_z = 0, repairs = 0, basic_nonzero_z2 = 0;
+        long long eta_pivots = 0;
+        long long reverse_pushes = 0, superbasic = 0, basic_nonzero_z = 0, repairs = 0, basic_nonzero_z2 = 0;
         double seconds = 0.0;
     };
     PushStats push_crossover(const std::vector<double>& x0, const std::vector<double>& zipm, const std::vector<double>& y0,
@@ -1372,10 +1373,13 @@ public:
             want[j] = (std::isfinite(u) && (!std::isfinite(l) || u - xj < xj - l)) ? AT_UB : AT_LB;
             live.push_back(j);
         }
-        if ((int)live.size() < m) return ps;
+        if (!m || (int)live.size() < m) return ps;
         std::nth_element(live.begin(), live.begin() + (m - 1), live.end(), [&](int a, int b) { return w[a] > w[b]; });
         for (int k = 0; k < m; ++k) want[live[k]] = BASIC;
         if (!warm_start(want)) return ps;
+        // Push pivots modify head_ in place before st_ and pos_ are installed.
+        // A timeout or failed pivot must force a rebuild on the next solve.
+        basis_valid_ = false;
         std::vector<int> pos(n, -1);
         for (int i = 0; i < m; ++i) pos[head_[i]] = i;
         // a row-wise copy for the dual push's tableau rows
@@ -1458,7 +1462,8 @@ public:
             if (z[head_[i]] != 0.0) D.push_back(head_[i]);
         ps.basic_nonzero_z = (long long)D.size();
         std::sort(D.begin(), D.end(), [&](int a, int b) { return w[a] < w[b]; });
-        std::vector<double> rho(m), arow(n, 0.0);
+        std::vector<double> arow(n, 0.0);
+        std::vector<int> sparse_rows;
         std::vector<int> anzc;
         std::vector<char> mark(n, 0);
         // 1: done, 0: the deadline, -1: a failed pivot
@@ -1467,20 +1472,26 @@ public:
             if (Clock::now() > deadline) return 0;
             if (pos[j] < 0 || z[j] == 0.0) continue;
             const int r = pos[j];
-            {
-                const double* rr = fac_->row(r);
-                std::copy(rr, rr + m, rho.begin());
-            }
+            const double* rho = fac_->row(r);
             anzc.clear();
-            for (int i = 0; i < m; ++i) {
+            auto scatter = [&](int i) {
                 const double ri = rho[i];
-                if (ri == 0.0) continue;
+                if (ri == 0.0) return;
                 for (int e = rs[i]; e < rs[i + 1]; ++e) {
                     const int k = rc[e];
                     if (pos[k] >= 0) continue;
                     if (!mark[k]) mark[k] = 1, anzc.push_back(k);
                     arow[k] += ri * rv[e];
                 }
+            };
+            // Keep the dense scan's accumulation and Harris tie order.
+            // The factor owns rho and its pattern until the next solve.
+            if (const auto* nz = fac_->row_nz(); nz && nz->size() * 16 < (size_t)m) {
+                sparse_rows.assign(nz->begin(), nz->end());
+                std::sort(sparse_rows.begin(), sparse_rows.end());
+                for (int i : sparse_rows) scatter(i);
+            } else {
+                for (int i = 0; i < m; ++i) scatter(i);
             }
             const double t = z[j], sg = t > 0 ? 1.0 : -1.0;
             // ratio test (two passes, Harris): s >= 0 the step, z_k(s) = z_k - sg s a_k
@@ -1559,8 +1570,91 @@ public:
             P.push_back(j);
         }
         ps.superbasic += (long long)P.size();
-        std::sort(P.begin(), P.end(), [&](int a, int b) { return w[a] > w[b]; });
+        // Push near-bound variables first on large faces. They can often
+        // leave the interior without a pivot while the basics have slack.
+        // On very wide faces keep neighboring columns together instead.
+        // Sorting by weight scatters their support across the entire LU.
+        if (P.size() <= 1000)
+            std::sort(P.begin(), P.end(), [&](int a, int b) { return w[a] > w[b]; });
+        else if (m < 50000 || P.size() <= (size_t)m)
+            std::sort(P.begin(), P.end(), [&](int a, int b) { return w[a] < w[b]; });
         const double ptol = opt.primal_tol;
+        // Primal pushes only need forward solves. Store sparse eta
+        // columns for a block of pivots on top of a fixed LU. Index by
+        // pivot position so each solve visits only reachable updates.
+        bool indexed = m >= 50000 && P.size() >= 5000 && P.size() <= (size_t)m;
+        struct Eta { int row, begin, end, next; double pivot; };
+        std::vector<Eta> eta;
+        std::vector<int> first(indexed ? m : 0, -1), last(first), ix, heap;
+        std::vector<double> val;
+        std::vector<char> seen(first.size(), 0);
+        auto pending = [&](int k, int after) {
+            while (k >= 0 && k <= after) k = eta[k].next;
+            if (k < 0) return;
+            heap.push_back(k);
+            std::push_heap(heap.begin(), heap.end(), std::greater<int>());
+        };
+        auto apply = [&]() {
+            for (int i : anz_) {
+                seen[i] = 1;
+                pending(first[i], -1);
+            }
+            while (!heap.empty()) {
+                std::pop_heap(heap.begin(), heap.end(), std::greater<int>());
+                const int k = heap.back();
+                heap.pop_back();
+                const auto& e = eta[k];
+                pending(e.next, k);
+                if (alpha_[e.row] == 0) continue;
+                const double xq = alpha_[e.row] /= e.pivot;
+                for (int t = e.begin; t < e.end; ++t) {
+                    const int i = ix[t];
+                    if (!seen[i]) {
+                        seen[i] = 1;
+                        anz_.push_back(i);
+                        pending(first[i], k);
+                    }
+                    alpha_[i] -= xq * val[t];
+                }
+            }
+            for (int i : anz_) seen[i] = 0;
+        };
+        auto add_eta = [&](int r, int j) {
+            const int k = (int)eta.size();
+            if (first[r] < 0) first[r] = k;
+            else eta[last[r]].next = k;
+            last[r] = k;
+            const int begin = (int)ix.size();
+            for (int i : anz_) {
+                if (i == r || alpha_[i] == 0) continue;
+                ix.push_back(i);
+                val.push_back(alpha_[i]);
+            }
+            eta.push_back({r, begin, (int)ix.size(), -1, alpha_[r]});
+            pos[head_[r]] = -1;
+            head_[r] = j;
+            pos[j] = r;
+            ++ps.eta_pivots;
+            if (k < 4095 && ix.size() < (size_t)m * 4 && std::fabs(alpha_[r]) >= 1e-5) return true;
+            if (!local_refactor()) return false;
+            rf_w = stats_.work;
+            if (k < 500) indexed = false;
+            for (const auto& e : eta) first[e.row] = -1;
+            eta.clear();
+            ix.clear();
+            val.clear();
+            return true;
+        };
+        // LuFT only clears its original output pattern on the next solve.
+        // Clear extra entries even when a push exits early.
+        struct ClearFill {
+            std::vector<double>& col;
+            const std::vector<int>& rows;
+            size_t original;
+            ~ClearFill() {
+                for (size_t t = original; t < rows.size(); ++t) col[rows[t]] = 0.0;
+            }
+        };
         for (int j : P) {
             if (Clock::now() > deadline) return 0;
             if (pos[j] >= 0) continue;
@@ -1570,8 +1664,13 @@ public:
             else if (z[j] < 0 && std::isfinite(u)) target = u;
             else if (!std::isfinite(u) || (std::isfinite(l) && x[j] - l <= u - x[j])) target = l;
             else target = u;
-            const double delta = target - x[j], sd = delta > 0 ? 1.0 : -1.0;
+            double delta = target - x[j], sd = delta > 0 ? 1.0 : -1.0;
             ftran_alpha(j);
+            ClearFill clear{alpha_, anz_, anz_.size()};
+            if (!eta.empty()) {
+                apply();
+                for (int i : anz_) if (!std::isfinite(alpha_[i])) return -1;
+            }
             // basics move by -s sd alpha_i, s in [0, |delta|]
             double smin = std::fabs(delta);
             for (int i : anz_) {
@@ -1585,6 +1684,29 @@ public:
                 } else {
                     if (!std::isfinite(hi) || xb > hi + ptol) continue;
                     smin = std::min(smin, (hi - xb + ptol) / -a);
+                }
+            }
+            // A zero reduced cost allows either bound. If the nearer
+            // one is blocked, try the other with the same FTRAN. Only
+            // switch for a full feasible step, never for another pivot.
+            if (smin < std::fabs(delta) && z[j] == 0.0 && std::isfinite(l) && std::isfinite(u)) {
+                const double other = sd > 0 ? l : u;
+                const double move = other - x[j];
+                bool feasible = true;
+                for (int i : anz_) {
+                    const int b = head_[i];
+                    const double next = x[b] - move * alpha_[i];
+                    if (!(next >= M_.lb(b) - ptol && next <= M_.ub(b) + ptol)) {
+                        feasible = false;
+                        break;
+                    }
+                }
+                if (feasible) {
+                    target = other;
+                    delta = move;
+                    sd = -sd;
+                    smin = std::fabs(delta);
+                    ++ps.reverse_pushes;
                 }
             }
             int r = -1;
@@ -1618,7 +1740,7 @@ public:
             x[j] += sd * step;
             const int b = head_[r];
             x[b] = r_upper ? M_.ub(b) : M_.lb(b);
-            if (!replace(r, j)) return -1;
+            if (!(indexed ? add_eta(r, j) : replace(r, j))) return -1;
             ++ps.primal_pivots;
         }
         return 1;
@@ -1638,7 +1760,6 @@ public:
             const double l = M_.lb(j), u = M_.ub(j);
             want[j] = (std::isfinite(u) && (!std::isfinite(l) || u - x[j] < x[j] - l)) ? AT_UB : AT_LB;
         }
-        basis_valid_ = false;   // the factor holds the pushes' updates: warm_start refactorises
         ps.ok = warm_start(want);
         ps.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
         if (ps.ok && std::getenv("FEDLP_XO_TRACE")) {

@@ -1,0 +1,1 @@
+{"rows": 10713, "cols": 1429098, "nnz": 4287094, "seconds": 450.4661852019999, "status": "limit", "iterations": 44, "ipm_iterations": 44, "crossover_iterations": 0, "instance": "supportcase19", "solver": "highs-ipm-pre", "time_limit": 450.0, "protocol": "v2"}
