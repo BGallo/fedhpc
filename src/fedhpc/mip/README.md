@@ -492,255 +492,60 @@ dependencies):
 - `pyspy FILE --build perf`: py-spy --native stacks, the native time
   attributed to its innermost Python frame.
 
-## Python and C++: where the time goes, and what the split costs
+## Architecture and current limitations
 
-The engine is Python orchestration over two C++ kernels: fedlp (the LP,
-`_ext/lp`) and fedmip (propagation, `_ext/mip`). Presolve, cuts,
-heuristics, branching and the tree are Python (NumPy/SciPy for the vector
-work). `scripts/profile.py perf` measures the split with hardware sampling
-(Python 3.12+ `-X perf` frames); self time by component:
+The production solve runs in C++ from presolve through the search and
+postsolve. Python provides the model interface and callbacks, plus reference
+implementations for component tests. Older profiles of the retired Python
+node engine do not describe the current engine; see [CPP_PLAN.md](CPP_PLAN.md)
+for the migration and subsequent measurements.
 
-| Instance (60 s, one thread) | LP size | fedlp | fedmip | Python interpreter | NumPy/SciPy | node cost |
-|---|---|---|---|---|---|---|
-| csched008 | 351 x 1.3 k | 91.0 % | - | 2.2 % | 0.2 % | 6.2 ms (LP 5.2) |
-| AF_N50_M2_R4_1 | 2.5 k x 100 k | 87.1 % | - | 3.3 % | 2.8 % | ~0.9 s |
-| TI_N50_M2_R0_1 (network form) | 1.6 k x 70 k | 73.6 % | 1.5 % | 9.4 % | 6.4 % | ~1.5 s |
-| bppc4-08 | 111 x 1.5 k | 49.0 % | 6.1 % | 24.4 % | 5.7 % | 2.9 ms (LP 1.0) |
+FedMILP has event-driven propagation, presolve with probing and substitutions,
+a clique table, root cuts and optional tree cuts, propagation conflicts and
+LP dual proofs, symmetry detection with orbital and orbitope fixing, reliability
+branching, and root and tree restarts. Its heuristics include Feasibility Jump,
+rounding, dives, the feasibility pump, RENS, RINS and scheduling heuristics.
+FedLP supplies scaled simplex and an interior-point root option with crossover.
+Some techniques are selective or optional; the options in `solver.hpp` are the
+source of truth for their defaults.
 
-**What this says.**
-- On the benchmark's big LPs (Kramer N = 50, the MIPLIB scheduling set) the
-  split is not the bottleneck: 85-95 % of the time is in C++, most of it
-  inside dual pivots. Moving Python code to C++ would buy at most the
-  remaining 5-15 %.
-- On small LPs it is: bppc4-08's nodes cost 2.9 ms, of which the LP is
-  1.0 ms. The interpreter's quarter is per-node bookkeeping - the node's
-  domain arrays, the heap of nodes, pseudocost NumPy ops on tiny arrays,
-  rounding's Python loop over fractional columns, `lp.x()` copies and the
-  per-column `set_bounds` calls. SCIP and HiGHS process such nodes in tens
-  of microseconds of overhead; here each crossing costs a few microseconds
-  and each NumPy call on a tiny array ~1-5 us, dozens of them per node.
-- Python hurt most where a loop ran per element: GMI's per-entry
-  substitution and the cut pool's dict dot products took 18-25 s per
-  root cut round on TI/AF until vectorised (now < 1 s); the vectorised
-  NumPy propagator re-derived every row each round (now C++, event
-  driven). Both cases are the same lesson: Python is fine per *phase*,
-  per *node* it is marginal, per *entry* it is fatal.
-- py-spy (`profile.py pyspy`) attributes native time to the Python call
-  sites (which heuristic, which separator); its totals include idle pool
-  threads, so the split above is taken from perf.
+The remaining limitations are about both coverage and effectiveness:
 
-**Costs of the boundary itself**, small but structural:
-- every LP call converts arguments and returns copies (`x()`, bases,
-  DSE weights: O(n) per call);
-- the GIL is released in `solve()` only;
-- state lives on both sides (the LP's bounds in fedlp and in
-  `LpRelaxation`, the domain in the propagator's trail and in NumPy
-  arrays), copied at every node.
+- **Large LPs:** cold-start method selection, dual phase I for starts that
+  cannot be made dual feasible by bound flips, factorization stability and
+  expensive FTRAN/PRICE operations remain important. Warm LP performance does
+  not imply the same performance on large cold roots.
+- **Tree cuts:** separation and ageing exist, but queue-based separation is
+  off by default. Extra rows can increase node-LP work enough to outweigh the
+  stronger bound; cut locality, row lifetime and their effect on stored bases
+  need better management.
+- **Presolve and cuts:** more effective aggregation and bound strengthening,
+  and stronger flow-cover and network-oriented separation, could improve
+  particular model classes. Existing path and tableau cuts already help;
+  more cuts do not always make a solve faster.
+- **Search and parallelism:** branching, heuristics and symmetry handling are
+  present but less extensive and adaptive than in mature solvers. Worker tasks
+  can use threads; there is no parallel branch-and-bound tree or concurrent
+  root portfolio. Work-based phase budgets improve reproducibility, subject
+  to the wall-clock limit and the accuracy of work estimates.
+- **Model coverage:** the solver targets linear MILP. Indicators, SOS,
+  semi-continuous variables and quadratic or general constraints are not a
+  comparable native modelling interface; the MPS reader rejects SC bounds.
 
-**Options.**
-1. *Keep the split, batch the crossings* (cheapest): vector calls
-   (`set_bounds_many` is the first), the domain kept in the propagator and
-   handed to fedlp in C++ without a Python round trip, rounding and
-   fractionality in C++. Recovers most of the small-LP overhead.
-2. *A C++ node engine, Python as plug-ins* (what SCIP's plug-in design and
-   HiGHS's MIP solver look like from PySCIPOpt / highspy): node selection,
-   domain via the trail, LP warm start, pseudocost branching and the
-   node-level heuristics in C++; Python callbacks for root heuristics,
-   structure detection (list scheduling), separators under development, at
-   a controlled frequency. Node overhead drops to microseconds; the
-   research loop (new heuristics, new separators in NumPy) stays in Python.
-3. *All C++*: what the commercial and the open-source codes do; the
-   fastest, and the costliest to change. Not warranted while the LP's
-   pivots are 70-90 % of the time on the target models.
+The current comparison and priorities are in [FEATURE_GAPS.md](FEATURE_GAPS.md).
+The latest recorded MIPLIB v71 run in [CPP_PLAN.md](CPP_PLAN.md) solved 41 of
+240 instances in 60 seconds, versus 66 for HiGHS and 109 for Gurobi in that
+comparison. These numbers describe that particular benchmark and configuration,
+not every workload.
 
-Recommendation: 1 now (it is mechanical), 2 when the small-LP families
-(MIPLIB packing, scheduling with small LPs) become the target. The direct
-Python integration is worth keeping as the plug-in surface either way.
+## Development priorities
 
-## Against full-scale MILP solvers: the biggest missing features
-
-HiGHS (open source; Huangfu & Hall's simplex, Achterberg-style branch and
-cut), SCIP (open source; the reference academic framework, Achterberg 2007
-and the SCIP Optimization Suite reports) and Gurobi (commercial; features as
-its documentation and logs report). Ordered by how much each is worth on
-general MILP, with what it would take here.
-
-| # | Feature | HiGHS | SCIP | Gurobi | fedhpc.mip | Expected effect |
-|---|---|---|---|---|---|---|
-| 1 | **Presolve depth**: aggregation (doubleton/tripleton equations, free column substitution), dominated columns, parallel rows/columns, implied free columns, probing, clique extraction and merging, coefficient strengthening on all rows, sparsification; restarts | yes (most) | yes (all) | yes (all, plus more) | removals, FBBT, dual fixing, Savelsbergh on binary rows; no aggregation, no probing, no cliques, no restarts | the largest single factor on MIPLIB: presolve often removes 30-70 % of rows and columns and tightens the LP bound before the first pivot |
-| 2 | **Cuts at scale and in the tree**: c-MIR over all aggregations, flow cover, lifted knapsack cover, clique, implied bound, multi-commodity flow, zero-half, GMI with a stable selection, mod-k, lift-and-project; separation at nodes; a cut pool with ageing; cut selection by efficacy, parallelism, integral support and objective parallelism | MIR, cover, clique, implied bound, GMI, path aggregation; local cuts | all of these and more | all, plus network/MCF, RLT, BQP | GMI, cover, zero-half, c-MIR (root only), efficacy and parallelism | Gurobi reports cuts as the second largest factor after presolve (often 2-10x on MIPLIB) |
-| 3 | **Conflict analysis** (infeasible and bound-exceeding nodes, propagation conflicts, CDCL-style learned constraints) | yes (since 1.3) | yes (graph and dual-ray conflicts) | yes | none | prunes trees by 10-30 % on average, much more on scheduling/combinatorial models (csched) |
-| 4 | **Symmetry handling**: orbital fixing, orbitopes, symretopes, symmetry-breaking inequalities, orbital branching; automorphism detection (bliss/nauty) | orbitopes and orbital fixing | full (Pfetsch & Rehn; Hojny) | yes | none | decisive on bin packing and identical-machine models (fhnw-binpack, bppc): orders of magnitude |
-| 5 | **LP engine for MIP**: dual simplex with bound flipping tuned for re-solves, presolve and scaling inside the LP, crash bases, interior point with crossover for cold large roots, concurrent root solves, stabilised pricing, parallel PRICE | dual + IPX + PDLP | SoPlex / any LP | dual, primal, barrier, concurrent, PDLP | fedlp: primal/dual simplex, no scaling, no LP presolve, no barrier | physiciansched's root LP does not finish; per pivot fedlp's dual is ~3x Gurobi's on the Kramer masters |
-| 6 | **Primal heuristics portfolio**: RINS, RENS, local branching, crossover, DINS, proximity search, feasibility pump with stage 3, ZI round, shifting, octane, alternating (MIP-start repair), CP-style probing dives, adaptive large neighbourhood search; scheduling by frequency and success | RINS, RENS, feasibility pump, ZI round, shifting, randomized rounding | ~50 heuristics with ALNS | many, plus solution improvement in parallel | rounding, fix-and-propagate with backjumping, two dives, pump, RENS, RINS, list scheduling | gfd, lectsched, csched, fhnw: no incumbent here |
-| 7 | **Branching**: reliability branching with hybrid inference/conflict scores, pseudocost initialisation by strong branching on the LP's best candidates with domain propagation, lookahead, cloud branching, multi-aggregated branching; node selection with estimates (best estimate, BFS/DFS interleaving), restarts, root reoptimisation | reliability + more | reliability with conflict/inference scores, best estimate with plunging | proprietary, strong | reliability pseudocosts, best bound with plunging | 10-30 % of tree size typically |
-| 8 | **Parallelism**: deterministic parallel tree search, concurrent heuristics, racing/concurrent root | parallel LP and some tree parallelism | UG (ParaSCIP/FiberSCIP) | deterministic parallel B&B | none (one thread by design here) | 2-8x on 8-16 cores for Gurobi |
-| 9 | **Numerical safety**: scaling, exact/safe dual bounds (SCIP exact), tolerance management, feasibility repair of solutions (polishing), cut numerics (dynamism, scaling, relaxation) | yes | yes, plus exact mode | yes, NumericFocus | cut safeguards only; no scaling | robustness on MIPLIB's numerically hard instances |
-| 10 | **Model features**: general constraints (SOS1/2, indicators, semicontinuous, quadratic/MIQP/MIQCP, nonlinear in SCIP), objective-cutoff, MIP starts, callbacks, warm starts, solution pools, multi-objective | most | most (MINLP) | all | linear MILP only, MPS without SC/SOS/QP; no callbacks | coverage, not speed |
-
-**What closes the most gap per effort, for this code base.**
-1. *Presolve aggregation and probing* (item 1): self-contained, in Python
-   on sparse matrices with a postsolve stack; probing on binaries reuses
-   the C++ propagator's trail directly (fix, propagate, undo).
-2. *Conflict analysis* (item 3): the propagator already knows the failing
-   row; with reasons recorded on its trail (which row implied each bound)
-   it can derive a conflict clause as SCIP does, and the solver can add it
-   as a cut or a propagation constraint.
-3. *Cuts in the tree and a pool with ageing* (item 2): the separators exist;
-   the solver needs local cuts (valid in a subtree), a pool, and row
-   management in fedlp (already incremental).
-4. *Symmetry* (item 4): orbitopes for identical machines/bins need the
-   permutation structure; detection via bliss/nauty would be a new
-   dependency (could be installed as `pynauty` or by building bliss).
-5. *LP robustness* (item 5): scaling and an LP presolve inside fedlp;
-   barrier is a large project (HiGHS's IPX could be called through highspy
-   for cold roots instead).
-6. *Heuristic portfolio scheduled by success* (item 6), *branching scores
-   with conflicts and inference* (item 7).
-
-## Architecture against HiGHS, SCIP and Gurobi, and the plan
-
-**Measured at the root** (`miplib_general`, one node each; % of the gap
-between the LP bound and the optimum closed; HiGHS 1.16 `mip_max_nodes=1`,
-Gurobi 13 `NodeLimit=1`, which includes its root heuristics and restarts):
-
-| Instance | fedhpc.mip before | after this round | HiGHS | Gurobi |
-|---|---|---|---|---|
-| mas76 / mas74 | 0 / 0 | 8.3 / 7.2 | 15.2 / 10.1 | 15.5 / 9.0 |
-| assign1-5-8 | 0 | 9.4 | 37.1 | 30.2 |
-| neos5 | 4.2 | **21.5** | 15.9 | 17.3 |
-| neos-911970 | 0 | 79 (23.3 -> 48.2) | 94.9 | 0 |
-| beasleyC3 | 45 | 57 | 95.2 | 98.1 |
-| p200x1188c / sp150x300d | 18 / 56 | 18 / 60 | 100 / 100 | 100 / 100 |
-| exp-1-500-5-5 / tr12-30 | 96.8 / 92.5 | 96.8 / 92.5 | 100 / 99.7 | 80.2 / 99.1 |
-
-The two biggest root fixes were mechanical: Gomory cuts were rejected on
-every small problem by a support cap meant for the 40 k-column arc-flow
-LPs (now: half the columns, but never below 1,000), and the cut loop
-stopped after 3 rounds without bound progress, where on degenerate LPs
-violated cuts move the vertex for several rounds before the bound moves
-(now 12 rounds when the root LP is cheap; neos-911970's root went from
-23.3 to 48.2).
-
-**Components, side by side** (HiGHS from its MIP solver sources and
-Bernhard et al.'s design; SCIP from Achterberg 2007 and the SCIP
-Optimization Suite reports; Gurobi from its documentation and logs):
-
-| | fedhpc.mip | HiGHS | SCIP | Gurobi |
-|---|---|---|---|---|
-| Language / structure | Python orchestration, C++ LP and propagation | C++ | C, plug-ins | C, closed |
-| Presolve | removals, FBBT, dual fixing, coefficient tightening, doubletons, free singletons, parallel rows, probing | + dominated columns, sparsification, clique merging, implied integers | + symmetry, many more | the most extensive |
-| Clique table | rows + probing, cuts, propagation | yes (central: propagation, cuts, conflicts) | yes | yes |
-| Cuts | GMI, cover, zero-half, c-MIR (VUB, aggregation), clique; root only | tableau (GMI), path MIR, mod-k, clique, implied bound; root + cut pool in tree | ~20 separators, in tree | ~20, network/flow path, in tree |
-| Conflicts | propagation nogoods (deletion filter) | conflict pool from propagation and LP | graph + dual-proof conflicts | yes |
-| Heuristics | rounding, FJ, fix-and-propagate (backjumping), dives, pump, RENS, RINS, list scheduling | FJ, randomized/central/ZI rounding, shifting, pump, RENS, RINS | ~50, ALNS | many, parallel |
-| Branching / search | reliability pseudocosts, best bound with plunging, RC fixing, restart | reliability + inference, hybrid estimate, restarts | hybrid scores, best estimate | proprietary |
-| Symmetry | none | orbitopes, orbital fixing | full | yes |
-| LP | own dual/primal simplex, warm DSE, no scaling | own dual simplex, IPX for cold LPs | SoPlex | primal/dual/barrier/concurrent |
-
-**Biggest levers for general MIP (to match HiGHS), in order:**
-1. *Flow and path cuts on fixed-charge/network models* (p200x1188c,
-   sp150x300d, mc11, beasleyC3: HiGHS's path separator and Gurobi's flow
-   cover/flow path/network cuts close 95-100 % at the root, we 18-60 %).
-   Our c-MIR substitutes variable bounds but the links' big-M (x <= 3950 y
-   in p200x1188c) is uniform; path aggregation across several nodes with
-   the bound substitution chosen per path is what is missing.
-2. *Search speed on small LPs*: HiGHS processes nodes in tens of
-   microseconds of overhead, we in ~0.5 ms of Python bookkeeping plus the
-   LP (the Python/C++ section above); the C++ node engine is the fix.
-3. *LP-infeasibility conflicts* (dual proofs from fedlp's Farkas row),
-   which is where csched-like trees fail; propagation nogoods alone found
-   none on csched008.
-4. *Cuts in the tree* with a pool and ageing.
-5. *Symmetry* for the bin-packing instances.
-6. *Huge LPs* (gfd, physiciansched): scaling, crash, IPX for cold roots.
-
-**Arc-flow and time-indexed scheduling against Gurobi.** Where we stand:
-level or ahead on TI with many machines or late release dates, ahead on
-TI_N100_M2_R0, behind on M = 2 with early releases (Gurobi proves
-AF_N50_M2_R0 at its root node in 52 s; we end at 0.13-0.14 %). What is
-missing there:
-- *Node LP speed*: AF child LPs need 100-11 k dual pivots at ~0.45 ms (3x
-  Gurobi's per pivot); restarts after reduced-cost fixing shrink them by
-  72-95 %, which closed most of the N = 50 M = 5 gap.
-- *Root bound*: Gurobi's root adds +16 on AF_N50_M5_R4 against our +4
-  (zero-half, Gomory, MIR, clique); the gap left is mostly the zero-half
-  separator's reach (it caps rows and columns) and cuts in the tree.
-- *Branching on time*: SOS/GUB branching on a job's start time (split its
-  placements at the LP's mean start: Sousa & Wolsey 1992; van den Akker,
-  Hurkens & Savelsbergh 2000) balances TI/AF trees far better than
-  variable branching; not implemented.
-- *Column generation for N >= 100*: lpfirst's pricing avoids building all
-  placements; the MIP builds them all (TI_N100_M2: 32 MB of MPS).
-
-## Analysis: what the engine has, what it lacks
-
-### What it has
-
-| Area | In fedhpc.mip | Notes |
-|---|---|---|
-| Presolve | fixed, empty and singleton rows and columns; propagation with redundant rows; dual fixing; Savelsbergh coefficient tightening | scatter-only postsolve |
-| LP | fedlp: bounded primal (Devex, sifting, partial pricing) and dual (DSE, BFRT, cost perturbation, flip start), FT-LU with hyper-sparse solves | cold root: primal on wide LPs, falling back to the dual; warm nodes: dual with saved DSE weights |
-| LP reformulation | interval rows to network rows | TI's LP at ~5 % of its nonzeros |
-| Propagation | C++, event driven, bound trail | node domains propagate from the path's rows only |
-| Cuts | GMI (with implied integers), extended covers, zero-half, c-MIR with aggregation; efficacy and parallelism pool; slack cuts removed after the root | root only |
-| Branching | reliability pseudocosts, strong branching under a pivot budget | |
-| Search | best bound with plunging, deepest-first ties, integral-objective rounding | |
-| Heuristics | rounding, fix-and-propagate with backjumping, two dives, objective feasibility pump, RENS, RINS, interval and arc-flow list scheduling | |
-
-### What it lacks, by expected gain on the benchmark families
-
-1. **Per-pivot speed of the dual on node LPs.** After this round, node LPs
-   and strong branching are 70-90 % of the time on the unsolved Kramer
-   instances. Child LPs need 100-11 k dual pivots on the degenerate flow
-   LPs, at ~0.45 ms each on AF_N50_M2 (about 3x Gurobi's). The pivot row's
-   PRICE and candidate pass cost the most (20-56 k entries a row).
-2. **Local cuts and a cut pool across the tree.** All cuts are root cuts;
-   Gurobi also separates in the tree (zero-half and MIR again at nodes).
-3. **Conflict analysis.** Infeasible nodes teach nothing; SCIP's conflict
-   graphs prune csched-like trees much faster.
-4. **Symmetry handling.** Kramer's identical machines are symmetric in the
-   TI and AF models only through the aggregated capacity (no machine
-   index), but MIPLIB's bin packing (bppc, fhnw-binpack) needs orbital
-   fixing or orbitopes.
-5. **Presolve aggregation** (doubleton equations, parallel rows and
-   columns) with a postsolve stack; probing and clique detection.
-6. **MIPLIB-scale robustness.** physiciansched's root LP (100 k rows) does
-   not finish in 120 s: scaling, a crash for big equality-heavy LPs, and
-   a barrier for cold solves would be needed. gfd/lectsched/csched find no
-   incumbent: they need problem-independent heuristics stronger than
-   diving (local branching, ...).
-7. **Restarts and root node reoptimisation**, which Gurobi uses when the
-   root fixes many columns.
-
-### Options implemented but off by default
-
-| Option | Where | Why off | Where it could pay |
-|---|---|---|---|
-| `mp_min_cols` (multiple pricing) | fedlp | 3x the pivots of full Devex on pos_congestion | LPs with cheap dot products and expensive pivot rows |
-| `partial_min_cols` (partial pricing) | fedlp | 2.9x the pivots on pos_congestion's masters | on now for the cold root primal of wide LPs (Kramer: 2-5x faster); candidates: other LPs with n >> m |
-| `dual_sift` (dual over the working set) | fedlp | lost on pos_congestion (3.1 -> 6.3 s) | masters with many irrelevant columns |
-| `dual_flip_min_rows` = 3000 | fedlp | the primal won below 3 k rows on the lpfirst trace | boxed LPs of any size where the crash is far from dual feasible |
-| `phase1_limit` = 0 | fedlp | a caller's budget | set by the MIP root policy |
-| `schedule_crash` (removed with the Python solve, round 11) | mip | the crash from a Smith schedule did not beat the slack basis on TI (9.9 vs 8.0 s); from a near-optimal point AF_N50_M5_R0 went 1.15 -> 0.53 s | AF models with a good schedule before the LP |
-| `PricingOptions.warm_nodes` | bpc | even in total | deeper B&P trees |
-| SR cuts (bpc) | bpc | negative on the Rm instances | other set-partitioning masters |
-| `root_lp` = "dual" / "primal" | mip | "auto" chooses | LPs where the size rule misjudges (AF_N50_M5_R0's dive succeeded from the dual's vertex: 7.6 s against a timeout) |
-| `network_lp` = False | mip | on by default | (debugging: same LP, original rows) |
-
-## Next steps
-
-1. **Network and path cuts** for fixed-charge/network design (p200x1188c,
-   sp150x300d, mc11, beasleyC3: Gurobi's root closes them with flow cover,
-   flow path and network cuts; our c-MIR with variable bounds gets part).
-2. **The dual on huge LPs** (gfd, physiciansched: 100-250 k rows, the root
-   LP does not finish): scaling, a crash, an LP presolve, or IPX through
-   highspy for cold roots.
-3. **Node-local reduced-cost fixing and in-tree restarts**: the root's
-   fixing is global only.
-4. **Conflict analysis** from the propagator's failing rows.
-5. **The C++ node engine** when small-LP families become the target (the
-   Python/C++ section above).
-6. **Kramer N = 100 M = 2 AF**: no incumbent on AF_N100_M2_R0 (the root LP
-   and the restart's sub-solve take the time); the flow list scheduler runs
-   only after the root LP.
+1. Maintain independent solution, bound and postsolve regression checks,
+   especially for numerical tolerances and interrupted solves.
+2. Improve cold-root LP choice, dual startup and factorization robustness;
+   profile FTRAN and PRICE on representative large LPs.
+3. Control tree cuts by their benefit and downstream LP cost, including row
+   lifetime and basis restoration; test both gains and regressions.
+4. Use model-class benchmarks and ablations to target presolve, separator,
+   heuristic and search improvements. Evaluate parallel PRICE before a
+   parallel tree, with deterministic candidate ordering and a serial fallback.
