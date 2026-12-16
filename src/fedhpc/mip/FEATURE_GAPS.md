@@ -1,6 +1,6 @@
 # fedmip feature gaps against mature MILP solvers
 
-Current assessment as of 2026-12-04. FedMILP is the C++ engine in
+Assessment from 2026-12-04, with cut coverage updated on 2026-12-16. FedMILP is the C++ engine in
 `_ext/mip`, using fedlp in `_ext/lp`. This document distinguishes features
 that are absent from features that exist but need more reach or better policy.
 [CPP_PLAN.md](CPP_PLAN.md) contains the benchmark history and experiment details;
@@ -13,7 +13,7 @@ that are absent from features that exist but need more reach or better policy.
 | LP | Primal and dual simplex, DSE, bound flipping, scaling, sparse factorization, root interior point and crossover | Cold-root method choice, robustness and speed on large LPs; a general dual phase I; concurrent root methods |
 | Presolve | Propagation, fixings, singleton and doubleton reductions, substitutions, parallel rows/columns, probing, clique merging, dominated columns and implied integers | Stronger aggregation, bound strengthening and sparsification on general models |
 | Propagation and conflicts | Event-driven propagation, objective cutoff propagation, propagation conflicts, and LP infeasibility/cutoff dual proofs | Richer conflict analysis and integration with search; broader clique and cut-pool reasoning |
-| Cuts | Tableau/GMI, c-MIR and path aggregation, cover, zero-half, clique and implied-bound cuts; pool and ageing; optional tree separation | Stronger separation on some models, flow-cover/network families, and cost-effective tree cut lifetime and locality |
+| Cuts | Tableau/GMI, c-MIR and path aggregation, cover, zero-half, clique and implied-bound cuts, [flow covers, network cutsets and mixing](../../../docs/structured_cuts.md), pool and ageing, optional tree separation | Longer flow paths, larger network partitions, and cost-effective tree cut lifetime and locality |
 | Symmetry | Detection, orbital fixing and full-orbitope fixing | Broader symmetry structures and techniques; performance depends on what detection finds |
 | Heuristics | Rounding, Feasibility Jump, dives, fix-and-propagate, feasibility pump, RENS, RINS and scheduling heuristics | Broader and more adaptive solution-finding and improvement portfolio |
 | Search | Reliability pseudocost and strong branching, best bound with plunging, reduced-cost fixing, restarts; optional start-time branching | More adaptive node selection and branching signals; general search strength |

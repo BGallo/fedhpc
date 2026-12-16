@@ -12,7 +12,7 @@ This audit uses the native code at cd7a5e3. The [serial profile](milp_serial_pro
 
 The [root loop](../src/fedhpc/_ext/mip/solver.hpp), [cut pool](../src/fedhpc/_ext/mip/cuts.hpp), [generator](../src/fedhpc/_ext/mip/cutgen.hpp) and [tableau path](../src/fedhpc/_ext/mip/tableau_cuts.hpp) already cover GMI, tableau rounding, complemented MIR, row and path aggregation, lifted knapsack and mixed covers, zero-half, cliques, implied bounds and scheduling-specific inequalities. Direct GMI and tableau generation have separate controls. Variable-bound substitutions can derive some flow-cover inequalities.
 
-The following ranking reflects expected coverage and implementation cost. There are no paired separator results yet.
+The following ranking reflects the audit at cd7a5e3. Commit 8b29187 subsequently added [flow covers, one- and two-balance network cutsets and mixing cuts](structured_cuts.md) with paired root measurements. Longer paths, larger partitions and the additional rounding families remain open.
 
 | Priority | Dedicated separator or extension | First experiment and limiting case |
 |---|---|---|
