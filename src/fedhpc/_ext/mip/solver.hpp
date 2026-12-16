@@ -25,6 +25,7 @@
 
 #include "cliques.hpp"
 #include "cuts.hpp"
+#include "structured_cuts.hpp"
 #include "cutgen.hpp"
 #include "fj.hpp"
 #include "fj_jump.hpp"
@@ -1668,6 +1669,8 @@ private:
         if (o.cmir) vb_ = variable_bounds(P);
         VarBounds& vb = vb_;
         GomorySeparator gmi(P, par, impint);
+        std::unique_ptr<StructuredCuts> structured;
+        const int structured_start = o.path_cuts ? std::max(0, o.structured_cut_delay) : 0;
         // the loop's budget: cut_time_share of the work (the wall safety net:
         // work_wall_factor x that share of the time)
         // (a floor of the root LP's own work, so that puriri's first round's
@@ -1731,6 +1734,16 @@ private:
             }
             for (const Cut& c : ms_cuts_)
                 if (c.violation(x.data()) > 10.0 * o.feas_tol) cuts.push_back(c);
+            if (rnd >= structured_start && rnd - structured_start < 5 &&
+                (o.flow_cover_cuts || o.network_cuts || o.mixing_cuts)) {
+                Timed t(*this, "structured_cuts");
+                const Budget dl = phase(0.01).min(sep_deadline);
+                if (!structured)
+                    structured = std::make_unique<StructuredCuts>(P, o.flow_cover_cuts, o.network_cuts, o.mixing_cuts, dl);
+                auto candidates = structured->separate(x.data(), par, dl);
+                for (const Cut& c : candidates) ++stats_.ints[std::string(c.origin) + "_generated"];
+                take(std::move(candidates));
+            }
             if (o.gomory) take(gmi.separate(lp, x));
             if (o.tableau_cuts) {
                 Timed t(*this, "tableau_cuts");
@@ -1792,6 +1805,11 @@ private:
                     std::fprintf(stderr, " %s %g/%g len %.0f eff %.3g;", k.c_str(), a[1], a[0], a[1] > 0 ? a[2] / a[1] : 0.0, a[3]);
                 std::fprintf(stderr, "\n");
             }
+            if (structured)
+                for (const Cut& c : sel)
+                    if (!std::strcmp(c.origin, "flow_cover") || !std::strcmp(c.origin, "network") ||
+                        !std::strcmp(c.origin, "mixing"))
+                        ++stats_.ints[std::string(c.origin) + "_selected"];
             // aged-out cuts violated again come back (HiGHS separates its pool every round)
             if (!aged.empty()) {
                 std::vector<Cut> keep;

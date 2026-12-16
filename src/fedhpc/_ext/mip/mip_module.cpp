@@ -407,6 +407,15 @@ void bind_components(py::module_& mod) {
              py::arg("model"), py::arg("impint"), py::arg("lb"), py::arg("ub"));
 
     mod.def(
+        "structured_cuts",
+        [](const fedmip::MipModel& P, arr<double> x, bool flow, bool network, bool mixing) {
+            auto xv = sized_vec(x, P.n, "x");
+            fedmip::StructuredCuts sep(P, flow, network, mixing, {});
+            return cuts_full(sep.separate(xv.data(), {}, {}));
+        },
+        py::arg("model"), py::arg("x"), py::arg("flow_cover") = true, py::arg("network") = true,
+        py::arg("mixing") = true);
+    mod.def(
         "cover_cuts",
         [](const fedmip::MipModel& P, arr<double> x, arr<double> lb, arr<double> ub, py::dict params, int max_rows) {
             auto xv = sized_vec(x, P.n, "x"), l = sized_vec(lb, P.n, "lb"), u = sized_vec(ub, P.n, "ub");

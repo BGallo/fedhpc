@@ -35,6 +35,12 @@ FEDMIP_OPTION(SOLVER, int, cuts_per_round, 50)
 // its place (MIPLIB v46: 31 vs 29 solved, 54 vs 38 better objectives)
 FEDMIP_OPTION(SOLVER, bool, gomory, false)
 FEDMIP_OPTION(SOLVER, bool, covers, true)
+// Dedicated root separators for gated flows, cutsets and shared continuous bounds.
+FEDMIP_OPTION(SOLVER, bool, flow_cover_cuts, true)
+FEDMIP_OPTION(SOLVER, bool, network_cuts, true)
+FEDMIP_OPTION(SOLVER, bool, mixing_cuts, true)
+// Allow established separators to work first when path aggregation is active.
+FEDMIP_OPTION(SOLVER, int, structured_cut_delay, 2)
 FEDMIP_OPTION(SOLVER, bool, cmir, true)
 FEDMIP_OPTION(SOLVER, bool, zerohalf, true)
 // HiGHS's path aggregation with lifted covers and c-MIR (cutgen.hpp)
