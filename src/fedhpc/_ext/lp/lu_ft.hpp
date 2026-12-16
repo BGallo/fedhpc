@@ -1068,7 +1068,8 @@ public:
             // entries retain their slots until the next factorization.
             const int rank = pos_ord_[c2];
             if (rank < fu_m_) {
-                const int last = --fu_end_[rank], dest = fu_start_[rank] + slot;
+                auto& col = fu_cols_[fu_m_ - 1 - rank];
+                const int last = --col.end, dest = col.begin + slot;
                 fu_row_[dest] = fu_row_[last];
                 fu_val_[dest] = fu_val_[last];
             }
@@ -1095,6 +1096,7 @@ public:
         // An erase and a find were O(m) a pivot (uccase12, 88 k rows: the
         // memmove and the scan of step 5 were a fifth of the dual's time)
         const int k = pos_ord_[c];
+        if (k < fu_m_) fu_cols_[fu_m_ - 1 - k].column = -1;
         ord_[k] = -1;
         ord_.push_back(c);
         pos_ord_[c] = (int)ord_.size() - 1;
@@ -1539,33 +1541,38 @@ private:
         }
     }
 
-    // Split the read-mostly original columns from those appended by
-    // updates. For the former, store rows and coefficients separately
-    // in rank order with mutable ends and direct column-to-rank lookup.
+    // Pack the original U columns in solve order (descending rank).
+    // A single stream supplies the pivot and span. Row IDs and doubles
+    // stay separate to avoid padding each coefficient to 16 bytes.
+    struct SolveColumn {
+        int column, pivot, begin, end;
+        double diagonal;
+    };
     int fu_m_ = 0;
-    std::vector<int> fu_start_, fu_prow_, fu_col_, fu_row_;
-    std::vector<double> fu_diag_, fu_val_;
-    std::vector<int> fu_end_;
+    std::vector<SolveColumn> fu_cols_;
+    std::vector<int> fu_row_;
+    std::vector<double> fu_val_;
     void build_flat_u() {
         fu_m_ = (int)ord_.size();
-        fu_start_.assign(fu_m_ + 1, 0);
         pos_ord_.resize(m_);
-        fu_end_.resize(fu_m_);
-        fu_prow_.assign(fu_m_, 0), fu_col_.assign(fu_m_, -1), fu_diag_.assign(fu_m_, 1.0);
+        fu_cols_.resize(fu_m_ + 1);
         size_t nnz = 0;
-        for (int k = 0; k < fu_m_; ++k)
-            if (ord_[k] >= 0) nnz += ucol_[ord_[k]].size();
+        for (int c : ord_)
+            if (c >= 0) nnz += ucol_[c].size();
         fu_row_.resize(nnz), fu_val_.resize(nnz);
-        size_t e = 0;
-        for (int k = 0; k < fu_m_; ++k) {
-            const int c = ord_[k];
-            if (c >= 0) {
-                pos_ord_[c] = k;
-                fu_prow_[k] = prow_[c], fu_col_[k] = c, fu_diag_[k] = diag_[c];
-                for (auto [q, slot, u] : ucol_[c]) fu_row_[e] = q, fu_val_[e] = u, ++e;
-            }
-            fu_end_[k] = fu_start_[k + 1] = (int)e;
+        int e = 0;
+        for (int i = 0; i < fu_m_; ++i) {
+            const int k = fu_m_ - 1 - i, c = ord_[k];
+            auto& col = fu_cols_[i];
+            col = {c, 0, e, e, 1.0};
+            if (c < 0) continue;
+            pos_ord_[c] = k;
+            col.pivot = prow_[c];
+            col.diagonal = diag_[c];
+            for (auto [q, slot, u] : ucol_[c]) fu_row_[e] = q, fu_val_[e] = u, ++e;
+            col.end = e;
         }
+        fu_cols_[fu_m_].begin = e;  // sentinel for the original span length
     }
     // Keep the original rank lengths for the density predictor so that
     // shortening the active spans does not change sparse solve selection.
@@ -1588,23 +1595,24 @@ private:
             ne += (long long)ucol_[c].size();
             for (auto [q, slot, u] : ucol_[c]) v[q] -= u * xc;
         }
-        const int* st = fu_start_.data();
+        const SolveColumn* cols = fu_cols_.data();
         const int* fr = fu_row_.data();
         const double* fv = fu_val_.data();
-        for (int k = fu_m_ - 1; k >= 0; --k) {
-            if (ord_[k] < 0) continue;   // replaced by an update
-            const int c = fu_col_[k], p = fu_prow_[k];
+        for (int k = 0; k < fu_m_; ++k) {
+            const auto& col = cols[k];
+            const int c = col.column, p = col.pivot;
+            if (c < 0) continue;   // replaced by an update
             const double vp = v[p];
             if (vp == 0.0) {
                 x[c] = 0.0;
                 continue;
             }
-            const double xc = vp / fu_diag_[k];
+            const double xc = vp / col.diagonal;
             if (clear_rows) v[p] = 0.0;
             x[c] = xc;
             if (nz) nz->push_back(c);
-            ne += st[k + 1] - st[k];
-            for (int e = st[k], f = fu_end_[k]; e < f; ++e) v[fr[e]] -= fv[e] * xc;
+            ne += cols[k + 1].begin - col.begin;
+            for (int e = col.begin, f = col.end; e < f; ++e) v[fr[e]] -= fv[e] * xc;
         }
         note_u_edges(ne);
     }

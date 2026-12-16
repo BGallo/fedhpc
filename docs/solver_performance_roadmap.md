@@ -44,3 +44,24 @@ The following ranking reflects expected coverage and implementation cost. There 
 - **Pricing and separation scratch.** Benchmark touched-index lists plus generation counters against full clearing at several densities. Reuse storage across rounds and test compressed adjacency for immutable conflict neighborhoods. Keep updates separate until rebuilding pays. Profile allocation and cache misses before changing containers.
 
 Use fixed-node runs in both execution orders with a single worker, then equal-time runs on held-out models. For storage-only changes check status, objective, bound, nodes, LP iterations, original-model violations and forward and transpose residuals. For search changes compare first incumbent time, primal and dual progress, gap integral, numerical failures and solved counts. Report regressions alongside totals.
+
+## Forward solve experiment
+
+The [paired runs](../results/lp_bench/lu_forward_ab.jsonl) compare cd7a5e3 with the implementation committed alongside these results, labeled `solve_order`. [LuFT](../src/fedhpc/_ext/lp/lu_ft.hpp) now groups the column ID, pivot row, live coefficient range and diagonal in a single descriptor. It packs original columns in descending rank so successive solves walk the arrays from low to high addresses. A pivot invalidates the old descriptor and moves the replacement to the existing mutable tail. The next descriptor's start preserves the original length used by the density predictor. Row IDs and double coefficients retain separate arrays and full precision. The layout changes access order and keeps the same 12 bytes per flat off-diagonal entry on this build. Scattered writes to the right-hand side remain.
+
+| Model | Node budget | Forward phase seconds | Solver seconds |
+|---|---:|---:|---:|
+| assign1-5-8 | 6,000 | 1.382 → 1.364 | 5.828 → 5.853 |
+| glass4 | 2,200 | 2.229 → 2.149 | 7.610 → 7.517 |
+| neos-3754480-nidda | 5,000 | 0.215 → 0.210 | 1.527 → 1.514 |
+| graphdraw-domain | 1,000 | 2.755 → 2.653 | 8.706 → 8.609 |
+| binkar10_1 | 1,500 | 1.031 → 0.994 | 6.303 → 6.273 |
+| app1-1 | 2,000 | 0.210 → 0.198 | 1.713 → 1.660 |
+| roll3000 | 140 | 3.483 → 3.455 | 16.174 → 16.194 |
+| Total | | 11.304 → 11.024 | 47.861 → 47.619 |
+
+Each entry averages two runs on CPU 4 with one LP thread, GCC C++17, -O3, -DNDEBUG and -DFEDLP_PROFILE. The 90 s limit was a safety cap. The first pass ran baseline first and the second reversed each pair. Forward time decreased by 3.1% and 1.8% respectively. Total solver time decreased by 0.8% and 0.2%. The factor phase increased from 3.954 to 3.968 s and the dual update phase from 1.350 to 1.383 s. Other jobs shared the machine. Treat the 0.5% overall improvement as tentative. These timings cannot establish a full-suite speedup or pinpoint a change in cache misses.
+
+All 14 pairs matched exactly on status, objective, bound, nodes and LP iterations. Maximum incumbent violation was below 7e-12. All 91 Netlib simplex checks passed. The [factor driver](../scripts/fedlp_factor_bench.cpp) now reconstructs both the entering column and the in-place right-hand side from the basis before replacement. Running the [sanitizer cases](lu_updates_2026-12-15.md#transpose-solves-after-the-forward-solve-changes) with address and undefined behavior checks and leak detection disabled passed 4,800 forward and 9,600 transpose residual checks at 1e-9.
+
+In the same driver's three [container workloads](lu_updates_2026-12-15.md#container-comparison), two passes on CPU 4 with reversed build order gave matching checksums. Combined forward and transpose time went from 195.3 to 187.7 ms at 256 rows, 139.3 to 131.3 ms at 768 rows and 99.0 to 98.8 ms at 4,096 rows. The largest synthetic case showed little benefit. Profile sparse traversal separately before changing it.

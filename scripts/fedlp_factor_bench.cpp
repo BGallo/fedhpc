@@ -1,7 +1,7 @@
 // Time repeated solves and basis changes on reproducible sparse triangular
 // models. Compile with -O3 -DNDEBUG -std=c++17 -Isrc/fedhpc/_ext/lp.
 // Arguments are row count, extra entries per column and refactorizations.
-// Append --check for untimed transpose residual checks after each pivot.
+// Append --check for forward and transpose residual checks at each pivot.
 // Output gives the program, rows, width, factor seconds, solve seconds,
 // update seconds and a checksum over both solutions.
 #include "lu_ft.hpp"
@@ -41,6 +41,11 @@ int main(int argc, char **argv) {
     using Clock = std::chrono::steady_clock;
     double F = 0, U = 0, B = 0, checksum = 0;
     std::vector<double> alpha(m), v(m);
+    std::vector<double> residual(check ? m : 0);
+    auto add_column = [&](int j, double weight) {
+        for (int e = 0; e < M.col_nnz(j); ++e)
+            residual[M.col_idx(j)[e]] += weight * M.col_val(j)[e];
+    };
     for (int k = 0; k < repeats; ++k) {
         auto t0 = Clock::now();
         if (!f.factorize(M, h))
@@ -50,13 +55,33 @@ int main(int argc, char **argv) {
             int i = gen() % m, q = (h[i] == m + i ? 2 * m : m) + i;
             auto t = Clock::now();
             f.ftran(M, q, alpha.data());
-            std::copy_n(f.row(i), m, v.begin());
+            const double* row = f.row(i);
+            std::copy_n(row, m, v.begin());
             f.ftran_inplace(v.data());
             auto end = Clock::now();
+            F += std::chrono::duration<double>(end - t).count();
+            if (check) {
+                // Reconstruct both products from the original basis, before
+                // the incoming column replaces h[i].
+                for (const auto* solution : {&alpha, &v}) {
+                    std::fill(residual.begin(), residual.end(), 0.0);
+                    if (solution == &alpha)
+                        add_column(q, -1.0);
+                    else
+                        for (int r = 0; r < m; ++r) residual[r] = -row[r];
+                    for (int j = 0; j < m; ++j) add_column(h[j], (*solution)[j]);
+                    for (int r = 0; r < m; ++r)
+                        if (!(std::fabs(residual[r]) <= 1e-9)) {
+                            std::fprintf(stderr, "FTRAN %s residual %g at repeat %d pivot %d row %d\n",
+                                         solution == &alpha ? "column" : "in-place", residual[r], k, z, r);
+                            return 5;
+                        }
+                }
+                end = Clock::now();
+            }
             if (!f.update(i, alpha.data()))
                 return 3;
             U += std::chrono::duration<double>(Clock::now() - end).count();
-            F += std::chrono::duration<double>(end - t).count();
             checksum +=
                 std::accumulate(v.begin(), v.end(), 0.) + std::accumulate(alpha.begin(), alpha.end(), 0.);
             h[i] = q;
