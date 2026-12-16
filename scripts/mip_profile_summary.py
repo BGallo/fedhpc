@@ -67,7 +67,10 @@ def summary(r, ref):
                peak_sampled_open=max((s["open"] for s in samples), default=None), reference=ref)
     times = st.get("time", {})
     row["largest_phase"] = max(times, key=times.get, default=None)
-    row.update(r.get("check") or {})
+    # The feasibility check's "bound" is a variable-bound violation.
+    # Keep the global search bound in its own column even for feasible runs.
+    for field, value in (r.get("check") or {}).items():
+        row["bound_violation" if field == "bound" else field] = value
     for k in ("objective", "bound", "root_bound_no_cuts", "root_bound"):
         v = r.get(k, st.get(k))
         if ref is not None and v is not None and math.isfinite(v):
