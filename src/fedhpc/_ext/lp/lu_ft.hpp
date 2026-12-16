@@ -846,16 +846,58 @@ public:
         ftran_pattern(x);
         pattern_complete_ = false;
     }
+    void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>& nz, bool complete) override {
+        double* x = out.values.data();
+        inplace_valid_ = false;
+        if (!sparse_ftran(nz.size())) {
+            // L and R mutate the RHS. Seed their scratch directly and give
+            // U a separate destination, avoiding a copy of the LR result.
+            std::copy_n(rhs, m_, tmp_.data());
+            apply_dense_LR(tmp_.data());
+            solve_U(tmp_.data(), x);
+            out.dense = true;
+            return;
+        }
+
+        nzf_.assign(nz.begin(), nz.end());
+        if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
+        double* work = complete ? ftmp_.data() : tmp_.data();
+        if (complete) {
+            for (int i : nzf_) work[i] = rhs[i], seenf_[i] = 1;
+        } else {
+            // An approximate pattern can omit tiny RHS entries.
+            std::copy_n(rhs, m_, work);
+            for (int i : nzf_) seenf_[i] = 1;
+        }
+        apply_sparse_LR(work);
+        const bool sparse_upper = sparse_inplace_upper();
+        if (sparse_upper) {
+            if (out.dense) {
+                std::fill_n(x, m_, 0.0);
+            } else {
+                for (int i : out.support) x[i] = 0.0;
+            }
+        }
+        // Reuse the caller's index storage directly. No copy from the factor's
+        // in-place result, which is also used by intervening bound flips.
+        out.support.clear();
+        if (sparse_upper) {
+            solve_U_sparse(work, x, nzf_, out.support, complete);
+        } else if (complete) {
+            solve_U<true>(work, x, &out.support);
+        } else {
+            solve_U(work, x, &out.support);
+        }
+        note_inplace_density(out.support.size());
+        out.dense = false;
+    }
     // a sparse right-hand side takes only the L etas it reaches and the U
     // columns it reaches; nzf_ holds x's pattern on entry
     void ftran_pattern(double* x) {
         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
-        if (hyper() && (int)nzf_.size() * kSparse < m_ && l_inplace_dense_ < kHyperDensity && l_sparse_ok()) {
+        if (sparse_ftran(nzf_.size())) {
             for (int i : nzf_) seenf_[i] = 1;
-            apply_L_sparse(x, nzf_, seenf_);
-            apply_R_pattern(x, nzf_, seenf_);
-            for (int i : nzf_) seenf_[i] = 0;
-            l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
+            apply_sparse_LR(x);
             inplace_nz_.clear();
             if (pattern_complete_) {
                 // x is zero outside nzf_ (after L and R too): its entries move to
@@ -864,23 +906,42 @@ public:
                 // cancelled to 0 - and the second visit must not overwrite)
                 for (int i : nzf_)
                     if (x[i] != 0.0) ftmp_[i] = x[i], x[i] = 0.0;
-                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok())
+                if (sparse_inplace_upper())
                     solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
                 else
                     solve_U<true>(ftmp_.data(), x, &inplace_nz_);
             } else {
                 std::copy(x, x + m_, tmp_.begin());
-                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok()) {
+                if (sparse_inplace_upper()) {
                     std::fill(x, x + m_, 0.0);
                     solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
                 } else {
                     solve_U(tmp_.data(), x, &inplace_nz_);
                 }
             }
-            inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)inplace_nz_.size() / m_;
+            note_inplace_density(inplace_nz_.size());
             inplace_valid_ = true;
             return;
         }
+        apply_dense_LR(x);
+        std::copy(x, x + m_, tmp_.begin());
+        solve_U(tmp_.data(), x);
+        inplace_valid_ = false;
+    }
+private:
+    bool sparse_ftran(size_t count) const {
+        return hyper() && count * kSparse < (size_t)m_ && l_inplace_dense_ < kHyperDensity && l_sparse_ok();
+    }
+    bool sparse_inplace_upper() const {
+        return nzf_.size() * kSparseU < (size_t)m_ && inplace_dense_ < kHyperDensity && u_sparse_ok();
+    }
+    void apply_sparse_LR(double* x) {
+        apply_L_sparse(x, nzf_, seenf_);
+        apply_R_pattern(x, nzf_, seenf_);
+        for (int i : nzf_) seenf_[i] = 0;
+        l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
+    }
+    void apply_dense_LR(double* x) {
         apply_L(x);
         apply_R(x);
         if (hyper()) {   // the spike's density, for the next call's choice
@@ -888,10 +949,11 @@ public:
             for (int i = 0; i < m_; ++i) c += x[i] != 0.0;
             l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)c / m_;
         }
-        std::copy(x, x + m_, tmp_.begin());
-        solve_U(tmp_.data(), x);
-        inplace_valid_ = false;
     }
+    void note_inplace_density(size_t count) {
+        inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)count / m_;
+    }
+public:
     void btran_inplace(double* y) override {
         // y is indexed by position: z' U = y', then z' M
         // row-oriented: once z at c's pivot row is known, take its share off

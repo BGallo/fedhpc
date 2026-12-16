@@ -51,7 +51,7 @@ def timeline(r):
 
 def summary(r, ref):
     row = {k: r.get(k) for k in (
-        "set", "instance", "status", "seconds", "solve_seconds", "objective", "bound", "gap", "nodes",
+        "set", "instance", "status", "cpu", "seconds", "solve_seconds", "objective", "bound", "gap", "nodes",
         "first_incumbent_seconds", "first_incumbent_source", "first_incumbent_nodes", "first_incumbent_objective",
         "rows", "cols", "integer_cols", "nnz",
     )}

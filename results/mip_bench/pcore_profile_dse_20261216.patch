@@ -1,0 +1,488 @@
+diff --git a/src/fedhpc/_ext/lp/factor.hpp b/src/fedhpc/_ext/lp/factor.hpp
+index b5288db..165a9fa 100644
+--- a/src/fedhpc/_ext/lp/factor.hpp
++++ b/src/fedhpc/_ext/lp/factor.hpp
+@@ -34,6 +34,21 @@
+ 
+ namespace fedlp {
+ 
++// Dense values for indexed arithmetic, with a complete support when the
++// factor tracks it. The support belongs to this output across other solves.
++struct FtranVector {
++    std::vector<double> values;
++    std::vector<int> support;
++    bool dense = true;
++
++    void resize(size_t size) {
++        if (size != values.size()) {
++            values.resize(size);
++            dense = true;
++        }
++    }
++};
++
+ class BasisFactor {
+ public:
+     virtual ~BasisFactor() = default;
+@@ -49,6 +64,15 @@ public:
+     }
+     // the same, with x zero outside nz (a superset of its support): no O(m) pass
+     virtual void ftran_inplace_complete(double* x, const std::vector<int>& nz) { ftran_inplace(x, nz); }
++    // Solve from a separate RHS into a sized output buffer and its support.
++    virtual void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>& nz, bool complete) {
++        std::copy_n(rhs, out.values.size(), out.values.data());
++        if (complete) ftran_inplace_complete(out.values.data(), nz);
++        else ftran_inplace(out.values.data(), nz);
++        const auto* support = inplace_nz();
++        out.dense = !support;
++        if (support) out.support = *support;
++    }
+     virtual void btran_inplace(double* y) = 0;
+     virtual const double* row(int r) = 0;                          // e_r' B^-1
+     // false: the factor could not absorb the update (refactorise)
+@@ -115,6 +139,10 @@ public:
+         f_->ftran_inplace(x, nz);
+         *w_ += (long long)nz.size() + solve_cost(f_->inplace_nz());
+     }
++    void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>& nz, bool complete) override {
++        f_->ftran_from(rhs, out, nz, complete);
++        *w_ += (long long)nz.size() + solve_cost(out.dense ? nullptr : &out.support);
++    }
+     void btran_inplace(double* y) override {
+         f_->btran_inplace(y);
+         *w_ += basis_nnz_ + m_;
+@@ -155,14 +183,14 @@ public:
+     bool factorize(const Model& M, std::vector<int>& head) override { return inv_.factorize(M, head); }
+     void ftran(const Model& M, int j, double* out) override { inv_.ftran(M, j, out); }
+     void ftran_inplace(double* x) override {
+-        for (int i = 0; i < m_; ++i) {
+-            const double* bi = inv_.row(i);
+-            double s = 0.0;
+-            for (int k = 0; k < m_; ++k) s += bi[k] * x[k];
+-            tmp_[i] = s;
+-        }
++        multiply_inverse(x, tmp_.data());
+         std::copy(tmp_.begin(), tmp_.end(), x);
+     }
++    void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>&, bool) override {
++        multiply_inverse(rhs, out.values.data());
++        out.dense = true;
++    }
++
+     void btran_inplace(double* y) override {
+         std::fill(tmp_.begin(), tmp_.end(), 0.0);
+         for (int i = 0; i < m_; ++i) {
+@@ -182,6 +210,36 @@ public:
+     const std::vector<std::pair<int, int>>* singular() const override { return &inv_.singular(); }
+ 
+ private:
++    void multiply_inverse(const double* rhs, double* out) const {
++        // Interleave independent dot products while keeping each row's
++        // summation order and the inverse's row-major layout for updates.
++        int i = 0;
++        for (; i + 3 < m_; i += 4) {
++            const double* row0 = inv_.row(i);
++            const double* row1 = inv_.row(i + 1);
++            const double* row2 = inv_.row(i + 2);
++            const double* row3 = inv_.row(i + 3);
++            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
++            for (int k = 0; k < m_; ++k) {
++                const double x = rhs[k];
++                s0 += row0[k] * x;
++                s1 += row1[k] * x;
++                s2 += row2[k] * x;
++                s3 += row3[k] * x;
++            }
++            out[i] = s0;
++            out[i + 1] = s1;
++            out[i + 2] = s2;
++            out[i + 3] = s3;
++        }
++        for (; i < m_; ++i) {
++            const double* bi = inv_.row(i);
++            double s = 0.0;
++            for (int k = 0; k < m_; ++k) s += bi[k] * rhs[k];
++            out[i] = s;
++        }
++    }
++
+     DenseInverse inv_;
+     int m_ = 0;
+     std::vector<double> tmp_;
+diff --git a/src/fedhpc/_ext/lp/lp_module.cpp b/src/fedhpc/_ext/lp/lp_module.cpp
+index 7319290..87f0b77 100644
+--- a/src/fedhpc/_ext/lp/lp_module.cpp
++++ b/src/fedhpc/_ext/lp/lp_module.cpp
+@@ -153,7 +153,11 @@ py::dict stats(const Solver& S) {
+     d["t_btran"] = s.t_btran, d["t_rowwise"] = s.t_rowwise, d["t_colwise"] = s.t_colwise;
+     d["t_fupdate"] = s.t_fupdate;
+     d["t_dchuzr"] = s.t_dchuzr, d["t_dbtran"] = s.t_dbtran, d["t_dprice"] = s.t_dprice;
+-    d["t_dratio"] = s.t_dratio, d["t_dftran"] = s.t_dftran, d["t_dupdate"] = s.t_dupdate;
++    d["t_dratio"] = s.t_dratio, d["t_dupdate"] = s.t_dupdate;
++    d["t_dftran"] = s.dual_ftran.total();
++    d["t_dftran_pivot_column"] = s.dual_ftran.pivot_column;
++    d["t_dftran_bound_flips"] = s.dual_ftran.bound_flips;
++    d["t_dftran_steepest_edge"] = s.dual_ftran.steepest_edge;
+     d["t_dfactor"] = s.t_dfactor, d["t_dseinit"] = s.t_dseinit;
+     d["d_rho_nnz"] = s.d_rho_nnz, d["d_row_nnz"] = s.d_row_nnz, d["d_breaks"] = s.d_breaks;
+     d["d_alpha_nnz"] = s.d_alpha_nnz, d["d_tau_nnz"] = s.d_tau_nnz;
+diff --git a/src/fedhpc/_ext/lp/lu_ft.hpp b/src/fedhpc/_ext/lp/lu_ft.hpp
+index f11f430..79b5ce1 100644
+--- a/src/fedhpc/_ext/lp/lu_ft.hpp
++++ b/src/fedhpc/_ext/lp/lu_ft.hpp
+@@ -846,16 +846,58 @@ public:
+         ftran_pattern(x);
+         pattern_complete_ = false;
+     }
++    void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>& nz, bool complete) override {
++        double* x = out.values.data();
++        inplace_valid_ = false;
++        if (!sparse_ftran(nz.size())) {
++            // L and R mutate the RHS. Seed their scratch directly and give
++            // U a separate destination, avoiding a copy of the LR result.
++            std::copy_n(rhs, m_, tmp_.data());
++            apply_dense_LR(tmp_.data());
++            solve_U(tmp_.data(), x);
++            out.dense = true;
++            return;
++        }
++
++        nzf_.assign(nz.begin(), nz.end());
++        if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
++        double* work = complete ? ftmp_.data() : tmp_.data();
++        if (complete) {
++            for (int i : nzf_) work[i] = rhs[i], seenf_[i] = 1;
++        } else {
++            // An approximate pattern can omit tiny RHS entries.
++            std::copy_n(rhs, m_, work);
++            for (int i : nzf_) seenf_[i] = 1;
++        }
++        apply_sparse_LR(work);
++        const bool sparse_upper = sparse_inplace_upper();
++        if (sparse_upper) {
++            if (out.dense) {
++                std::fill_n(x, m_, 0.0);
++            } else {
++                for (int i : out.support) x[i] = 0.0;
++            }
++        }
++        // Reuse the caller's index storage directly. No copy from the factor's
++        // in-place result, which is also used by intervening bound flips.
++        out.support.clear();
++        if (sparse_upper) {
++            solve_U_sparse(work, x, nzf_, out.support, complete);
++        } else if (complete) {
++            solve_U<true>(work, x, &out.support);
++        } else {
++            solve_U(work, x, &out.support);
++        }
++        note_inplace_density(out.support.size());
++        out.dense = false;
++    }
+     // a sparse right-hand side takes only the L etas it reaches and the U
+     // columns it reaches; nzf_ holds x's pattern on entry
+     void ftran_pattern(double* x) {
+         if ((int)seenf_.size() != m_) seenf_.assign(m_, 0);
+-        if (hyper() && (int)nzf_.size() * kSparse < m_ && l_inplace_dense_ < kHyperDensity && l_sparse_ok()) {
++        if (sparse_ftran(nzf_.size())) {
+             for (int i : nzf_) seenf_[i] = 1;
+-            apply_L_sparse(x, nzf_, seenf_);
+-            apply_R_pattern(x, nzf_, seenf_);
+-            for (int i : nzf_) seenf_[i] = 0;
+-            l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
++            apply_sparse_LR(x);
+             inplace_nz_.clear();
+             if (pattern_complete_) {
+                 // x is zero outside nzf_ (after L and R too): its entries move to
+@@ -864,23 +906,42 @@ public:
+                 // cancelled to 0 - and the second visit must not overwrite)
+                 for (int i : nzf_)
+                     if (x[i] != 0.0) ftmp_[i] = x[i], x[i] = 0.0;
+-                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok())
++                if (sparse_inplace_upper())
+                     solve_U_sparse(ftmp_.data(), x, nzf_, inplace_nz_, true);
+                 else
+                     solve_U<true>(ftmp_.data(), x, &inplace_nz_);
+             } else {
+                 std::copy(x, x + m_, tmp_.begin());
+-                if ((int)nzf_.size() * kSparseU < m_ && inplace_dense_ < kHyperDensity && u_sparse_ok()) {
++                if (sparse_inplace_upper()) {
+                     std::fill(x, x + m_, 0.0);
+                     solve_U_sparse(tmp_.data(), x, nzf_, inplace_nz_);
+                 } else {
+                     solve_U(tmp_.data(), x, &inplace_nz_);
+                 }
+             }
+-            inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)inplace_nz_.size() / m_;
++            note_inplace_density(inplace_nz_.size());
+             inplace_valid_ = true;
+             return;
+         }
++        apply_dense_LR(x);
++        std::copy(x, x + m_, tmp_.begin());
++        solve_U(tmp_.data(), x);
++        inplace_valid_ = false;
++    }
++private:
++    bool sparse_ftran(size_t count) const {
++        return hyper() && count * kSparse < (size_t)m_ && l_inplace_dense_ < kHyperDensity && l_sparse_ok();
++    }
++    bool sparse_inplace_upper() const {
++        return nzf_.size() * kSparseU < (size_t)m_ && inplace_dense_ < kHyperDensity && u_sparse_ok();
++    }
++    void apply_sparse_LR(double* x) {
++        apply_L_sparse(x, nzf_, seenf_);
++        apply_R_pattern(x, nzf_, seenf_);
++        for (int i : nzf_) seenf_[i] = 0;
++        l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)nzf_.size() / m_;
++    }
++    void apply_dense_LR(double* x) {
+         apply_L(x);
+         apply_R(x);
+         if (hyper()) {   // the spike's density, for the next call's choice
+@@ -888,10 +949,11 @@ public:
+             for (int i = 0; i < m_; ++i) c += x[i] != 0.0;
+             l_inplace_dense_ = 0.9 * l_inplace_dense_ + 0.1 * (double)c / m_;
+         }
+-        std::copy(x, x + m_, tmp_.begin());
+-        solve_U(tmp_.data(), x);
+-        inplace_valid_ = false;
+     }
++    void note_inplace_density(size_t count) {
++        inplace_dense_ = 0.9 * inplace_dense_ + 0.1 * (double)count / m_;
++    }
++public:
+     void btran_inplace(double* y) override {
+         // y is indexed by position: z' U = y', then z' M
+         // row-oriented: once z at c's pivot row is known, take its share off
+diff --git a/src/fedhpc/_ext/lp/primal.hpp b/src/fedhpc/_ext/lp/primal.hpp
+index fb2cd86..d305f71 100644
+--- a/src/fedhpc/_ext/lp/primal.hpp
++++ b/src/fedhpc/_ext/lp/primal.hpp
+@@ -432,6 +432,19 @@ struct Options {
+     double scale_min_ratio = 16.0;   // no factors when max|a| / min|a| is within this
+ };
+ 
++struct DualFtranTimes {
++    double pivot_column = 0.0;
++    double bound_flips = 0.0;
++    double steepest_edge = 0.0;
++
++    void add(const DualFtranTimes& other) {
++        pivot_column += other.pivot_column;
++        bound_flips += other.bound_flips;
++        steepest_edge += other.steepest_edge;
++    }
++    double total() const { return pivot_column + bound_flips + steepest_edge; }
++};
++
+ struct Stats {
+     long long iterations = 0, phase1_iterations = 0, flips = 0, degenerate = 0;
+     // deterministic work units (CountingFactor's solves, pricing passes):
+@@ -473,7 +486,8 @@ struct Stats {
+     double t_btran = 0, t_rowwise = 0, t_colwise = 0, t_fupdate = 0;
+     // dual phase: row choice, BTRAN, PRICE, ratio test, FTRANs (alpha, DSE
+     // tau, flips), updates, factor update + refactorisation
+-    double t_dseinit = 0, t_dchuzr = 0, t_dbtran = 0, t_dprice = 0, t_dratio = 0, t_dftran = 0, t_dupdate = 0, t_dfactor = 0;
++    double t_dseinit = 0, t_dchuzr = 0, t_dbtran = 0, t_dprice = 0, t_dratio = 0, t_dupdate = 0, t_dfactor = 0;
++    DualFtranTimes dual_ftran;
+     long long d_rho_nnz = 0, d_row_nnz = 0, d_breaks = 0, d_alpha_nnz = 0, d_tau_nnz = 0;   // dual pivot rows' sizes, summed
+     double seconds = 0.0;
+ };
+@@ -591,11 +605,11 @@ private:
+     // work buffers
+     std::vector<double> alpha_, rho_, acc_;
+     std::vector<int> anz_, rnz_;   // nonzero positions of alpha_ and rho_
+-    std::vector<double> dse_, tau_;   // dual steepest-edge weights per basis position
+-    // rho_ / tau_ copied by pattern: each zero outside its *_pat_ unless
+-    // *_dense_ (a full write since, so the next copy clears it all)
+-    std::vector<int> rho_pat_, tau_pat_, flip_pat_;
+-    bool rho_dense_ = true, tau_dense_ = true, flip_dense_ = true;
++    std::vector<double> dse_;   // dual steepest-edge weights per basis position
++    FtranVector tau_;
++    // Each buffer is zero outside its *_pat_ unless *_dense_.
++    std::vector<int> rho_pat_, flip_pat_;
++    bool rho_dense_ = true, flip_dense_ = true;
+     // dst = src where src is zero outside pat (length m), with dst zero
+     // outside dst_pat (or dst_dense) on entry; afterwards dst_pat = pat
+     static void copy_by_pattern(std::vector<double>& dst, std::vector<int>& dst_pat, bool& dst_dense, const double* src,
+@@ -3739,6 +3753,7 @@ private:
+             stats_.d_breaks += (long long)remaining;
+             FEDLP_LAP(t_dratio);
+             ftran_alpha(q);
++            FEDLP_LAP(dual_ftran.pivot_column);
+             const double arq = alpha_[r];
+             const bool stable = pivots_agree(arow[q], arq);
+             if (std::fabs(arq) < piv) {
+@@ -3784,6 +3799,7 @@ private:
+             stall_refactors = 0;
+             if (!taboo_.empty()) taboo_.clear(), taboo_var_ = -1;
+             const size_t k0 = flipped_.size();
++            if (k0 > 0 || dse) FEDLP_LAP(t_dupdate);  // separate pivot validation from the optional solves
+             if (k0 > 0) {
+                 // the flips' effect on x_B: one FTRAN of their combined column
+                 if ((int)flipv_.size() != m || flip_dense_) flipv_.assign(m, 0.0);
+@@ -3812,29 +3828,19 @@ private:
+                     all_infeas();
+                 }
+                 stats_.bfrt_flips += (long long)k0;
++                FEDLP_LAP(dual_ftran.bound_flips);
+             }
+             if (dse) {
+                 // tau = B^-1 rho_r, then the Forrest-Goldfarb update over
+                 // the rows alpha touches
+-                if (!rho_dense_) {
+-                    copy_by_pattern(tau_, tau_pat_, tau_dense_, rho_.data(), rho_pat_, m);
+-                } else {
+-                    tau_.assign(rho_.begin(), rho_.end());
+-                }
+-                // tau_ is zero outside rho_pat_ when rho_ is sparse (rnz_ leaves
+-                // its tiny entries out): the U solve then needs no O(m) copy
+-                // and clear (snp-02-004-104, 78 k rows: 11 % of the dual)
+-                if (opt.ftran_complete && !rho_dense_) fac_->ftran_inplace_complete(tau_.data(), rho_pat_);
+-                else fac_->ftran_inplace(tau_.data(), rnz_);
+-                if (const std::vector<int>* tz = fac_->inplace_nz()) {
+-                    tau_pat_.assign(tz->begin(), tz->end());   // tau_ is zero outside it
+-                    tau_dense_ = false;
+-                } else {
+-                    tau_dense_ = true;
+-                }
++                tau_.resize(m);
++                // rnz_ excludes tiny entries. Only rho_pat_ is a complete
++                // support from which the factor can scatter the RHS.
++                const bool complete = opt.ftran_complete && !rho_dense_;
++                fac_->ftran_from(rho_.data(), tau_, complete ? rho_pat_ : rnz_, complete);
+                 stats_.d_alpha_nnz += (long long)anz_.size();
+-                stats_.d_tau_nnz += fac_->inplace_nz() ? (long long)fac_->inplace_nz()->size() : (long long)m;
+-                FEDLP_LAP(t_dftran);
++                stats_.d_tau_nnz += tau_.dense ? (long long)m : (long long)tau_.support.size();
++                FEDLP_LAP(dual_ftran.steepest_edge);
+                 // the pivotal row's weight from rho itself (HiGHS's
+                 // computed_edge_weight), not the stored one: the update
+                 // w_i - 2 r tau_i + r^2 w_r cancels to a small value when
+@@ -3849,7 +3855,7 @@ private:
+                 for (int i : anz_) {
+                     if (i == r) continue;
+                     const double ratio = alpha_[i] / arq;
+-                    double b = dse_[i] - 2.0 * ratio * tau_[i] + ratio * ratio * br;
++                    double b = dse_[i] - 2.0 * ratio * tau_.values[i] + ratio * ratio * br;
+                     b = std::max(b, kDseMin);
+                     dse_[i] = std::isfinite(b) ? std::min(b, kDseMax) : kDseMax;
+                     if (hyp_valid_) hyp_touch(i);
+diff --git a/src/fedhpc/_ext/mip/lp_relaxation.hpp b/src/fedhpc/_ext/mip/lp_relaxation.hpp
+index 757ec14..91192e4 100644
+--- a/src/fedhpc/_ext/mip/lp_relaxation.hpp
++++ b/src/fedhpc/_ext/mip/lp_relaxation.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <cmath>
+ #include <memory>
+@@ -288,6 +289,18 @@ public:
+     long long dse_ensured() const { return dse_ensured_; }
+     double seconds() const { return seconds_; }
+ #ifdef FEDLP_PROFILE
++    enum class FtranPhase { other, root_lp, node_lp, strong_branching, count };
++    FtranPhase ftran_phase = FtranPhase::other;
++    std::array<fedlp::DualFtranTimes, static_cast<size_t>(FtranPhase::count)> ftran_by_phase{};
++    struct FtranPhaseScope {
++        LpRelaxation& lp;
++        FtranPhase previous;
++        FtranPhaseScope(LpRelaxation& lp_, FtranPhase phase) : lp(lp_), previous(lp.ftran_phase) {
++            lp.ftran_phase = phase;
++        }
++        ~FtranPhaseScope() { lp.ftran_phase = previous; }
++    };
++
+     // The LP resets its stats on every solve, including strong branching trials.
+     fedlp::Stats timers;
+     void accumulate_timers() {
+@@ -306,7 +319,8 @@ public:
+         timers.t_dbtran += s.t_dbtran;
+         timers.t_dprice += s.t_dprice;
+         timers.t_dratio += s.t_dratio;
+-        timers.t_dftran += s.t_dftran;
++        timers.dual_ftran.add(s.dual_ftran);
++        ftran_by_phase[static_cast<size_t>(ftran_phase)].add(s.dual_ftran);
+         timers.t_dupdate += s.t_dupdate;
+         timers.t_dfactor += s.t_dfactor;
+         timers.t_dseinit += s.t_dseinit;
+diff --git a/src/fedhpc/_ext/mip/search.hpp b/src/fedhpc/_ext/mip/search.hpp
+index 3990416..ec75563 100644
+--- a/src/fedhpc/_ext/mip/search.hpp
++++ b/src/fedhpc/_ext/mip/search.hpp
+@@ -1437,6 +1437,9 @@ private:
+             if (opt_.node_objective_limit) lp().set_objective_limit(cutoff());
+             {
+                 Timer t(*this, "node_lp");
++#ifdef FEDLP_PROFILE
++                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::node_lp);
++#endif
+                 static const bool trace = std::getenv("FEDMIP_NODE_TRACE") != nullptr;
+                 const long long i0 = lp().iterations(), d0 = lp().dual_iterations();
+                 if (opt_.perturb_switch_its > 0 && !perturb_switched_) {
+@@ -1512,6 +1515,9 @@ private:
+                 lp().set_objective_limit(INFINITY);
+                 lp().crash();
+                 Timer t(*this, "node_lp");
++#ifdef FEDLP_PROFILE
++                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::node_lp);
++#endif
+                 st = lp().solve(0, deadline_);
+                 if (st != LP_OPTIMAL && st != LP_INFEASIBLE && past_deadline()) {
+                     push(std::move(node));
+@@ -1828,6 +1834,9 @@ private:
+                 if (!sb_ok) minrel = 0;   // a degenerate node LP
+                 pc_.set_reliability(minrel);
+                 Timer t(*this, "branching");
++#ifdef FEDLP_PROFILE
++                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::strong_branching);
++#endif
+                 if (opt_.sb_adaptive)
+                     dec = select_branch_adaptive(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), std::max(0LL, sbmax - sb_used),
+                                                  deadline_, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr, stats_.sb);
+@@ -1838,6 +1847,9 @@ private:
+                                         opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);
+             } else {
+                 Timer t(*this, "branching");
++#ifdef FEDLP_PROFILE
++                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::strong_branching);
++#endif
+                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
+                                     opt_.strong_iteration_limit, deadline_, 4, -1, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr,
+                                     opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);
+diff --git a/src/fedhpc/_ext/mip/solver.hpp b/src/fedhpc/_ext/mip/solver.hpp
+index b4802a4..64b5f0d 100644
+--- a/src/fedhpc/_ext/mip/solver.hpp
++++ b/src/fedhpc/_ext/mip/solver.hpp
+@@ -1424,6 +1424,9 @@ private:
+     int root_lp() {
+         const MipModel& P = P_;
+         LpRelaxation& lp = *lp_;
++#ifdef FEDLP_PROFILE
++        LpRelaxation::FtranPhaseScope ftran_phase(lp, LpRelaxation::FtranPhase::root_lp);
++#endif
+         // a restart's root from its parent's LP point: the same LP but for the
+         // fixed columns (TI_N100_M10_R0: 4.8 k pivots at the first root, 90-100 k
+         // cold at the restart's)
+@@ -2580,7 +2583,16 @@ private:
+             stats_.fedlp["t_dbtran"] += lp_->timers.t_dbtran;
+             stats_.fedlp["t_dprice"] += lp_->timers.t_dprice;
+             stats_.fedlp["t_dratio"] += lp_->timers.t_dratio;
+-            stats_.fedlp["t_dftran"] += lp_->timers.t_dftran;
++            auto add_ftran = [this](const std::string& prefix, const fedlp::DualFtranTimes& ftran) {
++                stats_.fedlp[prefix + "pivot_column"] += ftran.pivot_column;
++                stats_.fedlp[prefix + "bound_flips"] += ftran.bound_flips;
++                stats_.fedlp[prefix + "steepest_edge"] += ftran.steepest_edge;
++            };
++            stats_.fedlp["t_dftran"] += lp_->timers.dual_ftran.total();
++            add_ftran("t_dftran_", lp_->timers.dual_ftran);
++            const char* phases[] = {"other", "root_lp", "node_lp", "strong_branching"};
++            for (size_t i = 0; i < lp_->ftran_by_phase.size(); ++i)
++                add_ftran(std::string("dftran_") + phases[i] + '_', lp_->ftran_by_phase[i]);
+             stats_.fedlp["t_dupdate"] += lp_->timers.t_dupdate;
+             stats_.fedlp["t_dfactor"] += lp_->timers.t_dfactor;
+             stats_.fedlp["t_dseinit"] += lp_->timers.t_dseinit;

@@ -1,0 +1,151 @@
+old results/mip_bench/pcore_dftran_20261216.jsonl: 294 runs   new results/mip_bench/pcore_dse_20261216.jsonl: 294 runs
+
+=== miplib_all: 240 paired models ===
+old: {'time_limit': 189, 'optimal': 50, 'infeasible': 1}  SGM time  42.00s  mean gap 0.4557  with incumbent 183  mean primal gap vs ref 0.3462 (n=232)  first-incumbent SGM 2.285s (n=183)  nodes total 4,426,881
+new: {'time_limit': 190, 'optimal': 49, 'infeasible': 1}  SGM time  41.64s  mean gap 0.4551  with incumbent 184  mean primal gap vs ref 0.3425 (n=232)  first-incumbent SGM 2.258s (n=184)  nodes total 4,572,438
+solved only old: ['cod105']
+solved only new: []
+time ratio new/old, solved in both (shift 1 s): 0.960 (-4.0%, n=49)
+nodes ratio, solved in both (shift 1): 1.000 (+0.0%, n=49)
+nodes ratio, timeouts in both (throughput, shift 1): 1.099 (+9.9%, n=189)
+work ratio, timeouts in both: 1.051 (+5.1%, n=189)
+seconds per work unit, timeouts in both: 0.952 (-4.8%, n=189)
+identical-path solves (same work+nodes): 48/49, time ratio 0.952 (-4.8%)
+first-incumbent time ratio (shift 1 s): 0.976 (-2.4%, n=183); found only old [], only new ['app1-2']
+timeouts in both: gap better 40, worse 5, mean 0.5681 -> 0.5664
+root bound changed on 1 models
+summed timers (all paired models), top 18 by old:  old s -> new s
+  lp_seconds                                      8713.6 ->    8735.2  +0.2%
+  lp.t_dftran                                     3062.5 ->    3005.3  -1.9%
+  mip.node_lp                                     2813.2 ->    2877.7  +2.3%
+  mip.branching                                   2022.8 ->    2066.5  +2.2%
+  lp.t_dftran_steepest_edge                       1662.9 ->    1606.6  -3.4%
+  mip.root_lp                                     1585.9 ->    1574.2  -0.7%
+  mip.root_cuts                                   1291.5 ->    1239.9  -4.0%
+  lp.t_dfactor                                    1186.8 ->    1205.9  +1.6%
+  lp.t_dprice                                     1146.7 ->    1174.4  +2.4%
+  lp.t_dftran_pivot_column                        1101.3 ->    1096.3  -0.5%
+  mip.rens                                        1067.4 ->    1036.2  -2.9%
+  lp.t_dbtran                                      867.2 ->     876.0  +1.0%
+  mip.presolve                                     706.4 ->     676.5  -4.2%
+  lp.t_refactor                                    604.1 ->     606.9  +0.5%
+  lp.dftran_node_lp_steepest_edge                  574.8 ->     562.3  -2.2%
+  lp.t_dchuzr                                      507.4 ->     514.8  +1.4%
+  mip.rins                                         470.4 ->     451.4  -4.1%
+  lp.t_dseinit                                     443.7 ->     452.8  +2.0%
+timer seconds per work unit on shared timeouts (geomean ratio new/old), selected:
+  lp_seconds                                   0.958 (-4.2%, n=189)
+  mip.node_lp                                  1.078 (+7.8%, n=157)
+  mip.branching                                0.999 (-0.1%, n=159)
+  mip.root_cuts                                0.910 (-9.0%, n=168)
+  lp.t_dftran                                  0.938 (-6.2%, n=189)
+  lp.t_dftran_steepest_edge                    0.921 (-7.9%, n=189)
+  lp.dftran_node_lp_steepest_edge              0.984 (-1.6%, n=159)
+  lp.dftran_strong_branching_steepest_edge     0.926 (-7.4%, n=159)
+  lp.t_dprice                                  0.991 (-0.9%, n=189)
+  lp.t_dfactor                                 0.971 (-2.9%, n=189)
+  lp.t_dbtran                                  0.968 (-3.2%, n=189)
+  lp.t_dupdate                                 0.966 (-3.4%, n=189)
+
+=== kramer: 54 paired models ===
+old: {'optimal': 44, 'time_limit': 10}  SGM time   5.02s  mean gap 0.0005  with incumbent 54  mean primal gap vs ref 0.0000 (n=46)  first-incumbent SGM 2.126s (n=54)  nodes total 1,863
+new: {'optimal': 44, 'time_limit': 10}  SGM time   4.77s  mean gap 0.0004  with incumbent 54  mean primal gap vs ref 0.0000 (n=46)  first-incumbent SGM 1.966s (n=54)  nodes total 2,289
+solved only old: []
+solved only new: []
+time ratio new/old, solved in both (shift 1 s): 0.950 (-5.0%, n=44)
+nodes ratio, solved in both (shift 1): 1.000 (+0.0%, n=44)
+nodes ratio, timeouts in both (throughput, shift 1): 1.403 (+40.3%, n=10)
+work ratio, timeouts in both: 1.188 (+18.8%, n=10)
+seconds per work unit, timeouts in both: 0.841 (-15.9%, n=10)
+identical-path solves (same work+nodes): 44/44, time ratio 0.926 (-7.4%)
+first-incumbent time ratio (shift 1 s): 0.949 (-5.1%, n=54); found only old [], only new []
+timeouts in both: gap better 3, worse 0, mean 0.0025 -> 0.0024
+root bound changed on 0 models
+summed timers (all paired models), top 18 by old:  old s -> new s
+  lp_seconds                                       447.2 ->     462.7  +3.5%
+  lp.t_dprice                                      186.9 ->     187.1  +0.1%
+  mip.branching                                    172.1 ->     182.5  +6.0%
+  mip.node_lp                                      154.3 ->     170.6  +10.6%
+  mip.root_cuts                                    142.1 ->     129.7  -8.7%
+  mip.presolve                                     131.6 ->     119.5  -9.2%
+  mip.root_lp                                       96.2 ->      87.5  -9.0%
+  lp.t_dchuzr                                       73.0 ->      79.3  +8.7%
+  lp.t_dseinit                                      72.4 ->      78.7  +8.7%
+  lp.t_dftran                                       65.2 ->      66.3  +1.7%
+  lp.t_dftran_steepest_edge                         31.5 ->      31.6  +0.2%
+  mip.path_cuts                                     27.2 ->      24.4  -10.2%
+  lp.t_dupdate                                      27.1 ->      28.5  +5.5%
+  lp.t_dftran_pivot_column                          26.1 ->      26.6  +2.1%
+  lp.t_dfactor                                      25.8 ->      26.9  +4.5%
+  lp.t_dratio                                       24.5 ->      25.8  +5.4%
+  lp.t_dbtran                                       24.2 ->      24.8  +2.6%
+  mip.list_schedule                                 23.7 ->      22.3  -6.0%
+timer seconds per work unit on shared timeouts (geomean ratio new/old), selected:
+  lp_seconds                                   0.887 (-11.3%, n=10)
+  mip.node_lp                                  0.993 (-0.7%, n=10)
+  mip.branching                                0.919 (-8.1%, n=10)
+  mip.root_cuts                                0.754 (-24.6%, n=10)
+  lp.t_dftran                                  0.873 (-12.7%, n=10)
+  lp.t_dftran_steepest_edge                    0.863 (-13.7%, n=10)
+  lp.dftran_node_lp_steepest_edge              0.933 (-6.7%, n=10)
+  lp.dftran_strong_branching_steepest_edge     0.883 (-11.7%, n=10)
+  lp.t_dprice                                  0.857 (-14.3%, n=10)
+  lp.t_dfactor                                 0.892 (-10.8%, n=10)
+  lp.t_dbtran                                  0.881 (-11.9%, n=10)
+  lp.t_dupdate                                 0.909 (-9.1%, n=10)
+
+=== all: 294 paired models ===
+old: {'time_limit': 199, 'optimal': 94, 'infeasible': 1}  SGM time  28.97s  mean gap 0.3721  with incumbent 237  mean primal gap vs ref 0.2889 (n=278)  first-incumbent SGM 2.248s (n=237)  nodes total 4,428,744
+new: {'time_limit': 200, 'optimal': 93, 'infeasible': 1}  SGM time  28.53s  mean gap 0.3716  with incumbent 238  mean primal gap vs ref 0.2859 (n=278)  first-incumbent SGM 2.189s (n=238)  nodes total 4,574,727
+solved only old: ['cod105']
+solved only new: []
+time ratio new/old, solved in both (shift 1 s): 0.955 (-4.5%, n=93)
+nodes ratio, solved in both (shift 1): 1.000 (+0.0%, n=93)
+nodes ratio, timeouts in both (throughput, shift 1): 1.113 (+11.3%, n=199)
+work ratio, timeouts in both: 1.057 (+5.7%, n=199)
+seconds per work unit, timeouts in both: 0.946 (-5.4%, n=199)
+identical-path solves (same work+nodes): 92/93, time ratio 0.940 (-6.0%)
+first-incumbent time ratio (shift 1 s): 0.970 (-3.0%, n=237); found only old [], only new ['app1-2']
+timeouts in both: gap better 43, worse 5, mean 0.5396 -> 0.5381
+root bound changed on 1 models
+summed timers (all paired models), top 18 by old:  old s -> new s
+  lp_seconds                                      9160.8 ->    9197.9  +0.4%
+  lp.t_dftran                                     3127.7 ->    3071.6  -1.8%
+  mip.node_lp                                     2967.5 ->    3048.3  +2.7%
+  mip.branching                                   2194.9 ->    2249.0  +2.5%
+  lp.t_dftran_steepest_edge                       1694.4 ->    1638.2  -3.3%
+  mip.root_lp                                     1682.0 ->    1661.7  -1.2%
+  mip.root_cuts                                   1433.6 ->    1369.6  -4.5%
+  lp.t_dprice                                     1333.6 ->    1361.5  +2.1%
+  lp.t_dfactor                                    1212.6 ->    1232.8  +1.7%
+  lp.t_dftran_pivot_column                        1127.4 ->    1122.9  -0.4%
+  mip.rens                                        1083.4 ->    1049.0  -3.2%
+  lp.t_dbtran                                      891.4 ->     900.8  +1.0%
+  mip.presolve                                     838.0 ->     796.1  -5.0%
+  lp.t_refactor                                    611.3 ->     614.3  +0.5%
+  lp.dftran_node_lp_steepest_edge                  587.5 ->     575.9  -2.0%
+  lp.t_dchuzr                                      580.4 ->     594.0  +2.4%
+  lp.t_dseinit                                     516.1 ->     531.5  +3.0%
+  mip.rins                                         483.5 ->     462.5  -4.3%
+timer seconds per work unit on shared timeouts (geomean ratio new/old), selected:
+  lp_seconds                                   0.955 (-4.5%, n=199)
+  mip.node_lp                                  1.073 (+7.3%, n=167)
+  mip.branching                                0.994 (-0.6%, n=169)
+  mip.root_cuts                                0.901 (-9.9%, n=178)
+  lp.t_dftran                                  0.934 (-6.6%, n=199)
+  lp.t_dftran_steepest_edge                    0.918 (-8.2%, n=199)
+  lp.dftran_node_lp_steepest_edge              0.981 (-1.9%, n=169)
+  lp.dftran_strong_branching_steepest_edge     0.923 (-7.7%, n=169)
+  lp.t_dprice                                  0.984 (-1.6%, n=199)
+  lp.t_dfactor                                 0.967 (-3.3%, n=199)
+  lp.t_dbtran                                  0.963 (-3.7%, n=199)
+  lp.t_dupdate                                 0.963 (-3.7%, n=199)
+
+=== per-instance notes ===
+binkar10_1                         optimal but off reference by 1.22e-04
+cod105                             status optimal -> time_limit (59.3s -> 60.1s); gap 0.0000 -> 0.1667
+cvs16r128-89                       gap 0.3258 -> 0.3146
+n3div36                            gap 0.0852 -> 0.0743
+pk1                                gap 0.4863 -> 0.4603
+sing44                             gap 0.1364 -> 0.0079
+timtab1                            gap 0.2072 -> 0.1421

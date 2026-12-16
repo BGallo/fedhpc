@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -288,6 +289,18 @@ public:
     long long dse_ensured() const { return dse_ensured_; }
     double seconds() const { return seconds_; }
 #ifdef FEDLP_PROFILE
+    enum class FtranPhase { other, root_lp, node_lp, strong_branching, count };
+    FtranPhase ftran_phase = FtranPhase::other;
+    std::array<fedlp::DualFtranTimes, static_cast<size_t>(FtranPhase::count)> ftran_by_phase{};
+    struct FtranPhaseScope {
+        LpRelaxation& lp;
+        FtranPhase previous;
+        FtranPhaseScope(LpRelaxation& lp_, FtranPhase phase) : lp(lp_), previous(lp.ftran_phase) {
+            lp.ftran_phase = phase;
+        }
+        ~FtranPhaseScope() { lp.ftran_phase = previous; }
+    };
+
     // The LP resets its stats on every solve, including strong branching trials.
     fedlp::Stats timers;
     void accumulate_timers() {
@@ -306,7 +319,8 @@ public:
         timers.t_dbtran += s.t_dbtran;
         timers.t_dprice += s.t_dprice;
         timers.t_dratio += s.t_dratio;
-        timers.t_dftran += s.t_dftran;
+        timers.dual_ftran.add(s.dual_ftran);
+        ftran_by_phase[static_cast<size_t>(ftran_phase)].add(s.dual_ftran);
         timers.t_dupdate += s.t_dupdate;
         timers.t_dfactor += s.t_dfactor;
         timers.t_dseinit += s.t_dseinit;
