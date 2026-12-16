@@ -153,7 +153,11 @@ py::dict stats(const Solver& S) {
     d["t_btran"] = s.t_btran, d["t_rowwise"] = s.t_rowwise, d["t_colwise"] = s.t_colwise;
     d["t_fupdate"] = s.t_fupdate;
     d["t_dchuzr"] = s.t_dchuzr, d["t_dbtran"] = s.t_dbtran, d["t_dprice"] = s.t_dprice;
-    d["t_dratio"] = s.t_dratio, d["t_dftran"] = s.t_dftran, d["t_dupdate"] = s.t_dupdate;
+    d["t_dratio"] = s.t_dratio, d["t_dupdate"] = s.t_dupdate;
+    d["t_dftran"] = s.dual_ftran.total();
+    d["t_dftran_pivot_column"] = s.dual_ftran.pivot_column;
+    d["t_dftran_bound_flips"] = s.dual_ftran.bound_flips;
+    d["t_dftran_steepest_edge"] = s.dual_ftran.steepest_edge;
     d["t_dfactor"] = s.t_dfactor, d["t_dseinit"] = s.t_dseinit;
     d["d_rho_nnz"] = s.d_rho_nnz, d["d_row_nnz"] = s.d_row_nnz, d["d_breaks"] = s.d_breaks;
     d["d_alpha_nnz"] = s.d_alpha_nnz, d["d_tau_nnz"] = s.d_tau_nnz;

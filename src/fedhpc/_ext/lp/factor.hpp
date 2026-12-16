@@ -34,6 +34,21 @@
 
 namespace fedlp {
 
+// Dense values for indexed arithmetic, with a complete support when the
+// factor tracks it. The support belongs to this output across other solves.
+struct FtranVector {
+    std::vector<double> values;
+    std::vector<int> support;
+    bool dense = true;
+
+    void resize(size_t size) {
+        if (size != values.size()) {
+            values.resize(size);
+            dense = true;
+        }
+    }
+};
+
 class BasisFactor {
 public:
     virtual ~BasisFactor() = default;
@@ -49,6 +64,15 @@ public:
     }
     // the same, with x zero outside nz (a superset of its support): no O(m) pass
     virtual void ftran_inplace_complete(double* x, const std::vector<int>& nz) { ftran_inplace(x, nz); }
+    // Solve from a separate RHS into a sized output buffer and its support.
+    virtual void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>& nz, bool complete) {
+        std::copy_n(rhs, out.values.size(), out.values.data());
+        if (complete) ftran_inplace_complete(out.values.data(), nz);
+        else ftran_inplace(out.values.data(), nz);
+        const auto* support = inplace_nz();
+        out.dense = !support;
+        if (support) out.support = *support;
+    }
     virtual void btran_inplace(double* y) = 0;
     virtual const double* row(int r) = 0;                          // e_r' B^-1
     // false: the factor could not absorb the update (refactorise)
@@ -115,6 +139,10 @@ public:
         f_->ftran_inplace(x, nz);
         *w_ += (long long)nz.size() + solve_cost(f_->inplace_nz());
     }
+    void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>& nz, bool complete) override {
+        f_->ftran_from(rhs, out, nz, complete);
+        *w_ += (long long)nz.size() + solve_cost(out.dense ? nullptr : &out.support);
+    }
     void btran_inplace(double* y) override {
         f_->btran_inplace(y);
         *w_ += basis_nnz_ + m_;
@@ -155,14 +183,14 @@ public:
     bool factorize(const Model& M, std::vector<int>& head) override { return inv_.factorize(M, head); }
     void ftran(const Model& M, int j, double* out) override { inv_.ftran(M, j, out); }
     void ftran_inplace(double* x) override {
-        for (int i = 0; i < m_; ++i) {
-            const double* bi = inv_.row(i);
-            double s = 0.0;
-            for (int k = 0; k < m_; ++k) s += bi[k] * x[k];
-            tmp_[i] = s;
-        }
+        multiply_inverse(x, tmp_.data());
         std::copy(tmp_.begin(), tmp_.end(), x);
     }
+    void ftran_from(const double* rhs, FtranVector& out, const std::vector<int>&, bool) override {
+        multiply_inverse(rhs, out.values.data());
+        out.dense = true;
+    }
+
     void btran_inplace(double* y) override {
         std::fill(tmp_.begin(), tmp_.end(), 0.0);
         for (int i = 0; i < m_; ++i) {
@@ -182,6 +210,36 @@ public:
     const std::vector<std::pair<int, int>>* singular() const override { return &inv_.singular(); }
 
 private:
+    void multiply_inverse(const double* rhs, double* out) const {
+        // Interleave independent dot products while keeping each row's
+        // summation order and the inverse's row-major layout for updates.
+        int i = 0;
+        for (; i + 3 < m_; i += 4) {
+            const double* row0 = inv_.row(i);
+            const double* row1 = inv_.row(i + 1);
+            const double* row2 = inv_.row(i + 2);
+            const double* row3 = inv_.row(i + 3);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (int k = 0; k < m_; ++k) {
+                const double x = rhs[k];
+                s0 += row0[k] * x;
+                s1 += row1[k] * x;
+                s2 += row2[k] * x;
+                s3 += row3[k] * x;
+            }
+            out[i] = s0;
+            out[i + 1] = s1;
+            out[i + 2] = s2;
+            out[i + 3] = s3;
+        }
+        for (; i < m_; ++i) {
+            const double* bi = inv_.row(i);
+            double s = 0.0;
+            for (int k = 0; k < m_; ++k) s += bi[k] * rhs[k];
+            out[i] = s;
+        }
+    }
+
     DenseInverse inv_;
     int m_ = 0;
     std::vector<double> tmp_;

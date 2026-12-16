@@ -51,7 +51,7 @@ def timeline(r):
 
 def summary(r, ref):
     row = {k: r.get(k) for k in (
-        "set", "instance", "status", "seconds", "solve_seconds", "objective", "bound", "gap", "nodes",
+        "set", "instance", "status", "cpu", "seconds", "solve_seconds", "objective", "bound", "gap", "nodes",
         "first_incumbent_seconds", "first_incumbent_source", "first_incumbent_nodes", "first_incumbent_objective",
         "rows", "cols", "integer_cols", "nnz",
     )}
@@ -67,7 +67,10 @@ def summary(r, ref):
                peak_sampled_open=max((s["open"] for s in samples), default=None), reference=ref)
     times = st.get("time", {})
     row["largest_phase"] = max(times, key=times.get, default=None)
-    row.update(r.get("check") or {})
+    check = r.get("check")
+    if check is not None:
+        row.update(feasible=check["feasible"], row=check["row"],
+                   bound_violation=check["bound"], integrality=check["integrality"])
     for k in ("objective", "bound", "root_bound_no_cuts", "root_bound"):
         v = r.get(k, st.get(k))
         if ref is not None and v is not None and math.isfinite(v):

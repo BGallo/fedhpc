@@ -1437,6 +1437,9 @@ private:
             if (opt_.node_objective_limit) lp().set_objective_limit(cutoff());
             {
                 Timer t(*this, "node_lp");
+#ifdef FEDLP_PROFILE
+                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::node_lp);
+#endif
                 static const bool trace = std::getenv("FEDMIP_NODE_TRACE") != nullptr;
                 const long long i0 = lp().iterations(), d0 = lp().dual_iterations();
                 if (opt_.perturb_switch_its > 0 && !perturb_switched_) {
@@ -1512,6 +1515,9 @@ private:
                 lp().set_objective_limit(INFINITY);
                 lp().crash();
                 Timer t(*this, "node_lp");
+#ifdef FEDLP_PROFILE
+                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::node_lp);
+#endif
                 st = lp().solve(0, deadline_);
                 if (st != LP_OPTIMAL && st != LP_INFEASIBLE && past_deadline()) {
                     push(std::move(node));
@@ -1828,6 +1834,9 @@ private:
                 if (!sb_ok) minrel = 0;   // a degenerate node LP
                 pc_.set_reliability(minrel);
                 Timer t(*this, "branching");
+#ifdef FEDLP_PROFILE
+                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::strong_branching);
+#endif
                 if (opt_.sb_adaptive)
                     dec = select_branch_adaptive(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), std::max(0LL, sbmax - sb_used),
                                                  deadline_, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr, stats_.sb);
@@ -1838,6 +1847,9 @@ private:
                                         opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);
             } else {
                 Timer t(*this, "branching");
+#ifdef FEDLP_PROFILE
+                LpRelaxation::FtranPhaseScope ftran_phase(lp(), LpRelaxation::FtranPhase::strong_branching);
+#endif
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
                                     opt_.strong_iteration_limit, deadline_, 4, -1, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr,
                                     opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);

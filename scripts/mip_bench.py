@@ -217,14 +217,14 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
 
 def _worker(task, q):
     solver, path, tl, gap, cpu = task
-    try:
-        os.sched_setaffinity(0, {cpu})
-    except (AttributeError, OSError):
-        pass
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["OMP_NUM_THREADS"] = "1"
     try:
-        q.put(_solve(solver, path, tl, gap))
+        os.sched_setaffinity(0, {cpu})
+        if os.sched_getaffinity(0) != {cpu}:
+            raise RuntimeError(f"Could not pin benchmark worker to CPU {cpu}")
+        result = _solve(solver, path, tl, gap)
+        q.put(dict(result, cpu=cpu))
     except Exception as e:  # noqa: BLE001 - recorded, the bench goes on
         import traceback
         q.put(dict(status="error", error=f"{type(e).__name__}: {e}", trace=traceback.format_exc()[-2000:]))
@@ -338,9 +338,12 @@ def run(args) -> None:
                     key = (name, solver)
                     if key not in done:
                         tasks.append((key, s, solver, path if k == 0 else permuted(path, k, rows=not cols_only)))
-    print(f"{len(tasks)} runs, {args.workers} at a time, {args.time_limit:g} s each", flush=True)
     from concurrent.futures import ThreadPoolExecutor
-    cpus = CPUS[: args.workers]
+    allowed = os.sched_getaffinity(0)
+    cpus = [cpu for cpu in CPUS if cpu in allowed][: args.workers]
+    if args.workers < 1 or not cpus:
+        raise SystemExit("No performance-core workers available with the requested worker count and CPU affinity")
+    print(f"{len(tasks)} runs, {len(cpus)} at a time on CPUs {cpus}, {args.time_limit:g} s each", flush=True)
     free = list(cpus)
     import threading
     lock = threading.Lock()

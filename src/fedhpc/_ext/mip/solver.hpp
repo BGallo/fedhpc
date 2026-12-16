@@ -1424,6 +1424,9 @@ private:
     int root_lp() {
         const MipModel& P = P_;
         LpRelaxation& lp = *lp_;
+#ifdef FEDLP_PROFILE
+        LpRelaxation::FtranPhaseScope ftran_phase(lp, LpRelaxation::FtranPhase::root_lp);
+#endif
         // a restart's root from its parent's LP point: the same LP but for the
         // fixed columns (TI_N100_M10_R0: 4.8 k pivots at the first root, 90-100 k
         // cold at the restart's)
@@ -2580,7 +2583,16 @@ private:
             stats_.fedlp["t_dbtran"] += lp_->timers.t_dbtran;
             stats_.fedlp["t_dprice"] += lp_->timers.t_dprice;
             stats_.fedlp["t_dratio"] += lp_->timers.t_dratio;
-            stats_.fedlp["t_dftran"] += lp_->timers.t_dftran;
+            auto add_ftran = [this](const std::string& prefix, const fedlp::DualFtranTimes& ftran) {
+                stats_.fedlp[prefix + "pivot_column"] += ftran.pivot_column;
+                stats_.fedlp[prefix + "bound_flips"] += ftran.bound_flips;
+                stats_.fedlp[prefix + "steepest_edge"] += ftran.steepest_edge;
+            };
+            stats_.fedlp["t_dftran"] += lp_->timers.dual_ftran.total();
+            add_ftran("t_dftran_", lp_->timers.dual_ftran);
+            const char* phases[] = {"other", "root_lp", "node_lp", "strong_branching"};
+            for (size_t i = 0; i < lp_->ftran_by_phase.size(); ++i)
+                add_ftran(std::string("dftran_") + phases[i] + '_', lp_->ftran_by_phase[i]);
             stats_.fedlp["t_dupdate"] += lp_->timers.t_dupdate;
             stats_.fedlp["t_dfactor"] += lp_->timers.t_dfactor;
             stats_.fedlp["t_dseinit"] += lp_->timers.t_dseinit;

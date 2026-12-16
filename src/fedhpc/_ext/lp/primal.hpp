@@ -432,6 +432,19 @@ struct Options {
     double scale_min_ratio = 16.0;   // no factors when max|a| / min|a| is within this
 };
 
+struct DualFtranTimes {
+    double pivot_column = 0.0;
+    double bound_flips = 0.0;
+    double steepest_edge = 0.0;
+
+    void add(const DualFtranTimes& other) {
+        pivot_column += other.pivot_column;
+        bound_flips += other.bound_flips;
+        steepest_edge += other.steepest_edge;
+    }
+    double total() const { return pivot_column + bound_flips + steepest_edge; }
+};
+
 struct Stats {
     long long iterations = 0, phase1_iterations = 0, flips = 0, degenerate = 0;
     // deterministic work units (CountingFactor's solves, pricing passes):
@@ -473,7 +486,8 @@ struct Stats {
     double t_btran = 0, t_rowwise = 0, t_colwise = 0, t_fupdate = 0;
     // dual phase: row choice, BTRAN, PRICE, ratio test, FTRANs (alpha, DSE
     // tau, flips), updates, factor update + refactorisation
-    double t_dseinit = 0, t_dchuzr = 0, t_dbtran = 0, t_dprice = 0, t_dratio = 0, t_dftran = 0, t_dupdate = 0, t_dfactor = 0;
+    double t_dseinit = 0, t_dchuzr = 0, t_dbtran = 0, t_dprice = 0, t_dratio = 0, t_dupdate = 0, t_dfactor = 0;
+    DualFtranTimes dual_ftran;
     long long d_rho_nnz = 0, d_row_nnz = 0, d_breaks = 0, d_alpha_nnz = 0, d_tau_nnz = 0;   // dual pivot rows' sizes, summed
     double seconds = 0.0;
 };
@@ -591,11 +605,11 @@ private:
     // work buffers
     std::vector<double> alpha_, rho_, acc_;
     std::vector<int> anz_, rnz_;   // nonzero positions of alpha_ and rho_
-    std::vector<double> dse_, tau_;   // dual steepest-edge weights per basis position
-    // rho_ / tau_ copied by pattern: each zero outside its *_pat_ unless
-    // *_dense_ (a full write since, so the next copy clears it all)
-    std::vector<int> rho_pat_, tau_pat_, flip_pat_;
-    bool rho_dense_ = true, tau_dense_ = true, flip_dense_ = true;
+    std::vector<double> dse_;   // dual steepest-edge weights per basis position
+    FtranVector tau_;
+    // Each buffer is zero outside its *_pat_ unless *_dense_.
+    std::vector<int> rho_pat_, flip_pat_;
+    bool rho_dense_ = true, flip_dense_ = true;
     // dst = src where src is zero outside pat (length m), with dst zero
     // outside dst_pat (or dst_dense) on entry; afterwards dst_pat = pat
     static void copy_by_pattern(std::vector<double>& dst, std::vector<int>& dst_pat, bool& dst_dense, const double* src,
@@ -3739,6 +3753,7 @@ private:
             stats_.d_breaks += (long long)remaining;
             FEDLP_LAP(t_dratio);
             ftran_alpha(q);
+            FEDLP_LAP(dual_ftran.pivot_column);
             const double arq = alpha_[r];
             const bool stable = pivots_agree(arow[q], arq);
             if (std::fabs(arq) < piv) {
@@ -3784,6 +3799,7 @@ private:
             stall_refactors = 0;
             if (!taboo_.empty()) taboo_.clear(), taboo_var_ = -1;
             const size_t k0 = flipped_.size();
+            if (k0 > 0 || dse) FEDLP_LAP(t_dupdate);  // separate pivot validation from the optional solves
             if (k0 > 0) {
                 // the flips' effect on x_B: one FTRAN of their combined column
                 if ((int)flipv_.size() != m || flip_dense_) flipv_.assign(m, 0.0);
@@ -3812,29 +3828,19 @@ private:
                     all_infeas();
                 }
                 stats_.bfrt_flips += (long long)k0;
+                FEDLP_LAP(dual_ftran.bound_flips);
             }
             if (dse) {
                 // tau = B^-1 rho_r, then the Forrest-Goldfarb update over
                 // the rows alpha touches
-                if (!rho_dense_) {
-                    copy_by_pattern(tau_, tau_pat_, tau_dense_, rho_.data(), rho_pat_, m);
-                } else {
-                    tau_.assign(rho_.begin(), rho_.end());
-                }
-                // tau_ is zero outside rho_pat_ when rho_ is sparse (rnz_ leaves
-                // its tiny entries out): the U solve then needs no O(m) copy
-                // and clear (snp-02-004-104, 78 k rows: 11 % of the dual)
-                if (opt.ftran_complete && !rho_dense_) fac_->ftran_inplace_complete(tau_.data(), rho_pat_);
-                else fac_->ftran_inplace(tau_.data(), rnz_);
-                if (const std::vector<int>* tz = fac_->inplace_nz()) {
-                    tau_pat_.assign(tz->begin(), tz->end());   // tau_ is zero outside it
-                    tau_dense_ = false;
-                } else {
-                    tau_dense_ = true;
-                }
+                tau_.resize(m);
+                // rnz_ excludes tiny entries. Only rho_pat_ is a complete
+                // support from which the factor can scatter the RHS.
+                const bool complete = opt.ftran_complete && !rho_dense_;
+                fac_->ftran_from(rho_.data(), tau_, complete ? rho_pat_ : rnz_, complete);
                 stats_.d_alpha_nnz += (long long)anz_.size();
-                stats_.d_tau_nnz += fac_->inplace_nz() ? (long long)fac_->inplace_nz()->size() : (long long)m;
-                FEDLP_LAP(t_dftran);
+                stats_.d_tau_nnz += tau_.dense ? (long long)m : (long long)tau_.support.size();
+                FEDLP_LAP(dual_ftran.steepest_edge);
                 // the pivotal row's weight from rho itself (HiGHS's
                 // computed_edge_weight), not the stored one: the update
                 // w_i - 2 r tau_i + r^2 w_r cancels to a small value when
@@ -3849,7 +3855,7 @@ private:
                 for (int i : anz_) {
                     if (i == r) continue;
                     const double ratio = alpha_[i] / arq;
-                    double b = dse_[i] - 2.0 * ratio * tau_[i] + ratio * ratio * br;
+                    double b = dse_[i] - 2.0 * ratio * tau_.values[i] + ratio * ratio * br;
                     b = std::max(b, kDseMin);
                     dse_[i] = std::isfinite(b) ? std::min(b, kDseMax) : kDseMax;
                     if (hyp_valid_) hyp_touch(i);
