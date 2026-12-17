@@ -179,6 +179,14 @@ struct SearchStats {
     long long br_decisions = 0, br_sb = 0, br_pc_reliable = 0, br_pc_budget = 0, br_pc_degenerate = 0;
     long long br_depth[6] = {0, 0, 0, 0, 0, 0}, br_sb_depth[6] = {0, 0, 0, 0, 0, 0};
     long long sb_children = 0, sb_partial = 0, sb_node_bound = 0, sb_node_pruned = 0, sb_trial_points = 0;
+    // branching predictions against the child's own LP: kind 0 a strong-
+    // branching trial solved to optimality, 1 a pseudocost estimate. Per
+    // kind: children solved, predicted and actual objective gains summed,
+    // |actual - predicted| summed, children above / below the prediction
+    // by more than 1e-6 (1 + |gain|) (below: rows the trial had and the
+    // child lost, or a partial trial)
+    long long pred_n[2] = {0, 0}, pred_above[2] = {0, 0}, pred_below[2] = {0, 0};
+    double pred_gain[2] = {0, 0}, pred_actual[2] = {0, 0}, pred_abs_err[2] = {0, 0};
     SbAdaptiveStats sb;                             // select_branch_adaptive's counters
     long long cuts_restored = 0;                    // ... took back for a node's stored basis (cut_age_restore)
     double strong_seconds = 0.0;
@@ -401,6 +409,8 @@ private:
         bool branch_up = false;
         double branch_change = 0.0;
         double parent_obj = -INFINITY;
+        double pred_gain = NAN;   // the branching's predicted objective gain (stats only)
+        int pred_kind = -1;       // 0 strong branching, 1 pseudocost (SearchStats::pred_n)
     };
     struct Later {   // heap order: the best node on top
         bool operator()(const Node& a, const Node& b) const {
@@ -1511,6 +1521,9 @@ private:
                 status = "time_limit";
                 break;
             }
+            static const bool fail_trace = std::getenv("FEDMIP_LPFAIL_TRACE") != nullptr;
+            const int st_warm = st;
+            const fedlp::Stats warm_stats = fail_trace ? lp().solver_ref().stats() : fedlp::Stats{};
             if (st != LP_OPTIMAL && st != LP_INFEASIBLE) {
                 lp().set_objective_limit(INFINITY);
                 lp().crash();
@@ -1543,6 +1556,19 @@ private:
                 // strictly inside the node's domain. With none to split the
                 // node is an unresolved leaf.
                 ++stats_.lp_failures;
+                if (fail_trace) {
+                    // the warm attempt and the cold retry: status, pivots, why the dual stopped
+                    const fedlp::Stats& c = lp().solver_ref().stats();
+                    std::fprintf(stderr,
+                                 "LPFAIL node %lld depth %d rows %d | warm st %d nx %d its %lld dual_exit %d dual_st %d uncert %lld "
+                                 "refac %lld stab %lld repairs %lld | cold st %d nx %d its %lld ph1 %lld dual_exit %d dual_st %d "
+                                 "uncert %lld refac %lld stab %lld repairs %lld\n",
+                                 nodes, node.depth, lp().rows(), st_warm, warm_stats.numerical_exit, warm_stats.iterations, warm_stats.dual_exit,
+                                 warm_stats.dual_status, warm_stats.uncertified_infeasible, warm_stats.refactors,
+                                 warm_stats.stability_refactors, warm_stats.basis_repairs, st, c.numerical_exit, c.iterations, c.phase1_iterations,
+                                 c.dual_exit, c.dual_status, c.uncertified_infeasible, c.refactors, c.stability_refactors,
+                                 c.basis_repairs);
+                }
                 int jw = -1, ju = -1;
                 double wmax = -1.0;
                 for (int j : P_.int_idx) {
@@ -1584,6 +1610,15 @@ private:
             if (dbg_here && lp_obj > dbg_obj + 1e-6 * (1.0 + std::fabs(dbg_obj)))
                 std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d (holding it) LP value %.9g above the solution's %.9g (cuts %d)\n",
                              nodes, node.depth, lp_obj, dbg_obj, lp().cut_count());
+            if (node.pred_kind >= 0 && std::isfinite(node.parent_obj) && std::isfinite(node.pred_gain)) {
+                const int k = node.pred_kind;
+                const double actual = lp_obj - node.parent_obj, tol = 1e-6 * (1.0 + std::fabs(actual));
+                ++stats_.pred_n[k];
+                stats_.pred_gain[k] += node.pred_gain, stats_.pred_actual[k] += actual;
+                stats_.pred_abs_err[k] += std::fabs(actual - node.pred_gain);
+                stats_.pred_above[k] += actual > node.pred_gain + tol;
+                stats_.pred_below[k] += actual < node.pred_gain - tol;
+            }
             if (node.branch_j >= 0 && std::isfinite(node.parent_obj))
                 pc_.update(node.branch_j, node.branch_up, lp_obj - node.parent_obj, node.branch_change);
             if (obj >= cutoff()) {
@@ -1937,6 +1972,10 @@ private:
             const double uobj = opt_.sb_child_bounds ? std::max(obj, round_bound(dec.up_bound)) : obj;
             Node down{dobj, node.depth + 1, seq++, dseg, basis, j, false, fj, lp_obj};
             Node upn{uobj, node.depth + 1, seq++, useg, basis, j, true, 1 - fj, lp_obj};
+            if (std::isfinite(dec.down_bound)) down.pred_gain = dec.down_bound - lp_obj, down.pred_kind = 0;
+            else down.pred_gain = fj * pc_.value(0, j), down.pred_kind = 1;
+            if (std::isfinite(dec.up_bound)) upn.pred_gain = dec.up_bound - lp_obj, upn.pred_kind = 0;
+            else upn.pred_gain = (1 - fj) * pc_.value(1, j), upn.pred_kind = 1;
             Node& first = fj >= 0.5 ? upn : down;
             Node& second = fj >= 0.5 ? down : upn;
             push(std::move(second));
@@ -1993,10 +2032,18 @@ private:
                 sync_lp(prop_, lp());
             }
             const Budget dl = phase(0.05);
-            if (guided_dive(P_, prop_, lp(), inc_, dive_opt_, dl, y)) try_solution(y, "dive");
+            // without an incumbent the dive's deepest point seeds a RENS
+            // sub-MIP (the solver budgets and spaces them out)
+            const bool want_end = inc_.empty() && cb_.heuristic && opt_.tree_rens;
+            const bool found = guided_dive(P_, prop_, lp(), inc_, dive_opt_, dl, y, want_end ? &dive_end_ : nullptr);
             stats_.dive_iterations = dive_used + lp().iterations() - it0;
+            if (found) try_solution(y, "dive");
+            else if (want_end && opt_.tree_rens_seed == 1) cb_.heuristic("rens", nodes, x, lb, ub);
+            else if (want_end && !dive_end_.x.empty()) cb_.heuristic("rens", nodes, dive_end_.x, dive_end_.lb, dive_end_.ub);
         }
     }
+
+    DiveEnd dive_end_;
 
     const DiveOptions dive_opt_{};
     std::shared_ptr<const LpState> root_basis_;

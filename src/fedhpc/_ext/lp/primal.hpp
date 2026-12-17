@@ -464,6 +464,9 @@ struct Stats {
     // unbounded), 2 refactorisation failed on a tiny pivot, 3 periodic one,
     // 4 noise pivots only
     int dual_exit = 0;
+    // which Numerical exit of solve_impl ended the last solve (0: none; 101 phase 1, 102 phase 2)
+    int numerical_exit = 0;
+    long long snapped_cleanups = 0;   // solves ended by snap_after_cleanups
     long long dse_resets = 0;
     long long yd_reused = 0;   // y and d recomputations skipped on an unchanged basis and costs
     long long dse_inits = 0;     // exact DSE initialisations at a dual solve's start
@@ -2512,6 +2515,28 @@ private:
         return added > 0;
     }
 
+    // After repeated clean-up rounds, primal violations of rounding size (at
+    // most feas_accept, relative) are accepted: the basics snapped to the
+    // bounds they violate, as phase 1 and the dual ratio test snap what no
+    // pivot repairs. Without it the loop ran its 50 rounds out and the solve
+    // failed: on neos-4954672-berkel phase 1 (which perturbs) and the
+    // clean-up alternated between bases 2e-9 and 1.2e-8 infeasible against
+    // primal_tol 1e-9 (every node LP failure, 42 in 60 s); on
+    // neos-4387871-tavua phase 1 snapped 5.6e-8 and the fresh x_B undid it,
+    // with no pivot in between. False above feas_accept, or before round 3.
+    bool snap_after_cleanups(int round) {
+        if (round < 3 || infeasibility() > opt.feas_accept) return false;
+        for (int i = 0, m = M_.rows(); i < m; ++i) {
+            const int j = head_[i];
+            const double l = lbw(j), u = ubw(j);
+            if (xb_[i] < l) xb_[i] = l;
+            else if (xb_[i] > u) xb_[i] = u;
+        }
+        verified_[0] = -1;   // x_B moved without a pivot
+        ++stats_.snapped_cleanups;
+        return true;
+    }
+
     // after a fresh compute_d: admit every eligible column; any?
     bool admit_eligible_all() {
         bool any = false;
@@ -4048,7 +4073,7 @@ private:
         bool dual_done = false;   // the dual reached its optimum: the primal below only cleans up
         if (!basis_valid_) {
             crash();
-            if (!basis_valid_) return Status::Numerical;
+            if (!basis_valid_) { stats_.numerical_exit = 1; return Status::Numerical; }
             crashed_here = true;
         }
         // a warm basis that lost only primal feasibility: dual simplex
@@ -4085,7 +4110,7 @@ private:
                     dual_done = s == Status::Optimal && !shift_left;
                     if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
                     if (s == Status::Infeasible && certified_infeasible()) return s;
-                    if (!basis_valid_) return Status::Numerical;
+                    if (!basis_valid_) { stats_.numerical_exit = 2; return Status::Numerical; }
                 } else {
                     dual_done = true;
                 }
@@ -4114,7 +4139,7 @@ private:
             // unfinished); from the slack basis the dual takes 14 s.
             if (!df && try_flip && crashed_here) {
                 crash(true);
-                if (!basis_valid_) return Status::Numerical;
+                if (!basis_valid_) { stats_.numerical_exit = 3; return Status::Numerical; }
                 infeasible_start = infeasibility() > opt.primal_tol;
                 ensure_yd();
                 df = dual_feasible() || flip_to_dual_feasible();
@@ -4133,7 +4158,7 @@ private:
                         Status s = dual_phase();
                         opt.dual_perturb_mode = keep;
                         if (s == Status::ObjectiveLimit || s == Status::Stalled || s == Status::IterationLimit) return s;
-                        if (!basis_valid_) return Status::Numerical;
+                        if (!basis_valid_) { stats_.numerical_exit = 4; return Status::Numerical; }
                         df = false;   // the primal below finishes on the true costs
                         dual_done = s == Status::Optimal;
                     }
@@ -4172,7 +4197,7 @@ private:
                     // slack basis, settles it
                     ++stats_.uncertified_infeasible;
                     crash();
-                    if (!basis_valid_) return Status::Numerical;
+                    if (!basis_valid_) { stats_.numerical_exit = 5; return Status::Numerical; }
                 }
                 // Optimal, or trouble: the primal path below finishes the job
             }
@@ -4204,7 +4229,12 @@ private:
                              (int)dual_done, infeasibility(), ndinf0, d, stats_.phase1_iterations - pt_p10, cleanups_here, M_.rows());
         }};
         int dual_switches = 0;
+        // FEDLP_CLEANUP_TRACE: each clean-up round's way out (debugging)
+        static const bool ctrace = std::getenv("FEDLP_CLEANUP_TRACE") != nullptr;
         for (int round = 0; round < 50; ++round) {
+            if (ctrace)
+                std::fprintf(stderr, "CLEANUP round %d pinf %.3e perturbed %d cleanups %d since_refactor %d its %lld\n", round,
+                             infeasibility(), (int)perturbed_, cleanups_here, since_refactor_, stats_.iterations);
             if (round > 0 && opt.dual && dual_switches < opt.cleanup_dual_switches && infeasibility() > opt.primal_tol) {
                 ensure_yd();
                 if (dual_feasible()) {
@@ -4220,36 +4250,36 @@ private:
                 ensure_yd();
                 if (s == Status::Infeasible && !certified_infeasible()) {
                     ++stats_.uncertified_infeasible;
-                    if (recrashed) return Status::Numerical;   // not infeasible, not solved
+                    if (recrashed) { stats_.numerical_exit = 6; return Status::Numerical; }   // not infeasible, not solved
                     recrashed = true;
                     crash();
-                    if (!basis_valid_) return Status::Numerical;
+                    if (!basis_valid_) { stats_.numerical_exit = 7; return Status::Numerical; }
                     continue;
                 }
-                if (s != Status::Optimal) return s;
+                if (s != Status::Optimal) { if (s == Status::Numerical) stats_.numerical_exit = 101; return s; }
             }
             Status s = phase2(allow_perturb);
-            if (s != Status::Optimal) return s;
+            if (s != Status::Optimal) { if (s == Status::Numerical) stats_.numerical_exit = 102; return s; }
             if (perturbed_) {
                 ++stats_.cleanups;
                 unperturb();
                 // after repeated clean-ups, finish on the true bounds
                 allow_perturb = ++cleanups_here < 3;
-                if (infeasibility() > opt.primal_tol) continue;
+                if (infeasibility() > opt.primal_tol && !snap_after_cleanups(round)) continue;
             }
             // fresh duals and reduced costs over every column, from a fresh
             // factor when updates have accumulated (their rounding, amplified
             // by big-M costs in c_B, could otherwise hide an improving
             // column), before declaring optimality
             if (since_refactor_ > 0) {
-                if (!fresh_solution_accurate() && !refactor()) return Status::Numerical;
-                if (infeasibility() > opt.primal_tol) continue;
+                if (!fresh_solution_accurate() && !refactor()) { stats_.numerical_exit = 8; return Status::Numerical; }
+                if (infeasibility() > opt.primal_tol && !snap_after_cleanups(round)) continue;
             } else {
                 ensure_yd();
             }
             if (!admit_eligible_all()) return Status::Optimal;
         }
-        return Status::Numerical;
+        { stats_.numerical_exit = 9; return Status::Numerical; }
     }
 };
 

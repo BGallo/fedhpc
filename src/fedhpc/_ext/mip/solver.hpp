@@ -1311,9 +1311,17 @@ private:
     }
 
     template <class Take>
-    void take_cliques(Take& take, const std::vector<double>& x, const CutParams& par) {
+    void take_cliques(Take& take, const std::vector<double>& x, const CutParams& par, long long odd_cycle_cap = 20000000) {
         if (opt_.clique_sep != 1) take(clique_cuts(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
         if (opt_.clique_sep >= 1) take(clique_cuts_bk(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par));
+        if (opt_.odd_cycle_cuts) {
+            Timed t(*this, "odd_cycle_cuts");
+            long long w = 0;
+            auto c = odd_cycle_cuts(cliques_, x.data(), root_lb_.data(), root_ub_.data(), par, w, odd_cycle_cap);
+            add_work(w);
+            stats_.ints["odd_cycle_generated"] += (long long)c.size();
+            take(std::move(c));
+        }
     }
 
     // MipSolver._build_cliques: from rows and probing; the cliques that are
@@ -1808,10 +1816,10 @@ private:
                     std::fprintf(stderr, " %s %g/%g len %.0f eff %.3g;", k.c_str(), a[1], a[0], a[1] > 0 ? a[2] / a[1] : 0.0, a[3]);
                 std::fprintf(stderr, "\n");
             }
-            if (structured)
+            if (structured || o.odd_cycle_cuts)
                 for (const Cut& c : sel)
                     if (!std::strcmp(c.origin, "flow_cover") || !std::strcmp(c.origin, "network") ||
-                        !std::strcmp(c.origin, "mixing"))
+                        !std::strcmp(c.origin, "mixing") || !std::strcmp(c.origin, "odd_cycle"))
                         ++stats_.ints[std::string(c.origin) + "_selected"];
             // aged-out cuts violated again come back (HiGHS separates its pool every round)
             if (!aged.empty()) {
@@ -2245,6 +2253,73 @@ private:
         if (ok) try_solution(y, "rins");
     }
 
+    // RENS in the tree while there is no incumbent: around a node dive's
+    // deepest LP point x, over the domain [lb, ub] it was solved in
+    // (branchings, the dive's fixings and their propagation), the open
+    // integers rounded towards rens_rounded_target as at the root. HiGHS
+    // runs RENS at its dives' ends until it has an incumbent; here the
+    // first comes at tree_rens_start nodes, the gap doubles after each
+    // sub-MIP without a solution, all within tree_rens_share of the limit.
+    long long tree_rens_next_ = -1, tree_rens_gap_ = 0, tree_rens_work_ = 0;
+    void tree_rens(long long nodes, const std::vector<double>& x, const std::vector<double>& lb, const std::vector<double>& ub) {
+        const SolverOptions& o = opt_;
+        if (!o.tree_rens || have_inc_ || std::isfinite(inc_obj_) || o.sub_mip || past_deadline()) return;
+        if (tree_rens_next_ < 0) tree_rens_next_ = o.tree_rens_start, tree_rens_gap_ = std::max(1LL, o.tree_rens_start);
+        if (nodes < tree_rens_next_) return;
+        const long long left = work_share(o.tree_rens_share) - tree_rens_work_;
+        if (left < (long long)(0.25 * o.work_rate)) return;
+        tree_rens_next_ = nodes + tree_rens_gap_;
+        tree_rens_gap_ *= 2;
+        const long long w0 = work();
+        // a quarter of the work left (at least a twentieth of the limit's), within the share
+        const long long budget = std::min(left, (long long)(0.25 * std::max(work_limit_ - (double)work(), 0.2 * work_limit_)));
+        std::vector<double> nl, nu, y;
+        bool ok = false;
+        // the neighbourhoods, tightest first (as the root's RENS retries):
+        // the rounded fixings at falling targets, then the LP point's
+        // [floor, ceil] box (HiGHS's RENS; the point is LP-feasible in it),
+        // which contains them. The next is tried only after one that failed
+        // cheaply (at the dive's dead end the 0.6 rounding was infeasible in
+        // presolve on krka and csched007).
+        double target = o.rens_rounded_target;
+        for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+            const long long wa = work();
+            bool nb;
+            if (attempt < 2) {
+                // (its own propagator: the tree's is mid-search here)
+                Propagator fp(P_.m, P_.n, P_.rstart, P_.col, P_.val, P_.row_lo, P_.row_hi, P_.integer);
+                fp.opt.feas_tol = o.feas_tol;
+                nb = rens_bounds_rounded(P_, fp, x, lb, ub, nl, nu, target, Budget(deadline_, wa + budget / 8));
+                target *= 0.6;
+            } else {
+                nb = rens_bounds(P_, x, lb, ub, nl, nu);
+            }
+            if (!nb) continue;
+            const long long sub_budget = budget - (work() - w0);
+            if (sub_budget < (long long)(0.2 * o.work_rate)) break;
+            SolverOptions so;
+            sub_limits(so, sub_budget);
+            so.node_limit = o.rens_node_limit, so.sub_mip = true, so.verbose = false;
+            so.rens = o.sub_heuristics, so.rins = o.rins && o.sub_heuristics;
+            so.cut_rounds = 3, so.lp_options = o.lp_options;
+            so.network_lp = o.network_lp, so.network_options = o.network_options;
+            {
+                Timed t(*this, "tree_rens");
+                ok = sub_mip(nl, nu, so, y);
+            }
+            ++stats_.ints["tree_rens_subs"];
+            if (work() - wa > sub_budget / 4) break;   // not cheap: a looser one would cost more
+        }
+        ++stats_.ints["tree_rens_calls"];
+        tree_rens_work_ += work() - w0;
+        if (std::getenv("FEDMIP_HEUR_TRACE"))
+            std::fprintf(stderr, "tree rens at node %lld found %d (%lld work)\n", nodes, (int)ok, work() - w0);
+        if (ok) {
+            ++stats_.ints["tree_rens_found"];
+            try_solution(y, "tree_rens");
+        }
+    }
+
     // ------------------------------------------------------ the tree
     // MipSolver._time_branch_setup: the interval structure's jobs when
     // start-time branching partitions every optimum - job columns of
@@ -2369,7 +2444,7 @@ private:
                              impint_.size(), (int)(lp_->network() != nullptr), (int)dl.over());
         }
         if (o.covers) take(cover_cuts(P, x.data(), root_lb_.data(), root_ub_.data(), par));
-        if (o.cliques && cliques_.size()) take_cliques(take, x, par);
+        if (o.cliques && cliques_.size()) take_cliques(take, x, par, 2000000);
         if (o.zerohalf && !impint_.empty())
             take(zerohalf_cuts(P.m, P.n, P.rstart.data(), P.col.data(), P.val.data(), P.row_lo.data(), P.row_hi.data(),
                                impint_.data(), x.data(), root_lb_.data(), root_ub_.data(), par, ZeroHalfOptions{}, dl));
@@ -2470,6 +2545,8 @@ private:
             const std::string k(kind);
             if (k == "rins") {
                 if (nodes % (4LL * opt_.rins_frequency) == 0 || inc_obj_ < rins_inc_) rins(x, lb, ub);
+            } else if (k == "rens") {
+                tree_rens(nodes, x, lb, ub);
             } else if (k == "schedule") {
                 std::vector<double> y;
                 bool ok;
@@ -2538,6 +2615,13 @@ private:
             add("br_d" + std::to_string(d), es.br_depth[d]), add("br_sb_d" + std::to_string(d), es.br_sb_depth[d]);
         add("sb_children", es.sb_children), add("sb_partial", es.sb_partial), add("sb_node_bound", es.sb_node_bound);
         add("sb_node_pruned", es.sb_node_pruned), add("sb_trial_points", es.sb_trial_points);
+        for (int k = 0; k < 2; ++k) {
+            if (!es.pred_n[k]) continue;
+            const std::string p = k == 0 ? "pred_sb_" : "pred_pc_";
+            add(p + "n", es.pred_n[k]), add(p + "above", es.pred_above[k]), add(p + "below", es.pred_below[k]);
+            stats_.reals[p + "gain"] += es.pred_gain[k], stats_.reals[p + "actual"] += es.pred_actual[k];
+            stats_.reals[p + "abs_err"] += es.pred_abs_err[k];
+        }
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
         if (es.rc_fixed_cols >= 0) stats_.ints["rc_fixed_cols"] = es.rc_fixed_cols;

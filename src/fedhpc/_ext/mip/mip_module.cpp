@@ -521,6 +521,27 @@ void bind_components(py::module_& mod) {
         },
         py::arg("n"), py::arg("cliques"), py::arg("x"), py::arg("lb"), py::arg("ub"), py::arg("params") = py::dict(),
         py::arg("max_cuts") = 200);
+    mod.def(
+        "odd_cycle_cuts",
+        [](int n, py::list cliques, arr<double> x, arr<double> lb, arr<double> ub, py::dict params, int max_roots,
+           int max_cuts) {
+            fedmip::CliqueTable t(n);
+            for (auto h : cliques) {
+                py::tuple tp = h.cast<py::tuple>();
+                std::vector<int> lits = vec(tp[0].cast<arr<int>>());
+                for (int l : lits)
+                    if (l < 0 || l >= 2 * n) throw std::out_of_range("literal");
+                t.add(std::move(lits), tp[1].cast<bool>());
+            }
+            auto xv = sized_vec(x, n, "x"), l = sized_vec(lb, n, "lb"), u = sized_vec(ub, n, "ub");
+            long long work = 0;
+            return cuts_full(fedmip::odd_cycle_cuts(t, xv.data(), l.data(), u.data(),
+                                                    options_from<fedmip::CutParams>(params, "cut parameter"), work,
+                                                    20000000, 3000, max_roots, max_cuts));
+        },
+        py::arg("n"), py::arg("cliques"), py::arg("x"), py::arg("lb"), py::arg("ub"), py::arg("params") = py::dict(),
+        py::arg("max_roots") = 300, py::arg("max_cuts") = 100,
+        "odd-cycle cuts of the conflict graph the cliques give, at x");
 }
 
 

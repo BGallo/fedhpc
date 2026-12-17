@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <vector>
 
@@ -368,6 +369,129 @@ inline std::vector<Cut> clique_cuts_bk(const CliqueTable& t, const double* x, co
         for (int u : key) cols.push_back(u >> 1), coef.push_back(u & 1 ? 1.0 : -1.0), rhs += u & 1;
         Cut c;
         c.origin = "clique";
+        if (finish_cut(lb, ub, std::move(cols), std::move(coef), rhs, par, c) && c.efficacy(x) >= par.min_efficacy)
+            out.push_back(std::move(c));
+    }
+    return out;
+}
+
+// Odd-cycle inequalities of the conflict graph (Padberg 1973; separation
+// by shortest paths in the bipartite double cover, Grötschel, Lovász &
+// Schrijver 1988, as SCIP's sepa_oddcycle and CGL's CglOddHole). For an
+// odd cycle of literals l_1 .. l_k (k odd), each consecutive pair in
+// conflict, sum l_i <= (k - 1) / 2. With edge weights 1 - x_u - x_v >= 0 on
+// conflicting literals of positive value, the inequality is violated
+// exactly when the cycle's weight is below 1. A shortest path from (r, 0)
+// to (r, 1), each edge crossing sides, is the lightest odd closed walk
+// through r; walks repeating a column are skipped. Literals are those with
+// value in (tol, 1 - tol) (the heaviest max_p); up to max_roots of them,
+// nearest 0.5 first, are roots. Triangles are cliques (the clique
+// separators' job) and are skipped. Weights are clamped at 0 (a conflict
+// the LP does not hold - from probing - would be negative); efficacy is
+// checked on the cut itself. work counts adjacency entries scanned and
+// heap operations; the search stops once it passes work_cap.
+inline std::vector<Cut> odd_cycle_cuts(const CliqueTable& t, const double* x, const double* lb, const double* ub,
+                                       const CutParams& par, long long& work, long long work_cap = 20000000,
+                                       int max_p = 3000, int max_roots = 300, int max_cuts = 100, double tol = 1e-6) {
+    std::vector<Cut> out;
+    if (t.size() == 0) return out;
+    const long long work0 = work;
+    std::vector<std::pair<double, int>> lw;
+    for (int l : t.literals()) {
+        const double v = literal_value(x, l);
+        if (v > tol && v < 1 - tol) lw.push_back({v, l});
+    }
+    if (lw.size() < 5) return out;
+    if ((int)lw.size() > max_p) {
+        std::partial_sort(lw.begin(), lw.begin() + max_p, lw.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        lw.resize(max_p);
+    }
+    const int np = (int)lw.size();
+    std::vector<int> pos(2 * (size_t)t.n(), -1);
+    for (int k = 0; k < np; ++k) pos[lw[k].second] = k;
+    // the candidates' adjacency (CSR), edges of weight below 1 only
+    std::vector<int> astart(np + 1, 0), adj, stamp(np, -1);
+    std::vector<double> aw;
+    for (int k = 0; k < np; ++k) {
+        const int l = lw[k].second;
+        stamp[k] = k;
+        for (int c : t.lit_cliques(l)) {
+            const std::vector<int>& C = t.clique(c);
+            work += (long long)C.size();
+            for (int u : C) {
+                const int q = pos[u];
+                if (q < 0 || stamp[q] == k || (u >> 1) == (l >> 1)) continue;
+                stamp[q] = k;
+                const double w = 1.0 - lw[k].first - lw[q].first;
+                if (w < 1.0 - 1e-9) adj.push_back(q), aw.push_back(std::max(0.0, w));
+            }
+        }
+        astart[k + 1] = (int)adj.size();
+        if (work - work0 > work_cap) return out;
+    }
+    std::vector<int> roots(np);
+    for (int k = 0; k < np; ++k) roots[k] = k;
+    std::stable_sort(roots.begin(), roots.end(),
+                     [&](int a, int b) { return std::fabs(lw[a].first - 0.5) < std::fabs(lw[b].first - 0.5); });
+    roots.resize(std::min<size_t>(roots.size(), (size_t)max_roots));
+    // Dijkstra over the double cover: node 2 k + side
+    std::vector<double> dist(2 * (size_t)np, INFINITY);
+    std::vector<int> pred(2 * (size_t)np, -1), touched;
+    std::set<std::vector<int>> seen;
+    std::vector<int> walk, col_mark(t.n(), -1);
+    using QE = std::pair<double, int>;
+    std::vector<QE> heap;
+    for (int r : roots) {
+        if ((int)out.size() >= max_cuts || work - work0 > work_cap) break;
+        for (int v : touched) dist[v] = INFINITY, pred[v] = -1;
+        touched.clear();
+        heap.clear();
+        const int src = 2 * r, dst = 2 * r + 1;
+        dist[src] = 0.0, touched.push_back(src), heap.push_back({0.0, src});
+        while (!heap.empty()) {
+            std::pop_heap(heap.begin(), heap.end(), std::greater<QE>());
+            const auto [d, v] = heap.back();
+            heap.pop_back();
+            ++work;
+            if (v == dst) break;
+            if (d > dist[v]) continue;
+            const int k = v >> 1, side = v & 1;
+            work += astart[k + 1] - astart[k];
+            for (int e = astart[k]; e < astart[k + 1]; ++e) {
+                const int w = 2 * adj[e] + (side ^ 1);
+                const double nd = d + aw[e];
+                // a violated cycle weighs below 1 (less a margin for the efficacy)
+                if (nd >= 1.0 - 1e-6 || nd >= dist[w]) continue;
+                if (!std::isfinite(dist[w])) touched.push_back(w);
+                dist[w] = nd, pred[w] = v;
+                heap.push_back({nd, w});
+                std::push_heap(heap.begin(), heap.end(), std::greater<QE>());
+            }
+        }
+        if (!std::isfinite(dist[dst])) continue;
+        // the closed walk's literals: dst (r itself) back to src's successor
+        walk.clear();
+        for (int v = dst; v != src; v = pred[v]) walk.push_back(v >> 1);
+        const int k = (int)walk.size();
+        if (k < 5 || k % 2 == 0) continue;
+        bool simple = true;
+        for (int q : walk) {
+            const int j = lw[q].second >> 1;
+            if (col_mark[j] == r) simple = false;
+            col_mark[j] = r;
+        }
+        if (!simple) continue;
+        std::vector<int> key;
+        for (int q : walk) key.push_back(lw[q].second);
+        std::sort(key.begin(), key.end());
+        if (!seen.insert(key).second) continue;
+        // sum_pos x + sum_neg (1 - x) <= (k-1)/2  ->  -sum_pos x + sum_neg x >= #neg - (k-1)/2
+        std::vector<int> cols;
+        std::vector<double> coef;
+        double rhs = -0.5 * (k - 1);
+        for (int u : key) cols.push_back(u >> 1), coef.push_back(u & 1 ? 1.0 : -1.0), rhs += u & 1;
+        Cut c;
+        c.origin = "odd_cycle";
         if (finish_cut(lb, ub, std::move(cols), std::move(coef), rhs, par, c) && c.efficacy(x) >= par.min_efficacy)
             out.push_back(std::move(c));
     }

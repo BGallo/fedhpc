@@ -131,6 +131,15 @@ FEDMIP_OPTION(SOLVER, int, rins_frequency, 50)
 FEDMIP_OPTION(SOLVER, long long, rins_node_limit, 500)
 FEDMIP_OPTION(SOLVER, double, rins_total_share, 0.15)
 FEDMIP_OPTION(BOTH, int, dive_frequency, 25)
+// without an incumbent, a RENS sub-MIP around a failed node dive's deepest
+// LP point (HiGHS runs RENS at its dives' ends until it has one): the first
+// at tree_rens_start nodes, the gap doubling after each sub-MIP that finds
+// nothing, all together within tree_rens_share of the work limit
+FEDMIP_OPTION(BOTH, bool, tree_rens, true)
+// the RENS seed: 0 the dive's deepest point, 1 the node's LP point (before the dive)
+FEDMIP_OPTION(BOTH, int, tree_rens_seed, 0)
+FEDMIP_OPTION(SOLVER, long long, tree_rens_start, 50)
+FEDMIP_OPTION(SOLVER, double, tree_rens_share, 0.1)
 // fix-and-propagate's budget at the root
 FEDMIP_OPTION(SOLVER, double, fp_time_share, 0.05)
 // list scheduling on interval structure (scheduling.py): at the root,
@@ -472,6 +481,9 @@ FEDMIP_OPTION(SOLVER, bool, machine_sched, false)
 FEDMIP_OPTION(SOLVER, bool, tableau_cuts, true)
 // clique separation: 0 greedy, 1 HiGHS's Bron-Kerbosch, 2 both
 FEDMIP_OPTION(SOLVER, int, clique_sep, 1)
+// odd-cycle inequalities of the conflict graph (cliques.hpp odd_cycle_cuts):
+// shortest odd closed walks of weight below 1 in the double cover, after the clique separators
+FEDMIP_OPTION(SOLVER, bool, odd_cycle_cuts, true)
 // node LP dual proofs as propagator rows (HiGHS's conflict pool): 0 none,
 // 1 infeasible nodes (Farkas), 2 also cut-off nodes (objective); at most
 // 10 + proof_max_share n entries, proof_max_rows in all (SearchOptions)

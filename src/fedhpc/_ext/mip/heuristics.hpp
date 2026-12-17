@@ -93,18 +93,32 @@ struct DiveOptions {
     bool round_binaries_up = true;   // rule "up" without an incumbent ("nearest" otherwise)
 };
 
+// The deepest LP-feasible point a dive reached and the propagated domain it
+// was solved over (HiGHS runs RENS there while it has no incumbent)
+struct DiveEnd {
+    std::vector<double> x, lb, ub;
+    int depth = 0;   // fixings applied on the way down
+};
+
 // The dive from the node whose domain the propagator holds and the LP has
 // solved (bounds synced); incumbent may be empty. True with y feasible.
+// end (optional) receives the deepest LP-feasible point and its domain.
 inline bool guided_dive(const MipModel& P, Propagator& prop, LpRelaxation& lp, const std::vector<double>& incumbent,
-                        const DiveOptions& o, const Budget& deadline, std::vector<double>& y) {
+                        const DiveOptions& o, const Budget& deadline, std::vector<double>& y,
+                        DiveEnd* end = nullptr) {
     const LpState basis = lp.state();
     const size_t base = prop.level();
     std::vector<double> x;
     bool found = false;
-    for (int depth = 0; depth < o.max_depth; ++depth) {
+    // x holds the LP point over prop's domain (false once a fixing's LP
+    // solve moved past it)
+    bool x_current = false;
+    int depth = 0;
+    for (; depth < o.max_depth; ++depth) {
         if (deadline.over()) break;
         add_work(2 * (long long)P.n);   // the candidate scan
         lp.x(x);
+        x_current = true;
         const std::vector<double>& lb = prop.lb();
         const std::vector<double>& ub = prop.ub();
         int best = -1;
@@ -149,10 +163,15 @@ inline bool guided_dive(const MipModel& P, Propagator& prop, LpRelaxation& lp, c
                 continue;
             }
             sync_lp(prop, lp);
-            if (lp.solve(o.iteration_limit, deadline) == LP_OPTIMAL) ok = true;
+            if (lp.solve(o.iteration_limit, deadline) == LP_OPTIMAL) ok = true, x_current = false;
             else prop.undo(lev);
         }
         if (!ok) break;
+    }
+    if (end && !found) {
+        if (!x_current) lp.x(x);   // the last fixing's LP solved optimal
+        end->x = x, end->lb = prop.lb(), end->ub = prop.ub(), end->depth = depth;
+        add_work(3 * (long long)P.n);
     }
     prop.undo(base);
     sync_lp(prop, lp);
