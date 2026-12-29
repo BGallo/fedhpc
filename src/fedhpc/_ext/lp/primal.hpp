@@ -182,6 +182,7 @@ struct Options {
     bool raise_pivot_threshold = false;
     int ipm_start = 1;        // IpmOptions::start (1 Mehrotra's)
     int ipm_iterative = 1;    // IpmOptions::iterative (CG when the direct factor is refused)
+    bool ipm_tall_direct = false;   // IpmOptions::tall_direct (under a work budget)
     int ipm_tall = 1;         // IpmOptions::tall (columns x columns normal equations on tall LPs)
     // Solver::barrier: when the interior point fails, the simplex solves the
     // LP in the time left (unless the caller bounded the barrier alone, as
@@ -1123,6 +1124,18 @@ private:
         return false;
     }
 
+    // factorisations give up from here on (push_crossover's): kept here, not
+    // only in the factor, as a warm start makes a new one
+    std::chrono::steady_clock::time_point factor_deadline_ = std::chrono::steady_clock::time_point::max();
+    void set_factor_deadline(std::chrono::steady_clock::time_point t) {
+        factor_deadline_ = t;
+        if (fac_) fac_->set_deadline(t);
+    }
+    bool factor_late() const {
+        return factor_deadline_ != std::chrono::steady_clock::time_point::max() &&
+               std::chrono::steady_clock::now() > factor_deadline_;
+    }
+
     void make_factor() {
         const int m = M_.rows();
         if (opt.factor == 3 || (opt.factor == 0 && m > opt.dense_max_rows)) {
@@ -1137,6 +1150,7 @@ private:
         else fac_ = std::make_unique<DenseFactor>();
         fac_ = std::make_unique<CountingFactor>(std::move(fac_), &stats_.work);
         fac_->reset(m);
+        fac_->set_deadline(factor_deadline_);
     }
 
 public:
@@ -1192,8 +1206,9 @@ public:
         perturbed_ = false;
         ++stats_.warm_refactored;
         make_factor();
-        basis_valid_ = refactor();
+        basis_valid_ = !factor_late() && refactor();
         if (!basis_valid_) {
+            set_factor_deadline(std::chrono::steady_clock::time_point::max());   // (the crash basis is the logicals: cheap)
             crash();
             return false;
         }
@@ -1414,17 +1429,16 @@ public:
         if (!m || (int)live.size() < m) return ps;
         std::nth_element(live.begin(), live.begin() + (m - 1), live.end(), [&](int a, int b) { return w[a] > w[b]; });
         for (int k = 0; k < m; ++k) want[live[k]] = BASIC;
+        struct FactorDeadline {
+            PrimalSimplex& s;
+            ~FactorDeadline() { s.set_factor_deadline(Clock::time_point::max()); }
+        } factor_deadline{*this};
+        if (Clock::now() > deadline) return ps;
+        set_factor_deadline(deadline);
         if (!warm_start(want)) return ps;
         // Push pivots modify head_ in place before st_ and pos_ are installed.
         // A timeout or failed pivot must force a rebuild on the next solve.
         basis_valid_ = false;
-        struct FactorDeadline {
-            std::unique_ptr<BasisFactor>& f;   // (the install may replace the factor)
-            ~FactorDeadline() {
-                if (f) f->set_deadline(Clock::time_point::max());
-            }
-        } factor_deadline{fac_};
-        fac_->set_deadline(deadline);
         std::vector<int> pos(n, -1);
         for (int i = 0; i < m; ++i) pos[head_[i]] = i;
         // a row-wise copy for the dual push's tableau rows
@@ -1796,6 +1810,7 @@ public:
         // cleanup settles in 0 pivots, and supportcase19 still failed)
         if (primal_push() <= 0) return ps;
         // ---- install
+        if (Clock::now() > deadline) return ps;
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
             if (pos[j] >= 0) {

@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -137,9 +139,24 @@ inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, doubl
     }
 }
 
-// Approximate minimum degree. adj[i]: i's neighbours (symmetric, no self
+// Where an ordering or a symbolic analysis gives up: the factor is known to
+// need more than flops or nnz, or stop() says so (a clock). On bharat (590 k
+// columns, 6e13 flops) both ran to their end, 7.3 s of an 8 s limit, for a
+// factor then refused
+struct SymbolicLimit {
+    double visits = std::numeric_limits<double>::infinity();   // amd_order's quotient-graph entries (deterministic, unlike stop)
+    double* used = nullptr;   // out: the visits made
+    double flops = std::numeric_limits<double>::infinity(), nnz = std::numeric_limits<double>::infinity();
+    std::function<bool()> stop;
+    bool over(double f, double z) const { return f > flops || z > nnz || (stop && stop()); }
+};
+
+// Approximate minimum degree. With a limit, an empty order when it is
+// passed: an eliminated variable's degree is exact, so the running flops and
+// entries are lower bounds of the factor's. adj[i]: i's neighbours (symmetric, no self
 // loops, no duplicates). Returns order[k] = the k-th row eliminated.
-inline std::vector<int> amd_order(int n, const std::vector<std::vector<int>>& adj, double dense_mult = 10.0) {
+inline std::vector<int> amd_order(int n, const std::vector<std::vector<int>>& adj, const SymbolicLimit* lim = nullptr,
+                                  double dense_mult = 10.0) {
     enum : char { VAR = 0, ELEM = 1, MERGED = 2, DENSE = 3, DEAD = 4 };
     std::vector<int> order;
     order.reserve(n);
@@ -182,6 +199,12 @@ inline std::vector<int> amd_order(int n, const std::vector<std::vector<int>>& ad
     int mtag = 0, wt = 0;
     int remaining = nlive;   // weight of uneliminated variables
     std::vector<std::pair<uint64_t, int>> hs;
+    double lflops = 0.0, lnnz = 0.0, visits = 0.0;
+    struct Report {
+        const SymbolicLimit* lim;
+        const double& v;
+        ~Report() { if (lim && lim->used) *lim->used += v; }
+    } report{lim, visits};
     while (remaining > 0) {
         while (mindeg <= n && head[mindeg] < 0) ++mindeg;
         if (mindeg > n) break;
@@ -205,6 +228,13 @@ inline std::vector<int> amd_order(int n, const std::vector<std::vector<int>>& ad
         std::vector<int>().swap(V[p]);
         state[p] = ELEM;
         esz[p] = lpdeg;
+        if (lim) {
+            for (int k = 0; k < nv[p]; ++k) {
+                const double below = (double)lpdeg + (nv[p] - 1 - k);
+                lflops += below + 0.5 * below * (below + 1), lnnz += below + 1;
+            }
+            if (lim->over(lflops, lnnz) || visits > lim->visits) return {};
+        }
         order.push_back(p);
         for (int v : members[p]) order.push_back(v);
         std::vector<int>().swap(members[p]);
@@ -214,6 +244,7 @@ inline std::vector<int> amd_order(int n, const std::vector<std::vector<int>>& ad
         // weight never changes: a variable leaves it only by elimination,
         // which absorbs it, or by a merge, which keeps the weight)
         ++wt;
+        for (int i : lp) visits += 1.0 + (double)E[i].size() + (double)V[i].size();
         for (int i : lp)
             for (int e : E[i]) {
                 if (state[e] != ELEM) continue;
@@ -322,8 +353,14 @@ public:
     // pattern adj (symmetric, no self loops); order[k] = row eliminated k-th
     // (amd_order's). Builds the postordered permutation, supernodes and
     // their row structures; flops() and nnz() are known after this.
-    void analyse(int m, const std::vector<std::vector<int>>& adj, const std::vector<int>& order) {
+    // With a limit: false, and nothing usable, once it is passed (or for the
+    // empty order of an amd_order that passed it).
+    bool analyse(int m, const std::vector<std::vector<int>>& adj, const std::vector<int>& order,
+                 const SymbolicLimit* lim = nullptr) {
         m_ = m;
+        ns_ = 0, loff_.assign(1, 0);
+        flops_ = std::numeric_limits<double>::infinity();
+        if ((int)order.size() != m) return false;
         std::vector<int> P(m);
         for (int k = 0; k < m; ++k) P[order[k]] = k;
         // elimination tree on the ordered pattern (cs_etree)
@@ -374,14 +411,16 @@ public:
         std::vector<int> cnt(m, 1), mk(m, -1), nchild(m, 0);
         for (int j = 0; j < m; ++j)
             if (par[j] >= 0) ++nchild[par[j]];
+        double entries = m;
         for (int k = 0; k < m; ++k) {
+            if (lim && (k & 63) == 0 && lim->over(0.0, entries)) return false;
             mk[k] = k;
             for (int r : adj[perm_[k]]) {
                 int j = pos_[r];
                 if (j >= k) continue;
                 while (mk[j] != k) {
                     mk[j] = k;
-                    ++cnt[j];
+                    ++cnt[j], ++entries;
                     j = par[j];
                 }
             }
@@ -465,6 +504,10 @@ public:
         rows_.clear();
         std::vector<int> mark(m, -1), buf;
         for (int s = 0; s < ns; ++s) {
+            if (lim && (s & 63) == 0 && lim->over(0.0, 0.0)) {
+                ns_ = 0, loff_.assign(1, 0);
+                return false;
+            }
             const int f = sf_[s], l = sf_[s + 1] - 1;
             buf.clear();
             for (int j = f; j <= l; ++j) buf.push_back(j), mark[j] = s;
@@ -496,6 +539,7 @@ public:
                 flops_ += below + 0.5 * below * (below + 1);   // multiply-adds: scale + lower-half update (the profile's unit)
             }
         }
+        return true;
     }
     double flops() const { return flops_; }
     double nnz() const { return (double)loff_[ns_]; }

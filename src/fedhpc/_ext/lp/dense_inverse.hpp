@@ -15,6 +15,7 @@
 // Forrest-Tomlin updates would provide, for larger masters.
 #pragma once
 
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -41,6 +42,8 @@ public:
         inv_.assign((size_t)m * m, 0.0);
     }
     int size() const { return m_; }
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point deadline_ = Clock::time_point::max();   // BasisFactor::set_deadline
     std::vector<std::pair<int, int>> singular_;
 
     // B^-1 of the basis whose position i holds column head[i]. Gauss-Jordan
@@ -62,6 +65,7 @@ public:
         std::vector<int> nz;
         nz.reserve(m);
         for (int c = 0; c < m; ++c) {
+            if (deadline_ != Clock::time_point::max() && (c & 15) == 0 && Clock::now() > deadline_) return false;
             int p = c;
             double best = std::fabs(B[(size_t)c * m + c]);
             for (int r = c + 1; r < m; ++r) {

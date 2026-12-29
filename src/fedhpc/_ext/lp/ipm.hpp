@@ -68,20 +68,31 @@ struct IpmOptions {
     // matrix, preconditioned with this inverse, corrects it (a few steps).
     // supportcase10 (166 k rows, 15 k columns): 2.7e14 flops a factorisation
     // by rows. 0 off, 1 where K is the cheaper factor, 2 always (tests).
-    // Needs iterative (so never under a work budget)
+    // Needs iterative, or tall_direct
     int tall = 1;
+    // under a work budget (the MIP's runs): the tall form competes with the
+    // rows' direct factor, by estimated work and never by the clock, and
+    // iter_work counts the assembly and the solves too. No CG
+    bool tall_direct = false;
+    bool estimate_only = false;    // analyse, fill iter_work and return kDeferred
     // an equality row's S, relative to its diagonal of A D A' (at most 1:
     // with free or interior columns that reaches 1e12, and an S of 1e4 left
     // the multiplier steps crawling at 0.93 a pass)
     double tall_delta = 1e-8;
-    // K's flops per factorisation: 15 of them within 0.9 of the time limit
-    // at chol_rate, and never above tall_flops_max (the alternative is CG)
+    // K's cost per iteration (assembly included): 15 of them within 0.9 of
+    // the time limit at chol_rate and the threads there are, and never above tall_flops_max (the alternative is CG)
     // The rows' factor gets the same cap when that is above 10 max_flops
     double chol_rate = 2.5e10;     // multiply-adds a second and thread
     double tall_flops_max = 2e12;
     bool defer_cg = false;         // return kDeferred rather than start on the CG solver
     int threads = 1;               // for the supernodal factors' dense updates
     double tall_nnz = 4e8;         // entries of its factor
+    // a scattered entry (assembly, sparse products) costs this many of the
+    // dense kernel's multiply-adds: 1.4e9 a second against 2.6e10
+    double visit_flops = 18.0;
+    // no CG, but the standalone's limits on the analysis (the row system's
+    // second try after a tall run that did not converge)
+    bool direct_only = false;
     bool allow_crossover = false;  // caller finishes from a basis with the simplex
     double cg_tol = 1e-6;   // CG's relative residual (the direction's refinement passes go further)
     // Gondzio's (1996) multiple centrality correctors per iteration (0: none)
@@ -109,6 +120,10 @@ struct IpmOptions {
     int min_budget_iter = 20;
 };
 inline constexpr double kIpmWorkPerFlop = 0.25;   // blocked dense kernels: ~4 flops per work unit
+// iter_cost's multiply-adds in work units (tall_direct): 4e8 units a second
+// over the supernodal kernel's 2.5e10 multiply-adds
+inline constexpr double kIpmWorkPerCost = 0.016;
+inline constexpr double kOrderWork = 2.0;   // amd_order's work units a visit
 
 struct IpmResult {
     enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4, kCrossoverReady = 5, kDeferred = 6 };
@@ -121,8 +136,11 @@ struct IpmResult {
                std::fabs(primal_obj - dual_obj) < 1e-5 * (1.0 + std::fabs(primal_obj));
     }
     double seconds = 0.0, analyse_seconds = 0.0;
+    double iter_work = 0.0;     // an iteration's work units (estimated from the analysis)
+    double analyse_work = 0.0;  // the analysis's
     double profile = 0.0, flops = 0.0;
     int dense_rows = 0;
+    bool tall_retried = false;   // the tall run did not converge: the rows' form ran too
     bool supernodal = false;
     int correctors = 0;   // centrality correctors accepted
     int dense_cols = 0;   // columns kept out of the factor (conjugate gradients)
@@ -250,7 +268,7 @@ private:
     double flops_ = 0.0;
 };
 
-inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
+inline IpmResult ipm_solve_once(const Model& M, const IpmOptions& o) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(Clock::now() - t0).count(); };
@@ -304,9 +322,24 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     SupernodalCholesky tsn;
     bool tall = false;
     double row_work = 0.0;
-    const double time_flops = std::min(o.tall_flops_max, 0.06 * o.time_limit * o.chol_rate * std::max(1, o.threads));
+    double tall_cost = 0.0;   // an iteration's, in one thread's multiply-adds
+    const int threads = ThreadPool::available(o.threads);
+    const bool budget = o.tall_direct && o.max_work > 0.0;
+    const double budget_cost = budget ? o.max_work / (kIpmWorkPerCost * o.min_budget_iter) : 0.0;
+    const double time_flops = budget ? std::min(o.tall_flops_max, budget_cost) : std::min(o.tall_flops_max, 0.06 * o.time_limit * o.chol_rate * threads);
+    // the orderings' share of a budget: a visit is about kOrderWork units
+    double visits = 0.0;
+    const double visit_cap = budget ? 0.1 * o.max_work / kOrderWork : INFINITY;
+    const double nnz_cap = budget ? o.max_profile : o.tall_nnz;
+    // an iteration by direct factor: its flops, the assembly's entries (one
+    // thread), and about 12 solves with their products by A
+    auto iter_cost = [&](double flops, double assembly, double lnnz, double annz) {
+        return flops / threads + o.visit_flops * (assembly + 12.0 * (2.0 * lnnz + 2.0 * annz));
+    };
+    const double cost_cap = budget ? budget_cost : 0.06 * o.time_limit * o.chol_rate;
+    const bool limited = itr_ok || o.direct_only;   // (the MIP's runs: no clock in the choice)
     bool rows_hopeless = false;   // refused by columns, and the rows' pattern far heavier
-    if (itr_ok && o.tall && o.iterative != 2) {
+    if ((itr_ok || budget) && o.tall && o.iterative != 2) {
         tid.assign(n, -1);
         for (int k = 0; k < n; ++k)
             if (act[k] >= m) tid[k] = (int)ts.size(), ts.push_back(k);
@@ -327,7 +360,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             }
             std::vector<std::vector<int>> tadj(nt);
             std::vector<int> mk(nt, -1);
-            for (int q = 0; q < nt; ++q) {
+            // (the factor holds K's lower half: a K over the cap needs no
+            // ordering, nor the memory for the rest of it)
+            double entries = 0.0;
+            const double assembly = 0.5 * (row_work + trs[m]);
+            bool fits = iter_cost(0.0, assembly, 0.0, trs[m]) <= cost_cap;
+            for (int q = 0; q < nt && fits; ++q) {
                 const int j = act[ts[q]];
                 mk[q] = q;
                 for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) {
@@ -335,23 +373,31 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                     for (int e = trs[i]; e < trs[i + 1]; ++e)
                         if (mk[tcol[e]] != q) mk[tcol[e]] = q, tadj[q].push_back(tcol[e]);
                 }
-                if ((q & 255) == 0 && secs() > 0.25 * o.time_limit) break;
+                entries += (double)tadj[q].size();
+                if (0.5 * entries > nnz_cap || ((q & 255) == 0 && secs() > 0.15 * o.time_limit)) fits = false;
             }
-            if (secs() <= 0.25 * o.time_limit) {
-                tsn.analyse(nt, tadj, amd_order(nt, tadj));
-                tall = tsn.flops() <= time_flops && tsn.nnz() <= o.tall_nnz;
+            if (fits) {
+                SymbolicLimit lim;
+                lim.flops = time_flops, lim.nnz = nnz_cap, lim.visits = 0.5 * visit_cap, lim.used = &visits;
+                lim.stop = [&]() { return secs() > 0.25 * o.time_limit; };
+                tall = tsn.analyse(nt, tadj, amd_order(nt, tadj, &lim), &lim);
+                tall_cost = iter_cost(tsn.flops(), assembly, tsn.nnz(), trs[m]);
+                tall = tall && tsn.flops() <= time_flops && tsn.nnz() <= nnz_cap && tall_cost <= cost_cap;
                 if (std::getenv("FEDLP_IPM_LOG"))
                     std::fprintf(stderr, "ipm analysis: tall %d columns, flops %.3e nnz %.3e (%.2fs)\n", nt, tsn.flops(), tsn.nnz(), secs());
             }
         }
     }
     rows_hopeless = !tall && !trs.empty() && !tcol.empty() && pattern_work > 4.0 * row_work;
-    if (rows_hopeless) itr = true;
-    // clearly tall: the rows' system is not even analysed (supportcase10: 26 s)
-    const bool tall_sure = tall && (o.tall == 2 || pattern_work > 4.0 * row_work || 2 * ts.size() < (size_t)m);
+    if (rows_hopeless && itr_ok) itr = true;
+    // clearly tall, by the assembly alone: the rows' system is not even
+    // analysed (supportcase10: 26 s)
+    const double tall_secs = secs();
+    const bool tall_sure = tall && (o.tall == 2 || pattern_work > 4.0 * row_work ||
+                                    tall_cost < 0.3 * o.visit_flops * 0.5 * pattern_work);
     if (tall_sure) itr = true;
     if (!itr && pattern_work > 5e8) {
-        if (!itr_ok) {
+        if (!itr_ok && !tall) {
             res.seconds = secs();
             return res;
         }
@@ -375,8 +421,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 for (int t = 0; t < nz; ++t)
                     if (ix[t] != i && mark[ix[t]] != i) mark[ix[t]] = i, adj[i].push_back(ix[t]);
             }
-            if (secs() > 0.25 * o.time_limit) {
-                if (!itr_ok) {
+            if (secs() > (limited ? 0.4 : 0.25) * o.time_limit) {
+                if (!itr_ok && !tall) {
                     res.status = IpmResult::kRefused;
                     res.seconds = secs();
                     return res;
@@ -431,7 +477,22 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     double sn_secs = 0.0;
     if (!itr && o.chol != 1) {
         const double t_sn = secs();
-        sn.analyse(m, adj, amd_order(m, adj));
+        SymbolicLimit lim;
+        if (limited) {
+            // past these it is refused, or loses to K, whatever else it has
+            lim.flops = std::max(10.0 * o.max_flops, time_flops), lim.nnz = std::max(o.max_profile, o.tall_nnz);
+            if (tall) lim.flops = std::min(lim.flops, threads * tall_cost / 0.3);
+            const double until = tall ? std::min(0.4 * o.time_limit, secs() + 3.0 * tall_secs + 1.0) : 0.4 * o.time_limit;
+            lim.stop = [&, until]() { return secs() > until; };
+        }
+        if (budget) {
+            lim.flops = std::min(10.0 * o.max_flops, budget_cost), lim.nnz = o.max_profile;
+            if (tall) lim.flops = std::min(lim.flops, threads * tall_cost / 0.3);
+            lim.visits = visit_cap - visits, lim.used = &visits;
+            lim.stop = [&]() { return secs() > 0.4 * o.time_limit; };
+        }
+        const SymbolicLimit* pl = limited || budget ? &lim : nullptr;
+        sn.analyse(m, adj, amd_order(m, adj, pl), pl);
         sn_secs = secs() - t_sn;
     }
     ProfileCholesky ch;
@@ -453,7 +514,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             make_order(thr, order, nd);
             ch.analyse(m, adj, order);
             if (ch.flops() < best) best = ch.flops(), best_order = order, ndense = nd;
-            if (secs() > 0.25 * o.time_limit) break;
+            if (secs() > (limited ? 0.4 : 0.25) * o.time_limit) break;
             if (o.chol == 0 && secs() - t_ch > 2.0 * sn_secs + 0.01) break;
         }
         ch.analyse(m, adj, best_order);
@@ -470,23 +531,42 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     const double cprofile = itr ? 0.0 : use_sn ? sn.nnz() : ch.profile();
     res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
-    const double iter_work = kIpmWorkPerFlop * std::max(1.0, cflops);
+    double annz = 0.0;
+    for (int k = 0; k < n; ++k) annz += M.col_nnz(act[k]);
+    const double rows_cost = itr ? INFINITY : iter_cost(cflops, 0.5 * pattern_work, cprofile, annz) +
+                             (ndcol ? (budget ? 200.0 : 12.0) * o.visit_flops * (2.0 * cprofile + 2.0 * annz) : 0.0);
+    double iter_work = budget ? kIpmWorkPerCost * std::max(1.0, itr ? tall_cost : rows_cost) : kIpmWorkPerFlop * std::max(1.0, cflops);
+    res.analyse_work = 0.5 * ((itr ? 0.0 : pattern_work) + (tcol.empty() ? 0.0 : row_work)) + kOrderWork * visits;
+    if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "ipm analysis: pattern %.3e rows %.3e visits %.3e (%.2fs)\n", pattern_work, row_work, visits, secs());
     const bool big = itr_ok && use_sn && time_flops > 10.0 * o.max_flops;
     // the supernodal factor's packed kernel runs ~10x the profile factor's
     // flop rate: its cap is 10 max_flops (qap15: 1.3e10 a factorisation)
     if (!itr && (cprofile > (big ? o.tall_nnz : o.max_profile) || cflops > (big ? time_flops : (use_sn ? 10.0 : 1.0) * o.max_flops) ||
                  (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work))) {
-        if (!itr_ok) {
+        if (!itr_ok && !tall) {
             res.status = IpmResult::kRefused;
+            res.iter_work = iter_work;
             res.seconds = secs();
             return res;
         }
         itr = true;
     }
-    // both analysed: K must be clearly cheaper than a direct factor by rows
-    // (its solves go through CG)
-    if (tall && !itr && tsn.flops() < 0.3 * cflops) itr = true;
+    // both analysed: K must be clearly cheaper an iteration, assembly and
+    // solves included, than the factor by rows (20 k repeated dense rows,
+    // 128 columns: 4e5 flops but 1.7e8 entries to assemble). With dense
+    // columns the rows' solves are CG's: some 12 steps an iteration
+    if (tall && !itr) {
+        if (tall_cost < 0.3 * rows_cost) itr = true;
+    }
     tall = tall && itr;
+    if (tall && budget) iter_work = kIpmWorkPerCost * std::max(1.0, tall_cost);
+    res.iter_work = iter_work;
+    if (o.estimate_only) {
+        if (tall) res.flops = tsn.flops(), res.profile = tsn.nnz();
+        res.tall = tall, res.status = IpmResult::kDeferred;
+        res.seconds = secs();
+        return res;
+    }
     res.iterative = itr && !tall, res.tall = tall;
     if (res.iterative && o.defer_cg) {
         res.status = IpmResult::kDeferred;
@@ -495,7 +575,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     }
     if (tall) {
         res.flops = tsn.flops(), res.profile = tsn.nnz();
-        tsn.allocate(), tsn.set_threads(o.threads);
+        tsn.allocate(), tsn.set_threads(threads);
         tpos.resize(tcol.size());
         {   // each row by descending position
             std::vector<std::pair<int, std::pair<int, double>>> e;
@@ -518,7 +598,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     }
     const int max_iter = o.max_work > 0.0 ? std::min<int>(o.max_iter, (int)(o.max_work / iter_work)) : o.max_iter;
     if (!itr) {
-        if (use_sn) sn.allocate(), sn.set_threads(o.threads);
+        if (use_sn) sn.allocate(), sn.set_threads(threads);
         else ch.allocate();
     }
     auto POS = [&](int r) { return itr ? r : use_sn ? sn.pos(r) : ch.pos(r); };
@@ -598,6 +678,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     std::vector<int> kof(N, -1);   // model column -> active index
     for (int k = 0; k < n; ++k) kof[act[k]] = k;
     LuFT kb_lu;
+    bool kb_off = false;   // its factorisation ran out of time
     kb_lu.set_lu_auto(true);
     kb_lu.reset(m);
     std::vector<int> kb_head;
@@ -622,10 +703,13 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
     };
     std::vector<double> t_s, t_dg, t_w;   // S^-1 by row, D_x^-1 by K's column
-    // the equality rows' S is at most tall_delta * tall_cap. Raised (x100,
-    // for good) when the refinement diverges: nearly dependent equalities
-    // make K too ill-conditioned at 1e-8 (ns1760995: x150 a pass)
+    // the equality rows' S is at most tall_delta * tall_cap. Raised x100
+    // when the refinement diverges: nearly dependent equalities make K too
+    // ill-conditioned at 1e-8 (ns1760995: x150 a pass). Lowered again after
+    // 5 calm factorisations: left at the first iterations' 1e8 it kept the
+    // last ones from converging (pinf 1e-5 there, optimal this way)
     double tall_cap = 1.0;
+    int tall_calm = 0;   // factorisations since the last change
     auto tall_factor = [&]() {
         const std::vector<double>& dv = *kd;
         t_s.assign(m, 0.0);
@@ -675,7 +759,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int attempt = 0; attempt < 8; ++attempt) {
             const double start = secs();
             if (start >= o.time_limit) return false;
+            // a quarter of the time left at most, else the diagonal
+            // preconditioner for good (a random sparse 120 k x 60 k basis
+            // ran 220 s past a 4 s limit)
+            if (o.time_limit < 1e9)
+                kb_lu.set_deadline(Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                                      std::chrono::duration<double>(0.25 * std::max(0.0, o.time_limit - secs()))));
             const bool ok = kb_lu.factorize(M, kb_head);
+            if (!ok && kb_lu.singular()->empty()) kb_off = true;
             ++res.basis_factors;
             res.basis_factor_seconds += secs() - start;
             if (ok) return true;
@@ -880,13 +971,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (cstart[k + 1] == t + 1) kreg[cpos[t]] += dinv[k] * cval[t] * cval[t];
         }
         if (tall) {
+            if (tall_cap > 1.0 && ++tall_calm >= 5) tall_cap /= 100.0, tall_calm = 0;
             const int bad = tall_factor();
             if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "    tall: last iteration's most CG steps %d, CG total %lld, bad %d, %.1fs\n", k_cg_max, (long long)res.cg_iterations, bad, secs());
             k_cg_max = 0;
             return bad;
         }
         // the basis preconditioner once the diagonal one needed many steps
-        if (kp_mode == 0 && k_cg_max > (m >= 100000 ? 150 : 50)) kp_mode = 1;
+        if (kp_mode == 0 && !kb_off && k_cg_max > (m >= 100000 ? 150 : 50)) kp_mode = 1;
         if (kp_mode == 1) {
             const double start = secs();
             if (!kkt_basis()) kp_mode = 0;
@@ -1163,18 +1255,25 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     //   K dx = -g_x + A_x' (s rb + g_s / v)
     // An equality row's s = 1 / delta and its multiplier starts at 0: the
     // method of multipliers, y += (rb - A dx) / delta, a few passes, along
-    // with the refinement of the dual residual.
+    // with the refinement of the dual residual. Its error in a direction of
+    // the equalities' Schur complement of size s falls by delta / (s + delta)
+    // a pass: nearly dependent equalities (s ~ delta) stall it, and GMRES on
+    // the same system, preconditioned by such a pass, takes over (one step
+    // for each eigenvalue away from 1).
     std::vector<int> logical_of;   // the row's active logical (act index), -1 none
     std::vector<double> th, tdx, tadx, trk, tdx0, tadx0, tdy0;
+    std::vector<int> teq;   // the equality rows
     if (tall) {
         logical_of.assign(m, -1);
         for (int k = 0; k < n; ++k)
             if (act[k] < m) logical_of[act[k]] = k;
+        for (int i = 0; i < m; ++i)
+            if (logical_of[i] < 0) teq.push_back(i);
     }
     auto tall_direction = [&](std::vector<double>& DX, std::vector<double>& DY, bool feas) {
         const double t_solve = secs();
         const int nt = (int)ts.size();
-        th.resize(m), trk.resize(nt), tdx.assign(nt, 0.0), tadx.assign(m, 0.0);
+        th.resize(m), trk.resize(nt), tdx.assign(nt, 0.0), tadx.assign(m, 0.0), DY.resize(m);
         double rbn = 0.0, rcn = 0.0, gn = 0.0;
         if (feas) {
             for (double v : rb) rbn = std::max(rbn, std::fabs(v));
@@ -1188,41 +1287,51 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             th[i] = k < 0 ? 0.0 : g[k] / cval[cstart[k]];
         }
         auto RB = [&](int i) { return feas ? rb[i] : 0.0; };
-        double prev = INFINITY;
-        bool diverged = false;
-        for (int pass = 0; pass < 20; ++pass) {
+        // the point (tdx, the equality rows' DY): A dx, the inequality rows'
+        // DY and the dual residual trk; the score, at most 1 on target.
+        // step: the equality rows' DY from their multipliers th first
+        auto measure = [&](bool step) {
             double ep = 0.0, ed = 0.0;
-            if (pass)
-                for (int i = 0; i < m; ++i) {
-                    double a = 0.0;
-                    for (int e = trs[i]; e < trs[i + 1]; ++e) a += tval[e] * tdx[tcol[e]];
-                    tadx[i] = a;
-                }
             for (int q = 0; q < nt; ++q) trk[q] = -g[ts[q]] - t_dg[q] * tdx[q];
             for (int i = 0; i < m; ++i) {
-                const double res0 = RB(i) - tadx[i];
-                DY[i] = th[i] + t_s[i] * res0;
-                if (pass && logical_of[i] < 0) ep = std::max(ep, std::fabs(res0));
+                double a = 0.0;
+                for (int e = trs[i]; e < trs[i + 1]; ++e) a += tval[e] * tdx[tcol[e]];
+                tadx[i] = a;
+                const double r = RB(i) - a;
+                const bool eq = logical_of[i] < 0;
+                if (!eq || step) DY[i] = th[i] + t_s[i] * r;
+                if (eq) ep = std::max(ep, std::fabs(r));
                 const double y0 = DY[i];
                 if (y0 != 0.0)
                     for (int e = trs[i]; e < trs[i + 1]; ++e) trk[tcol[e]] += tval[e] * y0;
             }
+            for (double v : trk) ed = std::max(ed, std::fabs(v));
+            const double sc = std::max(ep / tp, ed / td);
+            return std::isfinite(sc) ? sc : INFINITY;
+        };
+        auto keep = [&]() { tdx0 = tdx, tadx0 = tadx, tdy0 = DY; };
+        auto revert = [&]() { tdx.swap(tdx0), tadx.swap(tadx0), DY.swap(tdy0); };
+        // every exit leaves tdx, tadx and DY of one point, `score` its own
+        double score = INFINITY;
+        bool diverged = false;
+        for (int pass = 0;; ++pass) {
+            const double sc = measure(true);
             if (pass) {
-                for (double v : trk) ed = std::max(ed, std::fabs(v));
-                const double sc = std::max(ep / tp, ed / td);
                 ++res.cg_iterations;
-                if (sc > 1.0 && !(sc < prev)) {   // worse: back to the last pass's
+                if (sc > 1.0 && !(sc < score)) {   // worse: back to the last pass's
                     // (not a residual wandering at rounding level)
-                    diverged = !(sc < 2.0 * prev) && !(sc < 1e3);
-                    tdx.swap(tdx0), tadx.swap(tadx0), DY.swap(tdy0);
+                    diverged = !(sc < 2.0 * score) && !(sc < 1e3);
+                    revert();
                     break;
                 }
-                if (sc <= 1.0 || !(sc < 0.9 * prev) || secs() >= o.time_limit) break;
-                prev = sc;
-                tdx0 = tdx, tadx0 = tadx, tdy0 = DY;
+                // (a pass is cheaper than a GMRES step and steadier: handing
+                // over at a factor 0.5 lost ns1760995)
+                const bool slow = !(sc < 0.9 * score);
+                score = sc;
+                if (sc <= 1.0 || slow || pass >= 20 || secs() >= o.time_limit) break;
+                keep();
                 // the equality rows' multiplier step
-                for (int i = 0; i < m; ++i) {
-                    if (logical_of[i] >= 0) continue;
+                for (int i : teq) {
                     th[i] = DY[i];
                     const double y0 = t_s[i] * (RB(i) - tadx[i]);
                     for (int e = trs[i]; e < trs[i + 1]; ++e) trk[tcol[e]] += tval[e] * y0;
@@ -1231,8 +1340,104 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             tsn.solve(trk);
             for (int q = 0; q < nt; ++q) tdx[q] += trk[q];
         }
+        // stalled above target: GMRES (flexible, no restart inside) on
+        //   H d - A_e' v = r1,  A_e d = r2,  H = D_x^-1 + A_i' S^-1 A_i
+        // for the correction, in units of the targets. Equations stay met by
+        // the inequality rows' elimination, as above
+        for (int rep = 0; rep < 4 && !diverged && score > 1.0 && std::isfinite(score) && !teq.empty() && secs() < o.time_limit; ++rep) {
+            const int ne = (int)teq.size(), len = nt + ne, kmax = 20;
+            measure(false);
+            std::vector<std::vector<double>> V, Z;
+            std::vector<double> H((kmax + 1) * kmax, 0.0), cs(kmax), sn_(kmax), rhs1(kmax + 1, 0.0), w(len);
+            for (int q = 0; q < nt; ++q) w[q] = trk[q] / td;
+            for (int e = 0; e < ne; ++e) w[nt + e] = (RB(teq[e]) - tadx[teq[e]]) / tp;
+            auto norm = [&](const std::vector<double>& v) {
+                double s = 0.0;
+                for (double a : v) s += a * a;
+                return std::sqrt(s);
+            };
+            const double beta = norm(w);
+            if (!(beta > 0.0) || !std::isfinite(beta)) break;
+            for (double& a : w) a /= beta;
+            V.push_back(w);
+            rhs1[0] = beta;
+            int k = 0;
+            for (; k < kmax && secs() < o.time_limit;) {
+                // z = one multiplier pass on v
+                std::vector<double> z(len), d(nt);
+                const std::vector<double>& v = V[k];
+                for (int q = 0; q < nt; ++q) d[q] = v[q] * td;
+                for (int e = 0; e < ne; ++e) {
+                    const int i = teq[e];
+                    const double y0 = t_s[i] * v[nt + e] * tp;
+                    for (int t = trs[i]; t < trs[i + 1]; ++t) d[tcol[t]] += tval[t] * y0;
+                }
+                tsn.solve(d);
+                ++res.cg_iterations;
+                // w = the system's matrix on z
+                for (int q = 0; q < nt; ++q) z[q] = d[q], w[q] = t_dg[q] * d[q];
+                for (int i = 0, e = 0; i < m; ++i) {
+                    double a = 0.0;
+                    for (int t = trs[i]; t < trs[i + 1]; ++t) a += tval[t] * d[tcol[t]];
+                    double y0 = t_s[i] * a;
+                    if (e < ne && teq[e] == i) {
+                        z[nt + e] = t_s[i] * (v[nt + e] * tp - a);
+                        w[nt + e] = a / tp;
+                        y0 = -z[nt + e], ++e;
+                    }
+                    if (y0 != 0.0)
+                        for (int t = trs[i]; t < trs[i + 1]; ++t) w[tcol[t]] += tval[t] * y0;
+                }
+                for (int q = 0; q < nt; ++q) w[q] /= td;
+                double* h = &H[(size_t)k * (kmax + 1)];
+                for (int twice = 0; twice < 2; ++twice)
+                    for (int c2 = 0; c2 <= k; ++c2) {
+                        double s = 0.0;
+                        for (int q = 0; q < len; ++q) s += V[c2][q] * w[q];
+                        h[c2] += s;
+                        for (int q = 0; q < len; ++q) w[q] -= s * V[c2][q];
+                    }
+                const double wn = norm(w);
+                if (!std::isfinite(wn)) break;
+                h[k + 1] = wn;
+                for (int c2 = 0; c2 < k; ++c2) {
+                    const double t = cs[c2] * h[c2] + sn_[c2] * h[c2 + 1];
+                    h[c2 + 1] = -sn_[c2] * h[c2] + cs[c2] * h[c2 + 1], h[c2] = t;
+                }
+                const double hy = std::hypot(h[k], h[k + 1]);
+                if (!(hy > 0.0)) break;
+                cs[k] = h[k] / hy, sn_[k] = h[k + 1] / hy, h[k] = hy;
+                rhs1[k + 1] = -sn_[k] * rhs1[k], rhs1[k] *= cs[k];
+                Z.push_back(std::move(z));
+                ++k;
+                const double est = std::fabs(rhs1[k]);
+                if (est <= 0.5 || wn <= 1e-14 * beta || (k >= 8 && est > 0.5 * beta)) break;
+                for (double& a : w) a /= wn;
+                V.push_back(w);
+            }
+            if (!k) break;
+            std::vector<double> c1(k);
+            for (int i = k - 1; i >= 0; --i) {
+                double s = rhs1[i];
+                for (int j = i + 1; j < k; ++j) s -= H[(size_t)j * (kmax + 1) + i] * c1[j];
+                c1[i] = s / H[(size_t)i * (kmax + 1) + i];
+            }
+            keep();
+            for (int j = 0; j < k; ++j) {
+                for (int q = 0; q < nt; ++q) tdx[q] += c1[j] * Z[j][q];
+                for (int e = 0; e < ne; ++e) DY[teq[e]] += c1[j] * Z[j][nt + e];
+            }
+            const double sc = measure(false);
+            if (!(sc < score)) {
+                revert();
+                break;
+            }
+            const bool slow = !(sc < 0.5 * score);
+            score = sc;
+            if (slow) break;
+        }
         if (diverged && tall_cap < 1e8 && secs() < o.time_limit) {
-            tall_cap *= 100.0;
+            tall_cap *= 100.0, tall_calm = 0;
             tall_factor();
             res.solve_seconds += secs() - t_solve;
             return false;
@@ -1523,6 +1728,36 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     for (int k = 0; k < n; ++k) res.x[act[k]] = x[k], res.z[act[k]] = zl[k] - zu[k];
     res.seconds = secs();
     return res;
+}
+
+// A tall run that ended short of both convergence and a point worth a
+// crossover gets a second one on the rows' own normal equations, where a
+// direct factor of those is within the caps
+inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
+    IpmResult r = ipm_solve_once(M, o);
+    if (!r.tall || r.status == IpmResult::kOptimal || r.status == IpmResult::kTimeLimit || r.ready_for_crossover()) return r;
+    const double gap = std::fabs(r.primal_obj - r.dual_obj) / (1.0 + std::fabs(r.primal_obj));
+    if (r.pinf < 1e-4 && r.dinf < 1e-4 && gap < 1e-5) return r;
+    IpmOptions o2 = o;
+    o2.tall = 0, o2.iterative = 0, o2.direct_only = o.max_work <= 0.0, o2.defer_cg = false;
+    if (o.max_work > 0.0) {
+        o2.max_work = o.max_work - r.iterations * r.iter_work;
+        if (!(o2.max_work > 0.0)) return r;
+    }
+    o2.time_limit = o.time_limit - r.seconds;
+    if (!(o2.time_limit > 0.0)) return r;
+    IpmResult r2 = ipm_solve_once(M, o2);
+    const double g2 = std::fabs(r2.primal_obj - r2.dual_obj) / (1.0 + std::fabs(r2.primal_obj));
+    const bool better = r2.status == IpmResult::kOptimal ||
+                        (r2.residuals_measured && std::max({r2.pinf, r2.dinf, g2}) < std::max({r.pinf, r.dinf, gap}));
+    IpmResult& out = better ? r2 : r;
+    const IpmResult& other = better ? r : r2;
+    out.seconds += other.seconds, out.analyse_seconds += other.analyse_seconds;
+    // (the work charged: out.iterations at out.iter_work, and the other's)
+    out.analyse_work += other.analyse_work + other.iterations * other.iter_work;
+    out.factor_seconds += other.factor_seconds, out.solve_seconds += other.solve_seconds;
+    out.tall_retried = true;
+    return std::move(out);
 }
 
 }  // namespace fedlp

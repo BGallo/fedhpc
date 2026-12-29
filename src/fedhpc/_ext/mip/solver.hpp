@@ -313,6 +313,8 @@ public:
             st = root_lp();
             root_lp_work_ = work() - w0;
         }
+        stats_.reals["root_lp_work"] = (double)root_lp_work_;
+        if (o.root_lp_only) return result(st == LP_INFEASIBLE ? "infeasible" : "node_limit", have_inc_, st == LP_OPTIMAL ? round_bound(lp_->objective()) : -INFINITY);
 
         if (o.cliques) {
             Timed t(*this, "cliques");
@@ -1469,6 +1471,7 @@ private:
         // AF_N100_M5_R0 72 -> 5.5 s, rail507 5.3 -> 1.6 s).
         const bool use_barrier = opt_.root_barrier == 1 || (opt_.root_barrier >= 2 && (bool)sched_) ||
                                  (opt_.root_barrier == 3 && flow_fraction(P) >= opt_.root_barrier_flow_share);
+        bool selectable = !use_barrier, probed = false;   // probed: the dual's probe has run
         if (use_barrier && (opt_.root_barrier_network || !lp.network()) && P.n >= 2 * P.m && P.n >= 2000) {
             {
                 const auto tp0 = Clock::now();
@@ -1511,9 +1514,57 @@ private:
                 stats_.strs["root_lp_algorithm"] = "barrier";
                 return st;
             }
+            selectable = probed = lp.barrier_status() == 2;
         }
+        // the race of root_select (options.def). warm: goes on from the
+        // current basis. True when st is the root's answer
+        bool started = false;   // cold() done
+        auto select = [&](bool warm, int& st) {
+            const auto done = [&]() { return st == LP_OPTIMAL || st == LP_INFEASIBLE || st == LP_UNBOUNDED || past_deadline(); };
+            if (!opt_.root_select || opt_.sub_mip || (lp.network() && !opt_.root_barrier_network)) return false;
+            const long long w0 = work();
+            if (!warm) {
+                if (lp.network()) cold(), started = true;
+                if (opt_.root_select_probe_share > 0) {
+                    st = lp.solve(0, phase(opt_.root_select_probe_share));
+                    if (done()) return true;
+                }
+            }
+            const double budget = opt_.root_select_max_share * work_limit_;
+            const auto cap = phase(opt_.root_select_max_share);
+            const auto te = Clock::now();
+            lp.options().ipm_tall_direct = true;
+            const auto [iter, analysis] = lp.barrier_estimate(cap.deadline, budget);
+            stats_.reals["root_select_analysis_seconds"] = std::chrono::duration<double>(Clock::now() - te).count();
+            stats_.reals["root_select_iter_work"] = iter;
+            if (iter <= 0.0) return false;
+            const double cost = analysis + opt_.root_select_iterations * iter;
+            stats_.reals["root_select_cost"] = cost;
+            const double more = opt_.root_select_ratio * cost - (double)(work() - w0);
+            if (more > 0.0) {
+                st = lp.solve(0, Budget(deadline_, work() + (long long)std::min(4e18, more)));
+                if (done()) return true;
+            }
+            stats_.reals["root_select_dual_work"] = (double)(work() - w0);
+            const auto tb = Clock::now();
+            const auto b = phase(opt_.root_select_max_share);
+            st = lp.barrier(deadline_, b.deadline, (long long)budget);
+            stats_.reals["root_barrier_call_seconds"] = std::chrono::duration<double>(Clock::now() - tb).count();
+            stats_.ints["root_barrier_status"] = lp.barrier_status();
+            stats_.ints["root_barrier_iterations"] = lp.barrier_iterations();
+            stats_.ints["root_barrier_tall"] = lp.barrier_tall();
+            stats_.reals["root_barrier_seconds"] = lp.barrier_seconds();
+            stats_.reals["root_crossover_seconds"] = lp.crossover_seconds();
+            stats_.ints["root_crossover_pivots"] = lp.solver_ref().stats().iterations;
+            if (st == LP_ITERATION_LIMIT && lp.barrier_status() == 0 && !past_deadline()) st = lp.solve(0, deadline_);
+            if (!done()) return false;
+            stats_.strs["root_lp_algorithm"] = "select-barrier";
+            return true;
+        };
         if (mode != "primal") {
-            if (lp.network()) cold();
+            int st = LP_ITERATION_LIMIT;
+            if (selectable && select(probed, st)) return st;
+            if (lp.network() && !started && !(probed && opt_.root_select)) cold();
             return lp.solve(0, deadline_);
         }
         cold();
@@ -1533,6 +1584,8 @@ private:
                 stats_.strs["root_lp_algorithm"] = "dual-first";
                 return st;
             }
+            int s2 = st;
+            if (selectable && select(true, s2)) return s2;
             cold();
         }
         fedlp::Options& o = lp.options();

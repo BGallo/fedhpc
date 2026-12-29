@@ -187,6 +187,7 @@ class DenseFactor final : public BasisFactor {
 public:
     void reset(int m) override { inv_.reset(m), m_ = m, tmp_.assign(m, 0.0); }
     bool factorize(const Model& M, std::vector<int>& head) override { return inv_.factorize(M, head); }
+    void set_deadline(std::chrono::steady_clock::time_point t) override { inv_.deadline_ = t; }
     void ftran(const Model& M, int j, double* out) override { inv_.ftran(M, j, out); }
     void ftran_inplace(double* x) override {
         multiply_inverse(x, tmp_.data());
@@ -253,6 +254,9 @@ private:
 
 class SparsePFI final : public BasisFactor {
 public:
+    void set_deadline(std::chrono::steady_clock::time_point t) override { deadline_ = t; }
+    std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
+    int stop_calls_ = 0;
     void reset(int m) override {
         m_ = m;
         clear();
@@ -278,6 +282,9 @@ public:
         std::vector<int> newhead(m, -1);
         std::vector<double>& x = work_;
         for (int oi : order) {
+            if (deadline_ != std::chrono::steady_clock::time_point::max() && (++stop_calls_ & 15) == 0 &&
+                std::chrono::steady_clock::now() > deadline_)
+                return false;
             const int j = head[oi];
             std::fill(x.begin(), x.end(), 0.0);
             const int* ix = M.col_idx(j);

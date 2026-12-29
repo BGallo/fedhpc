@@ -212,6 +212,22 @@ FEDMIP_OPTION(SOLVER, double, root_dual_first_time_share, 0.03)
 // 3: also when root_barrier_flow_share of the rows are flow conservation
 // (arc-flow bin packing: BPP Hard28 root LP 79 s simplex, 3.9 s barrier)
 FEDMIP_OPTION(SOLVER, int, root_barrier, 3)
+// roots root_barrier leaves to the simplex (or whose barrier it refused by
+// its flops alone): the dual runs until its work
+// reaches root_select_ratio x the barrier's, estimated by its analysis
+// (root_select_iterations iterations), then the barrier, then the dual
+// again from where it stopped if that failed. A one-thread race: neither
+// method's loss is more than a multiple of the other's cost
+FEDMIP_OPTION(SOLVER, bool, root_select, true)
+FEDMIP_OPTION(SOLVER, double, root_select_ratio, 0.5)
+FEDMIP_OPTION(SOLVER, double, root_select_iterations, 30.0)
+// the dual alone first, for this share of the work limit (no analysis;
+// stopping a dual that was about to finish costs it 1-3 s at 0.01)
+FEDMIP_OPTION(SOLVER, double, root_select_probe_share, 0.03)
+// the barrier's budget, a share of the work limit
+FEDMIP_OPTION(SOLVER, double, root_select_max_share, 0.3)
+// stop after the root LP (benchmarks of the root LP methods)
+FEDMIP_OPTION(SOLVER, bool, root_lp_only, false)
 FEDMIP_OPTION(SOLVER, double, root_barrier_flow_share, 0.3)
 // also on a network-form LP (time-indexed blocks)
 FEDMIP_OPTION(SOLVER, bool, root_barrier_network, true)

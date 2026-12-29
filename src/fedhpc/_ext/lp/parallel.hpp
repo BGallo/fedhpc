@@ -58,10 +58,24 @@ public:
 
     static ThreadPool& global(int workers) {
         static ThreadPool pool(workers);
+        global_size().store(pool.size());
         return pool;
+    }
+    // the threads (caller included) a request for `threads` gets: the pool
+    // keeps the size its first user gave it, and more threads than this
+    // process's cores add nothing
+    static int available(int threads) {
+        const int hw = (int)std::thread::hardware_concurrency(), have = global_size().load();
+        if (hw > 0) threads = std::min(threads, hw);
+        if (have > 0) threads = std::min(threads, have);
+        return std::max(1, threads);
     }
 
 private:
+    static std::atomic<int>& global_size() {   // 0: not created yet
+        static std::atomic<int> n{0};
+        return n;
+    }
     std::vector<std::thread> threads_;
     std::mutex m_, run_m_;
     std::condition_variable cv_;

@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual) X(bool, hyper_chuzr) X(int, hyper_chuzr_min) X(int, hyper_chuzr_set) X(bool, dual_refactor_by_size) X(bool, dual_shift_after_slack) X(bool, dual_phase1) X(double, trouble_tol) X(bool, raise_pivot_threshold) X(int, ipm_chol) X(int, ipm_start) X(int, ipm_slacks) X(int, ipm_tall) X(bool, barrier_fallback) X(double, barrier_probe) X(bool, crossover_cost_scale) X(int, ipm_iterative) X(int, ipm_correctors) X(bool, lu_l_dfs) X(bool, dse_keep_stale)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual) X(bool, hyper_chuzr) X(int, hyper_chuzr_min) X(int, hyper_chuzr_set) X(bool, dual_refactor_by_size) X(bool, dual_shift_after_slack) X(bool, dual_phase1) X(double, trouble_tol) X(bool, raise_pivot_threshold) X(int, ipm_chol) X(int, ipm_start) X(int, ipm_slacks) X(int, ipm_tall) X(bool, ipm_tall_direct) X(bool, barrier_fallback) X(double, barrier_probe) X(bool, crossover_cost_scale) X(int, ipm_iterative) X(int, ipm_correctors) X(bool, lu_l_dfs) X(bool, dse_keep_stale)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -203,6 +203,17 @@ public:
     // (envelope too large) or did not converge: last_ipm() tells which.
     // ipm_time_limit (> 0) bounds the interior point alone; the crossover
     // has the rest of time_limit (default: 0.8 of it for the barrier)
+    // the barrier's analysis alone, under a work budget: iter_work and
+    // analyse_work, status kDeferred (kRefused: it does not fit the budget)
+    IpmResult barrier_estimate(double time_limit, double max_work) {
+        fix_scaling();
+        IpmOptions io;
+        io.time_limit = time_limit, io.max_work = max_work;
+        io.chol = opt_.ipm_chol, io.iterative = 0;
+        io.tall = opt_.ipm_tall, io.tall_direct = opt_.ipm_tall_direct;
+        io.threads = opt_.threads, io.estimate_only = true;
+        return ipm_solve_once(*M_, io);
+    }
     Status barrier(double time_limit, long long max_iter = (1LL << 62), double ipm_time_limit = -1.0, double ipm_max_work = 0.0) {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
@@ -220,7 +231,7 @@ public:
         io.start = opt_.ipm_start;
         io.slacks = opt_.ipm_slacks;
         io.iterative = opt_.ipm_iterative;
-        io.tall = opt_.ipm_tall;
+        io.tall = opt_.ipm_tall, io.tall_direct = opt_.ipm_tall_direct;
         io.threads = opt_.threads;
         io.allow_crossover = true;
         io.correctors = opt_.ipm_correctors;

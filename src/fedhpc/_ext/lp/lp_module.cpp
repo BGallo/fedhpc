@@ -253,7 +253,7 @@ PYBIND11_MODULE(_fedlp, mod) {
             d["dense_rows"] = r.dense_rows, d["primal_obj"] = r.primal_obj, d["dual_obj"] = r.dual_obj;
             d["supernodal"] = r.supernodal, d["correctors"] = r.correctors;
             d["dense_cols"] = r.dense_cols, d["cg_iterations"] = r.cg_iterations;
-            d["rel_tiny_on"] = r.rel_tiny_on, d["iterative"] = r.iterative, d["tall"] = r.tall, d["factor_seconds"] = r.factor_seconds, d["solve_seconds"] = r.solve_seconds, d["fallback"] = S.fallback_;
+            d["rel_tiny_on"] = r.rel_tiny_on, d["iterative"] = r.iterative, d["tall"] = r.tall, d["tall_retried"] = r.tall_retried, d["factor_seconds"] = r.factor_seconds, d["solve_seconds"] = r.solve_seconds, d["fallback"] = S.fallback_;
             d["pinf"] = r.pinf, d["dinf"] = r.dinf, d["crossover_seconds"] = S.crossover_seconds();
             d["reverse_pushes"] = S.push_stats_.reverse_pushes;
             d["basis_trials"] = r.basis_trials, d["basis_swaps"] = r.basis_swaps;

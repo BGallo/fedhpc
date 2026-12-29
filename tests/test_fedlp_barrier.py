@@ -359,3 +359,56 @@ def test_crossover_stops_at_the_deadline():
         assert st in (0, 3)
         assert lp.lp.solve() == 0
         assert abs(lp.objective - want) <= 1e-6 * (1 + abs(want))
+
+
+@pytest.mark.parametrize("eps", [1e-2, 1e-4, 1e-5])
+@pytest.mark.parametrize("tall", [1, 2])
+def test_tall_nearly_dependent_equalities(eps, tall):
+    """x + y = 1 and x + (1 + eps) y = 1 + 0.8 eps: the multiplier steps
+    stall (they stopped at -0.9986, not -0.6), GMRES takes over."""
+    k = 98
+    A = sp.csr_matrix(np.vstack([[1, 1], [1, 1 + eps], np.ones((k, 2))]))
+    lo = np.r_[1, 1 + 0.8 * eps, np.full(k, -np.inf)]
+    hi = np.r_[1, 1 + 0.8 * eps, np.full(k, 10.0)]
+    P = MipProblem(A, lo, hi, np.zeros(2), np.full(2, np.inf), np.array([1.0, -1.0]), np.zeros(2, bool))
+    lp = LpRelaxation(P, {"threads": 1, "ipm_tall": tall, "barrier_fallback": False}, network=False)
+    assert lp.lp.barrier(10.0) == 0
+    info = lp.lp.ipm_info()
+    assert info["tall"] and info["status"] == 0, info
+    assert abs(info["primal_obj"] + 0.6) <= 1e-6 and abs(lp.objective + 0.6) <= 1e-6
+
+
+def test_tall_choice_counts_the_assembly():
+    """Repeated dense rows: K's factor is tiny but its assembly is not; the
+    rows' form (dense columns split off) is taken."""
+    rng = np.random.default_rng(0)
+    m, n, d = 20000, 128, 4
+    A = sp.csr_matrix(np.tile(rng.random((d, n)) + 0.1, (m // d, 1)))
+    P = MipProblem(A, np.tile(1.0 + rng.random(d), m // d), np.full(m, np.inf), np.zeros(n), np.full(n, 10.0),
+                   1.0 + rng.random(n), np.zeros(n, bool))
+    obj = []
+    for tall in (1, 2):
+        lp = LpRelaxation(P, {"threads": 1, "ipm_tall": tall}, network=False)
+        assert lp.lp.barrier(60.0) == 0
+        info = lp.lp.ipm_info()
+        assert info["tall"] == (tall == 2) and not info["fallback"], info
+        obj.append(lp.objective)
+    assert abs(obj[0] - obj[1]) <= 1e-6 * (1 + abs(obj[0]))
+
+
+def test_symbolic_analysis_is_bounded():
+    """Factors far over the caps (a random sparse graph's fill) are given up
+    during the ordering, not after it: the limit goes to the solve."""
+    rng = np.random.default_rng(0)
+    m, n, limit = 120000, 60000, 4.0
+    rows, cols = np.repeat(np.arange(m), 3), rng.integers(0, n, 3 * m)
+    A = sp.csr_matrix((np.ones(3 * m), (rows, cols)), shape=(m, n))
+    A.sum_duplicates()
+    P = MipProblem(A, np.ones(m), np.full(m, np.inf), np.zeros(n), np.full(n, 5.0), 1.0 + rng.random(n), np.zeros(n, bool))
+    lp = LpRelaxation(P, {"threads": 1, "barrier_probe": 0.0, "barrier_fallback": False}, network=False)
+    t = time.perf_counter()
+    lp.lp.barrier(limit)
+    assert time.perf_counter() - t < limit + 2.0
+    info = lp.lp.ipm_info()
+    assert info["iterative"] and info["cg_iterations"] > 0, info
+    assert info["analyse_seconds"] < 0.6 * limit, info

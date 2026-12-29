@@ -227,7 +227,9 @@ public:
         // the interior point's work: its factorisations' flops (symbolic, deterministic)
         {
             // (blocked dense kernels: ~4 flops per unit; dano3_5 counted 2.3e9 units/s at 1)
-            const long long w = S_.stats().work + (long long)(fedlp::kIpmWorkPerFlop * (double)S_.last_ipm().iterations * S_.last_ipm().flops);
+            const fedlp::IpmResult& r = S_.last_ipm();
+            const long long w = S_.stats().work + (long long)(S_.options().ipm_tall_direct ? r.analyse_work + (double)r.iterations * r.iter_work
+                                                                                          : fedlp::kIpmWorkPerFlop * (double)r.iterations * r.flops);
             work_ += w, add_work(w);
         }
         barrier_status_ = S_.crossover_skipped_ ? 5 : S_.last_ipm().status, barrier_iterations_ = S_.last_ipm().iterations;
@@ -235,6 +237,17 @@ public:
         status_ = (int)st;
         return status_;
     }
+    // the barrier's estimated work: an iteration's and the analysis's, 0
+    // where it does not fit max_work. The analysis is charged here
+    std::pair<double, double> barrier_estimate(Clock::time_point deadline, double max_work) {
+        const double left = std::chrono::duration<double>(deadline - Clock::now()).count();
+        const fedlp::IpmResult r = S_.barrier_estimate(std::max(0.01, left), max_work);
+        const long long w = (long long)r.analyse_work;
+        work_ += w, add_work(w);
+        barrier_status_ = r.status;
+        return {r.status == fedlp::IpmResult::kDeferred ? r.iter_work : 0.0, r.analyse_work};
+    }
+    bool barrier_tall() const { return S_.last_ipm().tall; }
     int barrier_status() const { return barrier_status_; }
     int barrier_iterations() const { return barrier_iterations_; }
     double barrier_seconds() const { return barrier_seconds_; }

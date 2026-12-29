@@ -359,9 +359,16 @@ which alone certifies the answer. `ipm_info()` reports what was used.
   than the columns' `K = D_x^-1 + A_x' S^-1 A_x`; CG where both direct
   factors are over the time-scaled operation cap. In the tall form the
   inequality logicals give S. An equality row has none: it gets a small
-  delta, corrected by multiplier steps. Delta starts at 1e-8 and rises
-  x100, with a new factorisation, when the refinement diverges (nearly
-  dependent equalities, ns1760995).
+  delta, corrected by multiplier steps, then by GMRES where those stall
+  above the target (nearly dependent equalities). Delta starts at 1e-8,
+  rises x100 when the refinement diverges (ns1760995) and falls again
+  after 5 calm factorisations. A tall run that still does not converge is
+  repeated on the rows' form if its direct factor is within the caps.
+- **The choice** compares an iteration's cost: factor flops over the
+  threads there really are (the process's pool keeps its first size),
+  assembly and solves at 18 flops an entry. Ordering and symbolic
+  analysis stop once the running flops or entries pass the caps, or at 25 %
+  (columns) or 40 % (rows) of the time limit.
 - **The push's zero test** is relative to the costs, not to the largest
   reduced cost, which dependent rows can blow up (qap10: 1e7 against costs
   of 100). On the old scale s250r10's installed basis had 1e5 dual
@@ -370,9 +377,11 @@ which alone certifies the answer. `ipm_info()` reports what was used.
   (`barrier_fallback`); before the CG form it gets a first try of
   `barrier_probe` of the limit. Neither applies when the caller bounds the
   barrier alone, as the MIP's root does.
-- **Deadlines.** The crossover's basis factorisations stop at the time
-  limit (`BasisFactor::set_deadline`): one of irish-electricity's ran 17 s
-  past it.
+- **Deadlines.** The crossover's basis factorisations, the first and the
+  installing one included, stop at the time limit
+  (`BasisFactor::set_deadline`): one of irish-electricity's ran 17 s past
+  it. CG's basis preconditioner gets a quarter of the time left for its
+  factorisation, else the diagonal one stays.
 
 1e-7 tolerances, before -> after. "-" is unsolved at the limit (before,
 the barrier alone had 80 % of it and the rest went unused):
