@@ -61,6 +61,27 @@ struct IpmOptions {
     // repaired by logicals). Not under a work budget (the MIP's runs need
     // deterministic costs): those keep refusing. 2: always (tests)
     int iterative = 1;
+    // tall LPs (more rows than structural columns): the inequality rows'
+    // logicals make A D A' = S + A_x D_x A_x' with S diagonal, so its inverse
+    // comes from K = D_x^-1 + A_x' S^-1 A_x, columns x columns (Woodbury).
+    // An equality row has no logical: it gets a small S and CG on the true
+    // matrix, preconditioned with this inverse, corrects it (a few steps).
+    // supportcase10 (166 k rows, 15 k columns): 2.7e14 flops a factorisation
+    // by rows. 0 off, 1 where K is the cheaper factor, 2 always (tests).
+    // Needs iterative (so never under a work budget)
+    int tall = 1;
+    // an equality row's S, relative to its diagonal of A D A' (at most 1:
+    // with free or interior columns that reaches 1e12, and an S of 1e4 left
+    // the multiplier steps crawling at 0.93 a pass)
+    double tall_delta = 1e-8;
+    // K's flops per factorisation: 15 of them within 0.9 of the time limit
+    // at chol_rate, and never above tall_flops_max (the alternative is CG)
+    // The rows' factor gets the same cap when that is above 10 max_flops
+    double chol_rate = 2.5e10;     // multiply-adds a second and thread
+    double tall_flops_max = 2e12;
+    bool defer_cg = false;         // return kDeferred rather than start on the CG solver
+    int threads = 1;               // for the supernodal factors' dense updates
+    double tall_nnz = 4e8;         // entries of its factor
     bool allow_crossover = false;  // caller finishes from a basis with the simplex
     double cg_tol = 1e-6;   // CG's relative residual (the direction's refinement passes go further)
     // Gondzio's (1996) multiple centrality correctors per iteration (0: none)
@@ -90,7 +111,7 @@ struct IpmOptions {
 inline constexpr double kIpmWorkPerFlop = 0.25;   // blocked dense kernels: ~4 flops per work unit
 
 struct IpmResult {
-    enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4, kCrossoverReady = 5 };
+    enum Status { kOptimal = 0, kIterationLimit = 1, kRefused = 2, kNumerical = 3, kTimeLimit = 4, kCrossoverReady = 5, kDeferred = 6 };
     int status = kRefused;
     int iterations = 0;
     double primal_obj = 0.0, dual_obj = 0.0, pinf = 0.0, dinf = 0.0;
@@ -109,6 +130,8 @@ struct IpmResult {
     long long basis_factors = 0, basis_trials = 0, basis_swaps = 0;
     long long cg_iterations = 0;
     bool rel_tiny_on = false;   // the dependent-pivot test was switched on (collapsed steps)
+    double factor_seconds = 0.0, solve_seconds = 0.0;   // factorisations, Newton solves (refinement included)
+    bool tall = false;          // the columns x columns system (IpmOptions::tall)
     bool iterative = false;     // the normal equations went to preconditioned CG
     std::vector<double> x, y, z;   // per model column / row; z = c - A'y
 };
@@ -274,7 +297,60 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         const double nz = M.col_nnz(act[k]);
         if (!dcol[k]) pattern_work += nz * nz;
     }
-    if (pattern_work > 5e8) {
+    // ---- the tall form: K's pattern (the rows' cliques), ordering, cost
+    std::vector<int> ts, tid;                       // structural active columns; act index -> K's index
+    std::vector<int> trs, tcol, tpos;               // A_x by rows: K's columns, and their positions
+    std::vector<double> tval;
+    SupernodalCholesky tsn;
+    bool tall = false;
+    double row_work = 0.0;
+    const double time_flops = std::min(o.tall_flops_max, 0.06 * o.time_limit * o.chol_rate * std::max(1, o.threads));
+    bool rows_hopeless = false;   // refused by columns, and the rows' pattern far heavier
+    if (itr_ok && o.tall && o.iterative != 2) {
+        tid.assign(n, -1);
+        for (int k = 0; k < n; ++k)
+            if (act[k] >= m) tid[k] = (int)ts.size(), ts.push_back(k);
+        const int nt = (int)ts.size();
+        trs.assign(m + 1, 0);
+        for (int k : ts)
+            for (int t = 0; t < M.col_nnz(act[k]); ++t) ++trs[M.col_idx(act[k])[t] + 1];
+        for (int i = 0; i < m; ++i) row_work += (double)trs[i + 1] * trs[i + 1];
+        if (nt > 0 && (o.tall == 2 || ((double)nt < 0.9 * m && row_work < 2e9))) {
+            for (int i = 0; i < m; ++i) trs[i + 1] += trs[i];
+            tcol.resize(trs[m]), tval.resize(trs[m]);
+            std::vector<int> fill(trs.begin(), trs.end() - 1);
+            for (int q = 0; q < nt; ++q) {
+                const int j = act[ts[q]];
+                const int* ix = M.col_idx(j);
+                const double* v = M.col_val(j);
+                for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) tcol[fill[ix[t]]] = q, tval[fill[ix[t]]++] = v[t];
+            }
+            std::vector<std::vector<int>> tadj(nt);
+            std::vector<int> mk(nt, -1);
+            for (int q = 0; q < nt; ++q) {
+                const int j = act[ts[q]];
+                mk[q] = q;
+                for (int t = 0, nz = M.col_nnz(j); t < nz; ++t) {
+                    const int i = M.col_idx(j)[t];
+                    for (int e = trs[i]; e < trs[i + 1]; ++e)
+                        if (mk[tcol[e]] != q) mk[tcol[e]] = q, tadj[q].push_back(tcol[e]);
+                }
+                if ((q & 255) == 0 && secs() > 0.25 * o.time_limit) break;
+            }
+            if (secs() <= 0.25 * o.time_limit) {
+                tsn.analyse(nt, tadj, amd_order(nt, tadj));
+                tall = tsn.flops() <= time_flops && tsn.nnz() <= o.tall_nnz;
+                if (std::getenv("FEDLP_IPM_LOG"))
+                    std::fprintf(stderr, "ipm analysis: tall %d columns, flops %.3e nnz %.3e (%.2fs)\n", nt, tsn.flops(), tsn.nnz(), secs());
+            }
+        }
+    }
+    rows_hopeless = !tall && !trs.empty() && !tcol.empty() && pattern_work > 4.0 * row_work;
+    if (rows_hopeless) itr = true;
+    // clearly tall: the rows' system is not even analysed (supportcase10: 26 s)
+    const bool tall_sure = tall && (o.tall == 2 || pattern_work > 4.0 * row_work || 2 * ts.size() < (size_t)m);
+    if (tall_sure) itr = true;
+    if (!itr && pattern_work > 5e8) {
         if (!itr_ok) {
             res.seconds = secs();
             return res;
@@ -395,9 +471,10 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     res.profile = cprofile, res.flops = cflops, res.dense_rows = ndense, res.supernodal = use_sn;
     res.analyse_seconds = secs();
     const double iter_work = kIpmWorkPerFlop * std::max(1.0, cflops);
+    const bool big = itr_ok && use_sn && time_flops > 10.0 * o.max_flops;
     // the supernodal factor's packed kernel runs ~10x the profile factor's
     // flop rate: its cap is 10 max_flops (qap15: 1.3e10 a factorisation)
-    if (!itr && (cprofile > o.max_profile || cflops > (use_sn ? 10.0 : 1.0) * o.max_flops ||
+    if (!itr && (cprofile > (big ? o.tall_nnz : o.max_profile) || cflops > (big ? time_flops : (use_sn ? 10.0 : 1.0) * o.max_flops) ||
                  (o.max_work > 0.0 && iter_work * o.min_budget_iter > o.max_work))) {
         if (!itr_ok) {
             res.status = IpmResult::kRefused;
@@ -406,7 +483,34 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         itr = true;
     }
-    res.iterative = itr;
+    // both analysed: K must be clearly cheaper than a direct factor by rows
+    // (its solves go through CG)
+    if (tall && !itr && tsn.flops() < 0.3 * cflops) itr = true;
+    tall = tall && itr;
+    res.iterative = itr && !tall, res.tall = tall;
+    if (res.iterative && o.defer_cg) {
+        res.status = IpmResult::kDeferred;
+        res.seconds = secs();
+        return res;
+    }
+    if (tall) {
+        res.flops = tsn.flops(), res.profile = tsn.nnz();
+        tsn.allocate(), tsn.set_threads(o.threads);
+        tpos.resize(tcol.size());
+        {   // each row by descending position
+            std::vector<std::pair<int, std::pair<int, double>>> e;
+            for (int i = 0; i < m; ++i) {
+                e.clear();
+                for (int t = trs[i]; t < trs[i + 1]; ++t) e.push_back({-tsn.pos(tcol[t]), {tcol[t], tval[t]}});
+                std::sort(e.begin(), e.end());
+                for (int t = trs[i]; t < trs[i + 1]; ++t) {
+                    const auto& a = e[t - trs[i]];
+                    tpos[t] = -a.first, tcol[t] = a.second.first, tval[t] = a.second.second;
+                }
+            }
+        }
+        tsn.set_columns(m, trs, tpos, tval, true);
+    }
     if (itr) {
         std::fill(dcol.begin(), dcol.end(), 0);
         ndcol = res.dense_cols = 0;
@@ -414,7 +518,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
     }
     const int max_iter = o.max_work > 0.0 ? std::min<int>(o.max_iter, (int)(o.max_work / iter_work)) : o.max_iter;
     if (!itr) {
-        if (use_sn) sn.allocate();
+        if (use_sn) sn.allocate(), sn.set_threads(o.threads);
         else ch.allocate();
     }
     auto POS = [&](int r) { return itr ? r : use_sn ? sn.pos(r) : ch.pos(r); };
@@ -474,7 +578,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         for (int p = 0; p < m; ++p) maxdiag = std::max(maxdiag, ch.at(p, p));
         for (int p = 0; p < m; ++p) ch.at(p, p) += reg * (1.0 + maxdiag);
     };
-    if (use_sn && !itr) sn.set_columns(n, cstart, cpos, cval);
+    if (use_sn && !itr) sn.set_columns(n, cstart, cpos, cval, true);
     // A D A' + reg (1 + max diag) I factorised; pivots under tiny (1 +
     // max diag) replaced (their count returned)
     std::vector<double> dsp, edia;   // dinv without the dense columns; their diagonal by row
@@ -517,7 +621,42 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             for (int t = lo; t < hi; ++t) out[cpos[t]] += cval[t] * a;
         }
     };
+    std::vector<double> t_s, t_dg, t_w;   // S^-1 by row, D_x^-1 by K's column
+    // the equality rows' S is at most tall_delta * tall_cap. Raised (x100,
+    // for good) when the refinement diverges: nearly dependent equalities
+    // make K too ill-conditioned at 1e-8 (ns1760995: x150 a pass)
+    double tall_cap = 1.0;
+    auto tall_factor = [&]() {
+        const std::vector<double>& dv = *kd;
+        t_s.assign(m, 0.0);
+        for (int k = 0; k < n; ++k)
+            if (act[k] < m) t_s[act[k]] = dv[k];   // (a logical's entry is +-1)
+        // (only equality rows take the delta: a floor under an active
+        // inequality's S would leave its dual residual behind every step)
+        for (int i = 0; i < m; ++i) t_s[i] = 1.0 / (t_s[i] > 0.0 ? t_s[i] : o.tall_delta * std::min(kp_diag[i], tall_cap));
+        t_dg.resize(ts.size());
+        for (size_t q = 0; q < ts.size(); ++q) t_dg[q] = 1.0 / dv[ts[q]];
+        return tsn.factor(t_s, 0.0, 1e-300, &t_dg, 1e-15);
+    };
+    auto tall_solve = [&](std::vector<double>& r) {
+        t_w.assign(ts.size(), 0.0);
+        for (int i = 0; i < m; ++i) {
+            const double v = t_s[i] * r[i];
+            if (v == 0.0) continue;
+            for (int e = trs[i]; e < trs[i + 1]; ++e) t_w[tcol[e]] += tval[e] * v;
+        }
+        tsn.solve(t_w);
+        for (int i = 0; i < m; ++i) {
+            double v = r[i];
+            for (int e = trs[i]; e < trs[i + 1]; ++e) v -= tval[e] * t_w[tcol[e]];
+            r[i] = t_s[i] * v;
+        }
+    };
     auto kkt_prec = [&](std::vector<double>& r) {
+        if (tall) {
+            tall_solve(r);
+            return;
+        }
         if (kp_mode == 0) {
             for (int i = 0; i < m; ++i) r[i] /= kp_diag[i];
             return;
@@ -740,6 +879,12 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             const int t = cstart[k];
             if (cstart[k + 1] == t + 1) kreg[cpos[t]] += dinv[k] * cval[t] * cval[t];
         }
+        if (tall) {
+            const int bad = tall_factor();
+            if (std::getenv("FEDLP_IPM_LOG")) std::fprintf(stderr, "    tall: last iteration's most CG steps %d, CG total %lld, bad %d, %.1fs\n", k_cg_max, (long long)res.cg_iterations, bad, secs());
+            k_cg_max = 0;
+            return bad;
+        }
         // the basis preconditioner once the diagonal one needed many steps
         if (kp_mode == 0 && k_cg_max > (m >= 100000 ? 150 : 50)) kp_mode = 1;
         if (kp_mode == 1) {
@@ -766,7 +911,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         // Do not oversolve early Newton systems. Refinement below checks
         // the true, unregularized residual against the same target.
         const double tol = std::max(o.cg_tol * rn0, std::min(1e-3 * rn0, 0.5 * target));
-        const int maxit = kp_mode == 0 ? 500 : 2000;
+        const int maxit = tall ? 60 : kp_mode == 0 ? 500 : 2000;
         int it = 0;
         for (; it < maxit; ++it) {
             // past the limit the outer loop stops at its next check (one CG
@@ -1011,6 +1156,93 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         }
         return nbnd ? s / nbnd : 0.0;
     };
+    // The Newton system on K itself, not through A D A' (whose right-hand
+    // side cancels against its active rows' huge S^-1: CG steps grew to 50 a
+    // solve near the end). With s = S^-1, v the logical's entry, g its g:
+    //   dy = s (rb - A_x dx) + g_s / v,   dx_s = (rb - A_x dx) / v  (rb met exactly)
+    //   K dx = -g_x + A_x' (s rb + g_s / v)
+    // An equality row's s = 1 / delta and its multiplier starts at 0: the
+    // method of multipliers, y += (rb - A dx) / delta, a few passes, along
+    // with the refinement of the dual residual.
+    std::vector<int> logical_of;   // the row's active logical (act index), -1 none
+    std::vector<double> th, tdx, tadx, trk, tdx0, tadx0, tdy0;
+    if (tall) {
+        logical_of.assign(m, -1);
+        for (int k = 0; k < n; ++k)
+            if (act[k] < m) logical_of[act[k]] = k;
+    }
+    auto tall_direction = [&](std::vector<double>& DX, std::vector<double>& DY, bool feas) {
+        const double t_solve = secs();
+        const int nt = (int)ts.size();
+        th.resize(m), trk.resize(nt), tdx.assign(nt, 0.0), tadx.assign(m, 0.0);
+        double rbn = 0.0, rcn = 0.0, gn = 0.0;
+        if (feas) {
+            for (double v : rb) rbn = std::max(rbn, std::fabs(v));
+            for (double v : rc) rcn = std::max(rcn, std::fabs(v));
+        }
+        for (int q = 0; q < nt; ++q) gn = std::max(gn, std::fabs(g[ts[q]]));
+        const double tp = std::max(1e-3 * rbn, 0.01 * o.tol * (1.0 + bnorm));
+        const double td = std::max({1e-3 * rcn, 0.01 * o.tol * (1.0 + cnorm), 1e-13 * gn});
+        for (int i = 0; i < m; ++i) {
+            const int k = logical_of[i];
+            th[i] = k < 0 ? 0.0 : g[k] / cval[cstart[k]];
+        }
+        auto RB = [&](int i) { return feas ? rb[i] : 0.0; };
+        double prev = INFINITY;
+        bool diverged = false;
+        for (int pass = 0; pass < 20; ++pass) {
+            double ep = 0.0, ed = 0.0;
+            if (pass)
+                for (int i = 0; i < m; ++i) {
+                    double a = 0.0;
+                    for (int e = trs[i]; e < trs[i + 1]; ++e) a += tval[e] * tdx[tcol[e]];
+                    tadx[i] = a;
+                }
+            for (int q = 0; q < nt; ++q) trk[q] = -g[ts[q]] - t_dg[q] * tdx[q];
+            for (int i = 0; i < m; ++i) {
+                const double res0 = RB(i) - tadx[i];
+                DY[i] = th[i] + t_s[i] * res0;
+                if (pass && logical_of[i] < 0) ep = std::max(ep, std::fabs(res0));
+                const double y0 = DY[i];
+                if (y0 != 0.0)
+                    for (int e = trs[i]; e < trs[i + 1]; ++e) trk[tcol[e]] += tval[e] * y0;
+            }
+            if (pass) {
+                for (double v : trk) ed = std::max(ed, std::fabs(v));
+                const double sc = std::max(ep / tp, ed / td);
+                ++res.cg_iterations;
+                if (sc > 1.0 && !(sc < prev)) {   // worse: back to the last pass's
+                    // (not a residual wandering at rounding level)
+                    diverged = !(sc < 2.0 * prev) && !(sc < 1e3);
+                    tdx.swap(tdx0), tadx.swap(tadx0), DY.swap(tdy0);
+                    break;
+                }
+                if (sc <= 1.0 || !(sc < 0.9 * prev) || secs() >= o.time_limit) break;
+                prev = sc;
+                tdx0 = tdx, tadx0 = tadx, tdy0 = DY;
+                // the equality rows' multiplier step
+                for (int i = 0; i < m; ++i) {
+                    if (logical_of[i] >= 0) continue;
+                    th[i] = DY[i];
+                    const double y0 = t_s[i] * (RB(i) - tadx[i]);
+                    for (int e = trs[i]; e < trs[i + 1]; ++e) trk[tcol[e]] += tval[e] * y0;
+                }
+            }
+            tsn.solve(trk);
+            for (int q = 0; q < nt; ++q) tdx[q] += trk[q];
+        }
+        if (diverged && tall_cap < 1e8 && secs() < o.time_limit) {
+            tall_cap *= 100.0;
+            tall_factor();
+            res.solve_seconds += secs() - t_solve;
+            return false;
+        }
+        for (int q = 0; q < nt; ++q) DX[ts[q]] = tdx[q];
+        for (int i = 0; i < m; ++i)
+            if (const int k = logical_of[i]; k >= 0) DX[k] = (RB(i) - tadx[i]) / cval[cstart[k]];
+        res.solve_seconds += secs() - t_solve;
+        return true;
+    };
     // the Newton direction for complementarity targets (rl, ru per column)
     // feas: the infeasibilities rb, rc in the right-hand side (false: a
     // pure complementarity correction)
@@ -1021,6 +1253,14 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             if (hl[k]) gk -= (rl[k] + (feas ? zl[k] * rlb[k] : 0.0)) / xl[k];
             if (hu[k]) gk += (ru[k] - (feas ? zu[k] * rub[k] : 0.0)) / xu[k];
             g[k] = gk;
+        }
+        if (tall) {
+            while (!tall_direction(DX, DY, feas)) {}
+            for (int k = 0; k < n; ++k) {
+                DZL[k] = hl[k] ? (rl[k] - zl[k] * (DX[k] - (feas ? rlb[k] : 0.0))) / xl[k] : 0.0;
+                DZU[k] = hu[k] ? (ru[k] + zu[k] * (DX[k] - (feas ? rub[k] : 0.0))) / xu[k] : 0.0;
+            }
+            return;
         }
         // A D^-1 A' dy = rb + A D^-1 g
         std::vector<double> t(n);
@@ -1041,6 +1281,8 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
                 for (double v : rb) rbn = std::max(rbn, std::fabs(v));
             else
                 for (double v : rhs) rbn = std::max(rbn, 1e-5 * std::fabs(v));
+            const double t_solve = secs();
+            struct Lap { double& a; const double t; const decltype(secs)& s; ~Lap() { a += s() - t; } } lap{res.solve_seconds, t_solve, secs};
             const double target = 1e-3 * rbn + 1e-13 * (1.0 + bnorm);
             SOLVE(DY, target);
             for (int pass = 0; pass < 6; ++pass) {
@@ -1127,7 +1369,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         // In late iterative solves a single extra Newton step can cost
         // thousands of CG iterations. Hand off at the existing crossover
         // tolerances. Only a subsequent simplex solve can certify optimality.
-        if (itr && o.allow_crossover && res.ready_for_crossover()) {
+        if (itr && !tall && o.allow_crossover && res.ready_for_crossover()) {
             res.status = IpmResult::kCrossoverReady;
             break;
         }
@@ -1146,9 +1388,13 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
             double dk = 0.0;
             if (hl[k]) dk += zl[k] / xl[k];
             if (hu[k]) dk += zu[k] / xu[k];
-            dinv[k] = 1.0 / (dk + 1e-12);
+            // (tall: a free column's pivot of 1e-12 would be lost in K's
+            // rounding; a proximal 1e-6 instead)
+            dinv[k] = 1.0 / (dk + (tall && !hl[k] && !hu[k] ? 1e-6 : 1e-12));
         }
+        const double t_fac = secs();
         const int nbad = factorize(dinv, o.reg, 1e-30);
+        res.factor_seconds += secs() - t_fac;
         if (kkt_expired()) break;
         // predictor
         for (int k = 0; k < n; ++k) {
@@ -1181,7 +1427,7 @@ inline IpmResult ipm_solve(const Model& M, const IpmOptions& o = {}) {
         // lengths grow by at least a tenth of the trial increase
         // Additional centering solves are cheap with a direct factor.
         // With long CG runs spend those solves on the next predictor.
-        const int correctors = itr && k_cg_max > 50 ? 0 : o.correctors;
+        const int correctors = itr && !tall && k_cg_max > 50 ? 0 : o.correctors;
         for (int kc = 0; kc < correctors && (ap < 1.0 || ad < 1.0); ++kc) {
             const double da = 0.2;
             const double at = std::min(1.0, ap + da), adt = std::min(1.0, ad + da);

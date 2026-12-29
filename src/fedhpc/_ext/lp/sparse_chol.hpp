@@ -23,6 +23,9 @@
 #include <cstdint>
 #include <numeric>
 #include <vector>
+
+#include "parallel.hpp"
+
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #define FEDLP_CHOL_X86 1
@@ -71,7 +74,8 @@ __attribute__((target("avx2,fma"))) inline void kernel_avx2(const double* At, co
 }
 #endif
 }  // namespace chol_detail
-inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, double* C, size_t ldc, std::vector<double>& pack) {
+inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, double* C, size_t ldc, std::vector<double>& pack,
+                      int threads = 1) {
     using namespace chol_detail;
     if (nk <= 0 || nb <= 0) return;
 #ifdef FEDLP_CHOL_X86
@@ -80,12 +84,15 @@ inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, doubl
     const bool fast = false;
 #endif
     const int nt = (nr + 7) / 8;
-    double acc[4][8];
+    // threaded over the row chunks (disjoint parts of C: the same result on
+    // any number of threads) once the update is worth a dispatch
+    const int nc = (nt + MT - 1) / MT;
+    const bool par = threads > 1 && nc > 1 && (double)nk * nr * nb > 2e7;
     for (int k0 = 0; k0 < nk; k0 += KC) {
         const int kc = std::min(KC, nk - k0);
         pack.resize((size_t)nt * kc * 8);
         // pack: tile t holds rows 8t..8t+7, k-major (zeros past nr)
-        for (int t = 0; t < nt; ++t) {
+        auto pack_tile = [&](int t) {
             double* P = &pack[(size_t)t * kc * 8];
             const int a0 = 8 * t, na = std::min(8, nr - a0);
             for (int k = 0; k < kc; ++k) {
@@ -95,8 +102,9 @@ inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, doubl
                 for (; i < na; ++i) Pk[i] = Ak[i];
                 for (; i < 8; ++i) Pk[i] = 0.0;
             }
-        }
-        for (int tc = 0; tc < nt; tc += MT) {
+        };
+        auto chunk = [&](int tc) {
+            double acc[4][8];
             const int tend = std::min(nt, tc + MT);
             const int bend = std::min(nb, 8 * tend);
             for (int b = 0; b < bend; b += 4) {
@@ -115,6 +123,16 @@ inline void chol_syrk(const double* A, size_t lda, int nk, int nr, int nb, doubl
                     }
                 }
             }
+        };
+        if (par) {
+            ThreadPool& tp = ThreadPool::global(threads - 1);
+            tp.run(nc, [&](int c) {
+                for (int t = c * MT, e = std::min(nt, t + MT); t < e; ++t) pack_tile(t);
+            });
+            tp.run(nc, [&](int c) { chunk((nc - 1 - c) * MT); });   // the longest rows first
+        } else {
+            for (int t = 0; t < nt; ++t) pack_tile(t);
+            for (int tc = 0; tc < nt; tc += MT) chunk(tc);
         }
     }
 }
@@ -486,12 +504,16 @@ public:
     int row_at(int p) const { return perm_[p]; }
     int supernodes() const { return ns_; }
     void allocate() { L_.assign(loff_[ns_], 0.0); }
+    void set_threads(int t) { threads_ = std::max(1, t); }
 
     // L L' = A D A' + reg_diag I, A's columns given by positions (cpos,
     // cval over cstart; any order) and d per column (0: skipped). Rows of A
     // by position: rstartA / rcol (columns k touching position q) built by
     // set_columns. Returns the number of tiny pivots replaced.
-    void set_columns(int n, const std::vector<int>& cstart, const std::vector<int>& cpos, const std::vector<double>& cval) {
+    // sorted: every column's positions descend (the assembly stops at the diagonal)
+    void set_columns(int n, const std::vector<int>& cstart, const std::vector<int>& cpos, const std::vector<double>& cval,
+                     bool sorted = false) {
+        sorted_ = sorted;
         n_ = n;
         cstart_ = &cstart, cpos_ = &cpos, cval_ = &cval;
         std::vector<int> c(m_ + 1, 0);
@@ -554,7 +576,10 @@ public:
                     const double v = dk * cval[artk_[t]];
                     for (int u = cstart[k]; u < cstart[k + 1]; ++u) {
                         const int p = cpos[u];
-                        if (p < q) continue;
+                        if (p < q) {
+                            if (sorted_) break;
+                            continue;
+                        }
                         Fc[loc[p]] += v * cval[u];
                     }
                 }
@@ -581,10 +606,15 @@ public:
             // dense partial Cholesky of the front's first nc columns, left
             // looking in blocks of 32: the block takes the columns before it
             // through the kernel, then factors itself with rank-1 steps
-            for (int j0 = 0; j0 < nc; j0 += 32) {
-                const int w = std::min(32, nc - j0);
-                if (j0 > 0) {
-                    chol_syrk(&F[j0], r, j0, r - j0, w, &F[(size_t)j0 * r + j0], r, pack_);
+            // within blocks of 256, each then applied to the columns right of
+            // it at once: left looking all the way packed the whole panel
+            // again for every 32 columns (4 Gflop/s on a 12 k front)
+            for (int J0 = 0; J0 < nc; J0 += 256) {
+            const int J1 = std::min(nc, J0 + 256);
+            for (int j0 = J0; j0 < J1; j0 += 32) {
+                const int w = std::min(32, J1 - j0);
+                if (j0 > J0 && nc <= 256) {
+                    chol_syrk(&F[(size_t)J0 * r + j0], r, j0 - J0, r - j0, w, &F[(size_t)j0 * r + j0], r, pack_, threads_);
                     for (int j = 1; j < w; ++j)   // the kernel wrote above the diagonal
                         for (int a = j0 + (j & ~7); a < j0 + j; ++a) F[(size_t)(j0 + j) * r + a] = 0.0;
                 }
@@ -608,6 +638,12 @@ public:
                         for (int a = j; a < r; ++a) Fj[a] -= lj * Fk[a];
                     }
                 }
+                // a wide front: the 32 columns applied to the rest of their
+                // block at once, each packed once
+                if (const int j1 = j0 + w; nc > 256 && j1 < J1)
+                    chol_syrk(&F[(size_t)j0 * r + j1], r, w, r - j1, J1 - j1, &F[(size_t)j1 * r + j1], r, pack_, threads_);
+            }
+            if (J1 < nc) chol_syrk(&F[(size_t)J0 * r + J1], r, J1 - J0, r - J1, nc - J1, &F[(size_t)J1 * r + J1], r, pack_, threads_);
             }
             // the update matrix: F22 - L21 L21' (columns nc..r-1), column
             // blocked over the supernode's columns
@@ -628,7 +664,7 @@ public:
                 }
                 // (above the diagonal of columns b+1..b+3 the kernel writes
                 // what the extend-add never reads)
-                chol_syrk(&F[nc], r, nc, ru, ru, U, ru, pack_);
+                chol_syrk(&F[nc], r, nc, ru, ru, U, ru, pack_, threads_);
                 us.push_back({s, off});
             }
         }
@@ -669,6 +705,8 @@ public:
 
 private:
     int m_ = 0, n_ = 0, ns_ = 0;
+    int threads_ = 1;
+    bool sorted_ = false;
     long long max_front_ = 0;
     std::vector<int> perm_, pos_, sf_, sparent_, rstart_, rows_;
     std::vector<long long> loff_;

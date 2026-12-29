@@ -182,6 +182,15 @@ struct Options {
     bool raise_pivot_threshold = false;
     int ipm_start = 1;        // IpmOptions::start (1 Mehrotra's)
     int ipm_iterative = 1;    // IpmOptions::iterative (CG when the direct factor is refused)
+    int ipm_tall = 1;         // IpmOptions::tall (columns x columns normal equations on tall LPs)
+    // Solver::barrier: when the interior point fails, the simplex solves the
+    // LP in the time left (unless the caller bounded the barrier alone, as
+    // the MIP's root does). neos-5251015: the simplex takes 0.8 s, the
+    // barrier ran out its 240 s and the 60 s left went unused
+    bool barrier_fallback = true;
+    // ... and where only the slow iterative (CG) barrier is left, the simplex
+    // tries first for this share of the time limit (0: off)
+    double barrier_probe = 0.1;
     int ipm_slacks = 0;       // IpmOptions::slacks (1: bound slacks their own variables)
     int ipm_correctors = 2;   // IpmOptions::correctors (Gondzio's)
     int ipm_chol = 0;   // the barrier's normal-equations factor: IpmOptions::chol (0 auto, 1 profile, 2 supernodal)
@@ -308,6 +317,7 @@ struct Options {
     // Gurobi-only before, solved), root LP AF_N100_M2_R0_1 35.8 -> 12.0 s
     bool crossover_push = true;
     bool crossover_push_dual = false;
+    bool crossover_cost_scale = true;   // push tolerances relative to the costs, not the largest z (which nearly dependent rows blow up)
     // the dual's row choice from a candidate set kept by the rows each pivot
     // touches (HiGHS's hyper-sparse CHUZR) once at least hyper_chuzr_min
     // rows are violated; hyper_chuzr_set rows per full scan
@@ -1371,7 +1381,17 @@ public:
         double zmax = 0.0;
         for (int j = 0; j < n; ++j)
             if (st_[j] != DEAD) zmax = std::max(zmax, std::fabs(z0[j]));
-        const double ztol = ztol_rel * (1.0 + zmax);
+        double cmax = 0.0;
+        for (int j = m; j < n; ++j)
+            if (st_[j] != DEAD) cmax = std::max(cmax, std::fabs(M_.obj(j)));
+        // the scale is the costs', not the largest z: nearly dependent rows
+        // let y and z run away (qap10: costs to 100, zmax 1e7, so 1 + zmax
+        // took every reduced cost under 10 as 0, and the basis came out with
+        // d up to 75 wrong; s250r10: costs to 2e-3, zmax 4e3). zmax only
+        // through its rounding
+        const double zscale = !opt.crossover_cost_scale ? 1.0 + zmax
+                              : std::max(cmax >= 1.0 ? 1.0 + cmax : cmax > 0.0 ? cmax : 1.0, 1e-7 * zmax);
+        const double ztol = ztol_rel * zscale;
         std::vector<char> want(n, AT_LB);
         std::vector<int> live;
         for (int j = 0; j < n; ++j) {
@@ -1384,7 +1404,8 @@ public:
             const double xtol = 1e-6 * (1.0 + std::fabs(xj));
             if (xj - l <= xtol) xj = l;
             else if (u - xj <= xtol) xj = u;
-            x[j] = xj, z[j] = std::fabs(z0[j]) <= ztol ? 0.0 : z0[j];
+            z[j] = std::fabs(z0[j]) <= ztol ? 0.0 : z0[j];
+            x[j] = xj;
             const double dist = std::min(xj - l, u - xj);   // inf for a free column
             w[j] = (std::isfinite(dist) ? dist : 1e30) / (std::fabs(z[j]) + ztol);
             want[j] = (std::isfinite(u) && (!std::isfinite(l) || u - xj < xj - l)) ? AT_UB : AT_LB;
@@ -1397,6 +1418,13 @@ public:
         // Push pivots modify head_ in place before st_ and pos_ are installed.
         // A timeout or failed pivot must force a rebuild on the next solve.
         basis_valid_ = false;
+        struct FactorDeadline {
+            std::unique_ptr<BasisFactor>& f;   // (the install may replace the factor)
+            ~FactorDeadline() {
+                if (f) f->set_deadline(Clock::time_point::max());
+            }
+        } factor_deadline{fac_};
+        fac_->set_deadline(deadline);
         std::vector<int> pos(n, -1);
         for (int i = 0; i < m; ++i) pos[head_[i]] = i;
         // a row-wise copy for the dual push's tableau rows

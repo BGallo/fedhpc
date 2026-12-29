@@ -84,6 +84,13 @@ public:
     }
     double factor_cost() const override { return last_cost_; }
     double last_cost_ = 0.0;
+    void set_deadline(std::chrono::steady_clock::time_point t) override { deadline_ = t; }
+    std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
+    int stop_calls_ = 0;
+    bool expired() {   // (the clock on every 16th call)
+        return deadline_ != std::chrono::steady_clock::time_point::max() && (++stop_calls_ & 15) == 0 &&
+               std::chrono::steady_clock::now() > deadline_;
+    }
     size_t factor_fill() const {
         size_t n = lidx_.size();
         for (auto& c : ucol_) n += c.size();
@@ -165,6 +172,7 @@ public:
         if ((int)seen.size() != m) seen.assign(m, 0);
         std::vector<int> sing_pos;
         for (int c : order) {
+            if (expired()) return false;
             nz.clear();
             for (int e = tb_start_[c]; e < tb_start_[c + 1]; ++e) {
                 const int i = tb_idx_[e];
@@ -437,7 +445,8 @@ public:
     // 1e-11 left is dependent (sing_cols, as drop_col).
     double mk_dense_ = 0.3;   // active density that switches to dense (0: never)
     std::vector<double> dn_;
-    void dense_finish(std::vector<char>& col_done, std::vector<char>& row_done, int& done, std::vector<int>& sing_cols,
+    // false: out of time (set_deadline)
+    bool dense_finish(std::vector<char>& col_done, std::vector<char>& row_done, int& done, std::vector<int>& sing_cols,
                       std::vector<double>& umax) {
         auto& cr = mk_cr_;
         auto& cv = mk_cv_;
@@ -467,6 +476,7 @@ public:
         };
         std::vector<double> mul;
         for (int a = 0; a < kc; ++a) {
+            if (expired()) return false;
             const int c = cols[a];
             double* col = dn_.data() + (size_t)a * kr;
             int p = -1;
@@ -508,6 +518,7 @@ public:
         }
         // rows never pivoted stay not done (the caller's singular handling)
         (void)rows;
+        return true;
     }
 
     bool factor_markowitz(const Model& M, std::vector<int>& head) {
@@ -596,7 +607,9 @@ public:
         kcols.clear();
         for (int c = 0; c < m; ++c)
             if (!col_done[c]) kcols.push_back(c);
+        bool stopped = false;
         while (done + (int)sing_cols.size() < m) {
+            if (expired()) return false;
             int pc = -1, pr = -1;
             ucheck = true;
             {
@@ -606,7 +619,7 @@ public:
                 // 100 ms a factorisation and half of its tree search
                 const long long k = m - done - (long long)sing_cols.size();
                 if (mk_dense_ > 0 && k >= 32 && (double)act_nz >= mk_dense_ * (double)k * (double)k) {
-                    dense_finish(col_done, row_done, done, sing_cols, umax);
+                    stopped = !dense_finish(col_done, row_done, done, sing_cols, umax);
                     break;
                 }
             }
@@ -763,6 +776,7 @@ public:
             ord_.push_back(pc);
             ++done;
         }
+        if (stopped) return false;
         if (done < m) {
             std::vector<int> pcs = sing_cols, rows;
             for (int c = 0; c < m; ++c)

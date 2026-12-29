@@ -22,6 +22,7 @@
 // hundred rows.
 #pragma once
 
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -55,6 +56,10 @@ public:
     virtual void reset(int m) = 0;
     // false when B is numerically singular
     virtual bool factorize(const Model& M, std::vector<int>& head) = 0;
+    // from here on a factorisation still running at t gives up: false, with
+    // nothing in singular() (one of irish-electricity's crossover bases took
+    // 17 s). Off by default, so budgets stay deterministic
+    virtual void set_deadline(std::chrono::steady_clock::time_point) {}
     virtual void ftran(const Model& M, int j, double* out) = 0;   // out = B^-1 a_j
     virtual void ftran_inplace(double* x) = 0;
     // the same, with x's nonzeros known to lie within nz
@@ -113,6 +118,7 @@ public:
     CountingFactor(std::unique_ptr<BasisFactor> f, long long* work) : f_(std::move(f)), w_(work) {}
     void reset(int m) override { m_ = m, basis_nnz_ = m, f_->reset(m); }
     double factor_cost() const override { return f_->factor_cost(); }
+    void set_deadline(std::chrono::steady_clock::time_point t) override { f_->set_deadline(t); }
     bool raise_pivot_threshold() override { return f_->raise_pivot_threshold(); }
     void reset_pivot_threshold() override { f_->reset_pivot_threshold(); }
     double pivot_threshold() const override { return f_->pivot_threshold(); }

@@ -348,6 +348,56 @@ duals, reduced costs and weights carry over.
   times in a row without a pivot hands over to the primal
   (physiciansched3-3 ran 400 s past a 120 s limit).
 
+## Barrier on large cold LPs
+
+`barrier(time_limit)` runs Mehrotra's method with Gondzio correctors
+(`ipm.hpp`), the push crossover (`primal.hpp`) and a simplex clean-up,
+which alone certifies the answer. `ipm_info()` reports what was used.
+
+- **Normal equations, three forms.** By rows (`A D A'`, supernodal
+  Cholesky); by columns ("tall", `ipm_tall`), where `A D A'` is far larger
+  than the columns' `K = D_x^-1 + A_x' S^-1 A_x`; CG where both direct
+  factors are over the time-scaled operation cap. In the tall form the
+  inequality logicals give S. An equality row has none: it gets a small
+  delta, corrected by multiplier steps. Delta starts at 1e-8 and rises
+  x100, with a new factorisation, when the refinement diverges (nearly
+  dependent equalities, ns1760995).
+- **The push's zero test** is relative to the costs, not to the largest
+  reduced cost, which dependent rows can blow up (qap10: 1e7 against costs
+  of 100). On the old scale s250r10's installed basis had 1e5 dual
+  infeasibilities and took 9.4 k clean-up pivots; now 20 and 97.
+- **Fallback.** When the barrier fails, the simplex gets the time left
+  (`barrier_fallback`); before the CG form it gets a first try of
+  `barrier_probe` of the limit. Neither applies when the caller bounds the
+  barrier alone, as the MIP's root does.
+- **Deadlines.** The crossover's basis factorisations stop at the time
+  limit (`BasisFactor::set_deadline`): one of irish-electricity's ran 17 s
+  past it.
+
+1e-7 tolerances, before -> after. "-" is unsolved at the limit (before,
+the barrier alone had 80 % of it and the rest went unused):
+
+| Model | Threads, limit | Before | After |
+|---|---|---|---|
+| neos-1122047 | 1, 60 s | - | 1.5 s |
+| supportcase22 | 1, 60 s | - | 13.7 s |
+| s250r10 | 1, 60 s | 50.2 s | 22.1 s |
+| ns1760995 | 1, 60 s | - | 25.7 s |
+| neos-5052403-cygnet | 1, 60 s | - | 26.3 s |
+| supportcase10 | 4, 300 s | - | 46.1 s |
+| opm2-z10-s4 | 4, 300 s | - | 102 s (76 s crossover) |
+| ex10 | 4, 300 s | 71.4 s | **151 s** |
+| physiciansched3-3 | 4, 300 s | - | - |
+
+ex10 is a loss: CG happens to need few steps there, and the tall factor
+(5.7e11 operations) is taken because it fits the time cap. Nothing in the
+analysis tells the two apart yet.
+
+Still open, besides ex10 and physiciansched3-3 (stalls with pinf 1e3):
+opm2's dual push (127 k basics with a nonzero reduced cost), savsched1
+(primal push, 1e5 pivots), supportcase19 (clean-up after the push) and
+irish-electricity (short steps; gap 3e-3 at 99 iterations).
+
 ## Tried and rejected
 
 - **Row-indexed R etas in FTRAN.** Each row listed the Forrest-Tomlin row
@@ -500,10 +550,10 @@ solver):
      unneeded so far);
    - Farkas rays for infeasible masters (B&P uses artificials instead);
    - unboundedness rays;
-   - a fallback chain (HiGHS falls back from dual to primal to IPX).
-4. **Interior point and crossover** for the first solve of a large cold
-   master, which HiGHS has (IPX) and Clp has (barrier). It is irrelevant
-   to warm re-solves.
+   - a full fallback chain (HiGHS falls back from dual to primal to IPX;
+     here only the barrier falls back, to the simplex).
+4. **Large cold LPs.** `Solver.barrier` (interior point, then a push
+   crossover) covers these; see "Barrier on large cold LPs".
 
 Clp and SoPlex were not measured here. From their design, Clp has
 primal and dual codes with sifting ("sprint"), the Idiot crash, and

@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual) X(bool, hyper_chuzr) X(int, hyper_chuzr_min) X(int, hyper_chuzr_set) X(bool, dual_refactor_by_size) X(bool, dual_shift_after_slack) X(bool, dual_phase1) X(double, trouble_tol) X(bool, raise_pivot_threshold) X(int, ipm_chol) X(int, ipm_start) X(int, ipm_slacks) X(int, ipm_iterative) X(int, ipm_correctors) X(bool, lu_l_dfs) X(bool, dse_keep_stale)
+    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual) X(bool, hyper_chuzr) X(int, hyper_chuzr_min) X(int, hyper_chuzr_set) X(bool, dual_refactor_by_size) X(bool, dual_shift_after_slack) X(bool, dual_phase1) X(double, trouble_tol) X(bool, raise_pivot_threshold) X(int, ipm_chol) X(int, ipm_start) X(int, ipm_slacks) X(int, ipm_tall) X(bool, barrier_fallback) X(double, barrier_probe) X(bool, crossover_cost_scale) X(int, ipm_iterative) X(int, ipm_correctors) X(bool, lu_l_dfs) X(bool, dse_keep_stale)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -212,7 +212,7 @@ public:
         crossover_fixed_ = crossover_face_pivots_ = 0;
         crossover_seconds_ = crossover_face_seconds_ = 0.0;
         crossover_dual_infeasible_ = -1;
-        crossover_skipped_ = false;
+        crossover_skipped_ = false, fallback_ = false;
         IpmOptions io;
         io.time_limit = ipm_time_limit > 0 ? std::min(ipm_time_limit, time_limit) : 0.8 * time_limit;
         io.max_work = ipm_max_work;
@@ -220,9 +220,33 @@ public:
         io.start = opt_.ipm_start;
         io.slacks = opt_.ipm_slacks;
         io.iterative = opt_.ipm_iterative;
+        io.tall = opt_.ipm_tall;
+        io.threads = opt_.threads;
         io.allow_crossover = true;
         io.correctors = opt_.ipm_correctors;
+        const bool standalone = opt_.barrier_fallback && ipm_time_limit <= 0;
+        auto elapsed = [&] { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+        // the simplex for at most `share` seconds, from the basis there is
+        auto simplex = [&](double share) {
+            const Options keep = opt_;
+            opt_.max_iter = max_iter, opt_.time_limit = std::max(0.01, share), opt_.max_work = 0;
+            S_->opt = opt_;
+            S_->reset_stats();
+            fallback_ = true;
+            opt_ = keep;   // (the caller's limits; the simplex has its copy)
+            return S_->solve();
+        };
+        io.defer_cg = standalone && opt_.barrier_probe > 0 && opt_.ipm_iterative == 1;
         last_ipm_ = ipm_solve(*M_, io);
+        if (last_ipm_.status == IpmResult::kDeferred) {
+            if (elapsed() >= time_limit) return Status::IterationLimit;
+            const Status st = simplex(std::min(opt_.barrier_probe * time_limit, time_limit - elapsed()));
+            if (st == Status::Optimal || st == Status::Infeasible || st == Status::Unbounded || elapsed() >= time_limit) return st;
+            fallback_ = false;
+            io.defer_cg = false, io.iterative = 2;   // the analysis is known: straight to CG
+            io.time_limit = std::max(0.01, 0.8 * time_limit - elapsed());
+            last_ipm_ = ipm_solve(*M_, io);
+        }
         const IpmResult& r = last_ipm_;
         const double gap = std::fabs(r.primal_obj - r.dual_obj) / (1.0 + std::fabs(r.primal_obj));
         // a numerical stop (a non-finite step near the end) leaves the last
@@ -235,8 +259,13 @@ public:
                            r.ready_for_crossover() ||
                            (r.status == IpmResult::kIterationLimit && r.residuals_measured && r.cg_iterations > 0 &&
                             r.pinf < 1e-5 && r.dinf < 1e-6 && gap < 1e-5) ||
-                           (r.status == IpmResult::kNumerical && r.pinf < 1e-3 && r.dinf < 1e-3 && gap < 1e-3);
-        if (!close || std::chrono::duration<double>(Clock::now() - t0).count() >= time_limit) return Status::IterationLimit;
+                           (r.status == IpmResult::kNumerical && r.pinf < 1e-3 && r.dinf < 1e-3 && gap < 1e-3) ||
+                           // standalone, the alternative is the simplex from
+                           // scratch: a roughly converged point beats that
+                           (standalone && r.residuals_measured && r.pinf < 1e-3 && r.dinf < 1e-3 && gap < 1e-5);
+        const double spent = elapsed();
+        if (!close && standalone && spent < time_limit) return simplex(time_limit - spent);
+        if (!close || spent >= time_limit) return Status::IterationLimit;
         const int m = M_->rows(), n = M_->cols();
         // Include unsuccessful pushes, basis construction and cleanup on
         // every exit, including a skipped face or a deadline during a push.
@@ -567,6 +596,7 @@ public:
     long long crossover_fixed_ = 0, crossover_face_pivots_ = 0, crossover_dual_infeasible_ = -1;
     PrimalSimplex::PushStats push_stats_;
     bool crossover_skipped_ = false;
+    bool fallback_ = false;   // the last barrier() failed and the simplex took over
     double crossover_face_seconds_ = 0.0;
     void reset_stats() { S_->reset_stats(); }
     // the next solve starts from fedlp's own crash basis (as a fresh model does)
