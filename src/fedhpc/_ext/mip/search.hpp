@@ -1439,7 +1439,7 @@ private:
             sync_lp(prop_, lp());
             if (!warm && node.basis) {
                 if (opt_.cut_age_restore) restore_tight_rows(*node.basis);
-                lp().set_state(*node.basis);
+                lp().set_state(*node.basis, Restore::queue);
             }
             int st;
             // the dual stops once the node's LP value provably passes the

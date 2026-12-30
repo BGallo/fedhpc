@@ -39,6 +39,17 @@ using Clock = std::chrono::steady_clock;
 // LP_CUTOFF: the dual proved the value above set_objective_limit's limit and stopped
 enum LpStatus { LP_OPTIMAL = 0, LP_INFEASIBLE = 1, LP_UNBOUNDED = 2, LP_ITERATION_LIMIT = 3, LP_NUMERICAL = 5, LP_CUTOFF = 6 };
 
+// why a basis was restored: the counters of RestoreStats
+enum class Restore { other, strong_branching, queue, heuristic, count };
+struct RestoreStats {
+    long long updated = 0, refactored = 0;   // reached by factor updates / by a refactorisation
+    long long unfrozen = 0;                  // put back from freeze()'s copy
+    long long pivots = 0;                    // the updates' column exchanges
+    long long remapped = 0;                  // saved under other cut rows
+    long long kept = 0;                      // not mappable: the current basis stayed
+    double updated_seconds = 0.0, refactored_seconds = 0.0, frozen_seconds = 0.0;   // (frozen: the copies both ways)
+};
+
 struct LpState {
     std::vector<char> status;   // per fedlp variable (logicals first)
     std::vector<float> weight;  // DSE weights of the basic variables in index order; empty: not exact
@@ -537,7 +548,40 @@ public:
     // rows changed otherwise than by appending since it was saved (the
     // current basis is kept). A state saved before rows were appended
     // (cuts in the tree) gets the new rows' logicals basic, DSE weight 1.
-    bool set_state(const LpState& s) {
+    bool set_state(const LpState& s, Restore why = Restore::other) {
+        why_ = why;
+        RestoreStats& rs = restore_stats_[(size_t)why];
+        const long long done = restores_updated_ + restores_refactored_;
+        rs.remapped += s.cut_ids && s.cut_ids != cut_ids_;
+        const bool ok = restore(s);
+        rs.kept += restores_updated_ + restores_refactored_ == done;
+        why_ = Restore::other;
+        return ok;
+    }
+    // A basis returned to many times (strong branching's parent): freeze()
+    // it once, then for each return abandon() the trial's basis, reset the
+    // bounds and thaw(). s, the same basis's state, is the fallback.
+    long long freeze() {
+        const auto t0 = Clock::now();
+        const long long id = S_.freeze();
+        restore_stats_[(size_t)Restore::strong_branching].frozen_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        return id;
+    }
+    void abandon(long long id) {
+        if (id) S_.abandon_basis();
+    }
+    bool thaw(long long id, const LpState& s) {
+        RestoreStats& rs = restore_stats_[(size_t)Restore::strong_branching];
+        const auto t0 = Clock::now();
+        const bool ok = id && S_.unfreeze(id);
+        rs.frozen_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        if (ok) return ++rs.unfrozen, true;
+        return set_state(s, Restore::strong_branching);
+    }
+    const RestoreStats& restore_stats(Restore why) const { return restore_stats_[(size_t)why]; }
+
+private:
+    bool restore(const LpState& s) {
         const size_t want = (size_t)(S_.rows() + S_.cols());
         if (s.cut_ids && s.cut_ids != cut_ids_) return set_state_mapped(s);
         if (s.status.size() == want) return install(s.status, s.weight);
@@ -558,6 +602,7 @@ public:
         }
         return install(st, w);
     }
+public:
     // A state saved with other cut rows: base rows and structurals as saved,
     // cut rows kept since by their saved status, rows added since basic
     // (DSE weight 1), rows removed since dropped. A removed row whose
@@ -816,9 +861,17 @@ public:
 
 private:
     bool install(const std::vector<char>& status, const std::vector<float>& weight) {
-        const long long upd = S_.stats().warm_updated;
+        const long long upd = S_.stats().warm_updated, piv = S_.stats().warm_update_pivots;
+        const auto t0 = Clock::now();
         const bool ok = S_.set_basis(status);
-        (S_.stats().warm_updated > upd ? restores_updated_ : restores_refactored_) += 1;
+        const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+        RestoreStats& rs = restore_stats_[(size_t)why_];
+        if (S_.stats().warm_updated > upd) {
+            ++restores_updated_, ++rs.updated;
+            rs.pivots += S_.stats().warm_update_pivots - piv, rs.updated_seconds += dt;
+        } else {
+            ++restores_refactored_, ++rs.refactored, rs.refactored_seconds += dt;
+        }
         if (!ok) {
             ++restore_failures_;
             return false;
@@ -855,6 +908,8 @@ private:
     long long iterations_ = 0, solves_ = 0, rebuilds_ = 0, work_ = 0;
     long long dse_inits_ = 0, dse_ensured_ = 0;
     long long restores_updated_ = 0, restores_refactored_ = 0, restore_failures_ = 0;
+    Restore why_ = Restore::other;
+    std::array<RestoreStats, (size_t)Restore::count> restore_stats_{};
     long long dual_iterations_ = 0, cleanups_ = 0, uncertified_ = 0, phase1_ = 0, dual_gaveup_ = 0;
     int barrier_status_ = -1, barrier_iterations_ = 0;
     double barrier_seconds_ = 0.0, crossover_seconds_ = 0.0;

@@ -426,6 +426,11 @@ struct Options {
     // basis after every strong-branching child and dive, a few pivots away:
     // refactorising each time was 29 % of gen-ip054's cycles.
     int warm_max_updates = 50;
+    // freeze() keeps a copy of the factor, x_B, duals and DSE weights that
+    // unfreeze() puts back: strong branching returns to the same basis after
+    // every trial, which took updates or a refactorisation and fresh x_B, y
+    // and d each time (seymour: 10 % of the run)
+    bool freeze_basis = true;
     // A solve ends on the updated factor, not a fresh one, when x_B and y
     // computed afresh from it have residuals |b - A x|, |c_B - B'y| within
     // residual_tol (relative to 1 + the largest |b|, |x_B| / |c_B|, |y|);
@@ -478,6 +483,7 @@ struct Stats {
     int dual_exit = 0;
     // which Numerical exit of solve_impl ended the last solve (0: none; 101 phase 1, 102 phase 2)
     int numerical_exit = 0;
+    long long unfreezes = 0;          // bases put back by unfreeze()
     long long snapped_cleanups = 0;   // solves ended by snap_after_cleanups
     long long dse_resets = 0;
     long long yd_reused = 0;   // y and d recomputations skipped on an unchanged basis and costs
@@ -1224,6 +1230,87 @@ public:
         return true;
     }
     bool has_basis() const { return basis_valid_; }
+
+    // The current basis with everything a solve starts from, kept for
+    // unfreeze(); its id, 0 when there is nothing safe to keep. One at a
+    // time: a later freeze replaces it. It holds for this matrix, these
+    // costs and the bounds of now. The factor is refreshed first: every
+    // solve from the copy would otherwise carry the updates it had, and
+    // reach the next refactorisation that much sooner (bnatt500's trials:
+    // 1.4x the time per pivot).
+    long long freeze() {
+        Frozen& f = frozen_;
+        f.id = 0;
+        const int m = M_.rows(), n = M_.cols();
+        if (!opt.freeze_basis || !basis_valid_ || !fac_ || perturbed_ || refresh_duals_ || (int)head_.size() != m || (int)st_.size() != n)
+            return 0;
+        for (double s : cshift_)
+            if (s != 0.0) return 0;
+        for (int j = 0; j < n; ++j)
+            if (st_[j] != BASIC && st_[j] != DEAD && (x_[j] != rest_value(j, st_[j]) || pl_[j] != 0.0 || pu_[j] != 0.0)) return 0;
+        const long long repairs = stats_.basis_repairs;
+        if (!refresh_factor() || stats_.basis_repairs != repairs) return 0;   // (another basis now)
+        ensure_yd();
+        if (!fac_->save(f.fac)) return 0;
+        stats_.work += n + m;
+        f.st = st_, f.pos = pos_, f.head = head_, f.x = x_, f.xb = xb_, f.y = y_, f.d = d_, f.dse = dse_;
+        f.exact = dse_exact_, f.approx = dse_approx_, f.since = since_refactor_;
+        f.rf_base = rf_base_, f.rf_excess = rf_excess_, f.rf_base_n = rf_base_n_;
+        f.ymax = ymax_, f.yarg = yarg_;
+        f.cols_version = cols_version_;
+        f.obj.resize(n);
+        for (int j = 0; j < n; ++j) f.obj[j] = M_.obj(j);
+        return f.id = ++freezes_;
+    }
+    // Back to the basis of freeze() == id, bit for bit; false, with nothing
+    // touched but the factor, when it no longer applies: another freeze
+    // since, other costs or columns, or a bound that is not as it was (the
+    // caller warm-starts)
+    bool unfreeze(long long id) {
+        const Frozen& f = frozen_;
+        const int n = M_.cols();
+        if (id == 0 || id != f.id || !fac_ || (int)f.st.size() != n || f.cols_version != cols_version_)
+            return false;
+        // (the costs by value: the dual's perturbation, undone, still
+        // leaves another obj_version)
+        for (int j = 0; j < n; ++j)
+            if (M_.obj(j) != f.obj[j] || (f.st[j] != BASIC && f.st[j] != DEAD && f.x[j] != rest_value(j, f.st[j]))) return false;
+        ++fac_version_;
+        if (!fac_->restore(*f.fac)) return basis_valid_ = false;
+        st_ = f.st, pos_ = f.pos, head_ = f.head, x_ = f.x, xb_ = f.xb, y_ = f.y, d_ = f.d, dse_ = f.dse;
+        dse_exact_ = f.exact, dse_approx_ = f.approx, since_refactor_ = f.since;
+        rf_base_ = f.rf_base, rf_excess_ = f.rf_excess, rf_base_n_ = f.rf_base_n;
+        ymax_ = f.ymax, yarg_ = f.yarg;
+        y_stamp_ = d_stamp_ = yd_now();
+        std::fill(w_.begin(), w_.end(), 1.0);
+        std::fill(pl_.begin(), pl_.end(), 0.0), std::fill(pu_.begin(), pu_.end(), 0.0);
+        basis_valid_ = true, perturbed_ = false, refresh_duals_ = false;
+        cand_valid_ = next_valid_ = hyp_valid_ = false;
+        verified_ = {-1, -1, -1, -1};
+        for (int j = 0; j < n; ++j)
+            if (st_[j] != DEAD) admit(j);
+        stats_.work += n + (long long)head_.size();
+        ++stats_.unfreezes;
+        return true;
+    }
+    // the current basis will not be used again (an unfreeze() follows):
+    // bound changes until then need not carry x_B along
+    void abandon_basis() { basis_valid_ = false; }
+
+private:
+    struct Frozen {
+        long long id = 0, cols_version = -1;
+        std::unique_ptr<BasisFactor> fac;
+        std::vector<char> st;
+        std::vector<int> pos, head;
+        std::vector<double> obj, x, xb, y, d, dse;
+        bool exact = false, approx = false;
+        int since = 0, rf_base_n = 0, yarg = -1;
+        double rf_base = 0.0, rf_excess = 0.0, ymax = 0.0;
+    } frozen_;
+    long long freezes_ = 0;
+
+public:
     // The DSE weights by model variable (0 for nonbasic), or empty when they
     // are not exact for the current basis. Branch and bound saves them with
     // a node's basis: restoring a basis otherwise costs the next dual solve

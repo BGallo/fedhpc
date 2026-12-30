@@ -104,6 +104,13 @@ public:
     virtual bool raise_pivot_threshold() { return false; }
     virtual void reset_pivot_threshold() {}
     virtual double pivot_threshold() const { return 0.0; }
+    // The factor copied into `slot` (its storage reused where it can be), and
+    // a copy taken back: every later solve as on the day it was saved, in
+    // O(nonzeros) without elimination. Only what represents B^-1 is copied:
+    // work vectors, and the patterns that describe callers' buffers, stay
+    // the live factor's. False: not supported, or another size.
+    virtual bool save(std::unique_ptr<BasisFactor>& slot) const { return (void)slot, false; }
+    virtual bool restore(const BasisFactor& saved) { return (void)saved, false; }
 };
 
 // The explicit dense inverse behind the interface.
@@ -167,6 +174,24 @@ public:
     const std::vector<int>* inplace_nz() const override { return f_->inplace_nz(); }
     const std::vector<int>* row_nz() const override { return f_->row_nz(); }
     const std::vector<std::pair<int, int>>* singular() const override { return f_->singular(); }
+    bool save(std::unique_ptr<BasisFactor>& slot) const override {
+        auto* s = dynamic_cast<CountingFactor*>(slot.get());
+        if (!s) {
+            auto fresh = std::make_unique<CountingFactor>(nullptr, nullptr);
+            s = fresh.get();
+            slot = std::move(fresh);
+        }
+        s->m_ = m_, s->basis_nnz_ = basis_nnz_;
+        *w_ += basis_nnz_ + m_;
+        return f_->save(s->f_);
+    }
+    bool restore(const BasisFactor& saved) override {
+        const auto* s = dynamic_cast<const CountingFactor*>(&saved);
+        if (!s || !s->f_ || s->m_ != m_ || !f_->restore(*s->f_)) return false;
+        basis_nnz_ = s->basis_nnz_;
+        *w_ += basis_nnz_ + m_;
+        return true;
+    }
 
 private:
     // a hyper-sparse result (a tenth of m or less): its size; else a dense pass
@@ -215,6 +240,23 @@ public:
     }
     const char* name() const override { return "dense"; }
     const std::vector<std::pair<int, int>>* singular() const override { return &inv_.singular(); }
+    bool save(std::unique_ptr<BasisFactor>& slot) const override {
+        auto* s = dynamic_cast<DenseFactor*>(slot.get());
+        if (!s) {
+            auto fresh = std::make_unique<DenseFactor>();
+            s = fresh.get();
+            slot = std::move(fresh);
+        }
+        s->inv_ = inv_, s->m_ = m_;
+        return true;
+    }
+    bool restore(const BasisFactor& saved) override {
+        const auto* s = dynamic_cast<const DenseFactor*>(&saved);
+        if (!s || s->m_ != m_) return false;
+        const auto deadline = inv_.deadline_;
+        inv_ = s->inv_, inv_.deadline_ = deadline;
+        return true;
+    }
 
 private:
     void multiply_inverse(const double* rhs, double* out) const {

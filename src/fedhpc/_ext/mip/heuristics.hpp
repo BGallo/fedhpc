@@ -82,7 +82,7 @@ inline bool continuous_completion(const MipModel& P, LpRelaxation& lp, const std
         ok = P.feasible(y.data(), 1e-6, 1e-6);
     }
     for (const Saved& s : saved) lp.set_bound(s.j, s.l, s.u);
-    lp.set_state(basis);
+    lp.set_state(basis, Restore::heuristic);
     return ok;
 }
 
@@ -175,7 +175,7 @@ inline bool guided_dive(const MipModel& P, Propagator& prop, LpRelaxation& lp, c
     }
     prop.undo(base);
     sync_lp(prop, lp);
-    lp.set_state(basis);
+    lp.set_state(basis, Restore::heuristic);
     return found;
 }
 
@@ -546,7 +546,7 @@ inline bool rens_bounds_dive(const MipModel& P, Propagator& prop, LpRelaxation& 
     if (ok) nl = prop.lb(), nu = prop.ub();
     prop.undo(base);
     sync_lp(prop, lp);
-    lp.set_state(basis);
+    lp.set_state(basis, Restore::heuristic);
     return ok;
 }
 
@@ -718,7 +718,7 @@ inline bool feasibility_pump(const MipModel& P, LpRelaxation& lp, const std::vec
     }
     lp.set_costs(c0);
     for (int j = 0; j < P.n; ++j) lp.set_bound(j, saved_lb[j], saved_ub[j]);
-    lp.set_state(basis);
+    lp.set_state(basis, Restore::heuristic);
     return found;
 }
 

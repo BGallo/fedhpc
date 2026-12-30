@@ -2704,6 +2704,19 @@ private:
             stats_.ints["lp_restores_updated"] = lp_->restores_updated();
             stats_.ints["lp_restore_failures"] = lp_->restore_failures();
             stats_.ints["lp_restores_refactored"] = lp_->restores_refactored();
+            {
+                static const char* const why[] = {"other", "sb", "queue", "heuristic"};
+                for (size_t k = 0; k < (size_t)Restore::count; ++k) {
+                    const RestoreStats& s = lp_->restore_stats((Restore)k);
+                    const std::string p = std::string("restore_") + why[k] + "_";
+                    stats_.ints[p + "updated"] = s.updated, stats_.ints[p + "refactored"] = s.refactored;
+                    stats_.ints[p + "pivots"] = s.pivots, stats_.ints[p + "remapped"] = s.remapped;
+                    stats_.ints[p + "kept"] = s.kept, stats_.ints[p + "unfrozen"] = s.unfrozen;
+                    stats_.reals[p + "updated_seconds"] = s.updated_seconds;
+                    stats_.reals[p + "refactored_seconds"] = s.refactored_seconds;
+                    stats_.reals[p + "frozen_seconds"] = s.frozen_seconds;
+                }
+            }
 #ifdef FEDLP_PROFILE
             stats_.fedlp["solves"] += lp_->solves();
             stats_.fedlp["t_select"] += lp_->timers.t_select;

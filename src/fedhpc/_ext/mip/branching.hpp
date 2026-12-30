@@ -347,6 +347,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     auto tested_mark = [](int) {};
     if (pc.sb_weights()) lp.ensure_dual_weights();
     const LpState basis = lp.state();
+    long long frozen = -1;   // the basis kept for the trials' returns, from the first one on
     // children stop once their value provably passes the cutoff (LP_CUTOFF:
     // a proven bound, so the child is empty); the limit goes on every return
     struct LimitGuard {
@@ -392,6 +393,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
             // propagation implied
             // (with the learning hook - sb_learn - on)
             if (((on_trial && !symc[up]) || pc.inference_symmetry()) && pc.hybrid() && child_domain && *child_domain) pc.add_inference(j, up == 1, (double)extra.size());
+            if (frozen < 0) frozen = lp.freeze();
             for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
             lp.set_bound(j, cl, cu);
             const int st = lp.solve(iteration_limit, deadline);
@@ -412,9 +414,10 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
                 gains[up] = std::isfinite(o) ? std::max(o - obj, 0.0) : 0.0, exact[up] = false;
                 ++cs->partial;
             }
+            lp.abandon(frozen);
             lp.set_bound(j, lb[j], ub[j]);
             for (const auto& [c, l, u] : extra) lp.set_bound(c, lb[c], ub[c]);
-            lp.set_state(basis);
+            lp.thaw(frozen, basis);
         }
         const double fj = v - std::floor(v);
         for (int d = 0; d < 2; ++d) {
@@ -525,6 +528,7 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
         return tb.best;
     };
     const LpState basis = lp.state();
+    long long frozen = -1;   // the basis kept for the trials' returns, from the first one on
     struct LimitGuard {
         LpRelaxation& lp;
         ~LimitGuard() { lp.set_objective_limit(INFINITY); }
@@ -567,6 +571,7 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
         if (cl > cu || (child_domain && *child_domain && !(*child_domain)(j, d == 1, cl, cu, extra, symc)))
             return dead_side(INFINITY);
         if (pc.hybrid()) pc.add_inference(j, d == 1, (double)extra.size());
+        if (frozen < 0) frozen = lp.freeze();
         for (const auto& [c, l, u] : extra) lp.set_bound(c, l, u);
         lp.set_bound(j, cl, cu);
         const long long i0 = lp.iterations();
@@ -625,9 +630,10 @@ inline BranchDecision select_branch_adaptive(Pseudocosts& pc, LpRelaxation& lp, 
             ++st.trial_unfinished;
             up[k] = down[k] = 0.0, uprel[k] = downrel[k] = 1;
         }
+        lp.abandon(frozen);
         lp.set_bound(j, lb[j], ub[j]);
         for (const auto& [c, l, u] : extra) lp.set_bound(c, lb[c], ub[c]);
-        lp.set_state(basis);
+        lp.thaw(frozen, basis);
         if (dead) return dead_side(child);
     }
 }
