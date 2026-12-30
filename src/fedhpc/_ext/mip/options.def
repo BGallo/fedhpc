@@ -179,6 +179,10 @@ FEDMIP_OPTION(BOTH, long long, strong_iteration_limit, 100)
 // (the average for uninitialised ones) choose alone
 FEDMIP_OPTION(BOTH, double, strong_budget_ratio, 0.5)
 FEDMIP_OPTION(BOTH, long long, strong_budget_start, 20000)
+// that allowance times the calls' recent worth (branching.hpp SbController;
+// 12 orderings of 33 timeouts: bound gap closed +1.5 % [0.7, 2.6],
+// results/mip_bench/sb_controller_20261230.md)
+FEDMIP_OPTION(BOTH, bool, sb_controller, true)
 // relative to the incumbent gap
 FEDMIP_OPTION(BOTH, double, plunge_gap, 0.02)
 // 1: plunge while the child is within plunge_quot of the gap between the

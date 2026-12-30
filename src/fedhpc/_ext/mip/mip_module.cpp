@@ -322,6 +322,13 @@ void bind_components(py::module_& mod) {
             return d;
         },
         py::arg("model"), py::arg("blocks"));
+    mod.def("sb_yield", &fedmip::sb_yield, py::arg("chosen_down"), py::arg("chosen_up"), py::arg("alone_down"), py::arg("alone_up"));
+    mod.def("sb_controller_shares", [](const std::vector<double>& yields) {
+        fedmip::SbController c;
+        std::vector<double> out;
+        for (double y : yields) c.report(y), out.push_back(c.share());
+        return out;
+    }, py::arg("yields"));
     // alns.hpp: successive neighbourhoods of inc, each reported as solved out
     // without a solution (finished) or out of budget: (name, lb, ub, cols, coef, hi)
     mod.def(

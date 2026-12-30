@@ -990,7 +990,7 @@ private:
                               "sym_node_orbit_cols", "sym_orbit_nodes", "sym_orbits_gone", "sb_lp_infeasible", "sb_lp_cutoff",
                               "sb_calls", "sb_trials", "sb_trial_pivots", "sb_cross_learned", "sb_cross_bounded", "sb_cross_rejected",
                               "sb_winner_changes", "sb_dead_sides", "sb_trial_unfinished", "sb_budget_stops",
-                              "br_decisions", "br_sb", "br_pc_reliable", "br_pc_budget", "br_pc_degenerate",
+                              "sb_yield_n", "sb_withheld", "br_decisions", "br_sb", "br_pc_reliable", "br_pc_budget", "br_pc_degenerate",
                               "br_d0", "br_d1", "br_d2", "br_d3", "br_d4", "br_d5", "br_sb_d0", "br_sb_d1", "br_sb_d2", "br_sb_d3", "br_sb_d4", "br_sb_d5",
                               "sb_children", "sb_partial", "sb_node_bound", "sb_node_pruned", "sb_trial_points", "pc_inherited"})
             if (r.stats.ints.count(k)) stats_.ints[k] += r.stats.ints.at(k);
@@ -1000,7 +1000,7 @@ private:
             if (k.rfind("work.", 0) == 0 || is_transition(k)) stats_.ints[k] += v;
             else if (k.rfind("restore_", 0) == 0) sub_restore_ints_[k] += v;
         for (const auto& [k, v] : r.stats.reals)
-            if (is_transition(k)) stats_.reals[k] += v;
+            if (is_transition(k) || k == "sb_yield_sum") stats_.reals[k] += v;
             else if (k.rfind("restore_", 0) == 0) sub_restore_reals_[k] += v;
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
@@ -2745,6 +2745,8 @@ private:
             add("sb_dead_sides", es.sb.dead_sides), add("sb_trial_unfinished", es.sb.trial_unfinished), add("sb_budget_stops", es.sb.budget_stops);
         }
         add("br_decisions", es.br_decisions), add("br_sb", es.br_sb), add("br_pc_reliable", es.br_pc_reliable);
+        add("sb_yield_n", es.sb_yield_n), add("sb_withheld", es.sb_withheld);
+        if (es.sb_yield_n) stats_.reals["sb_yield_sum"] += es.sb_yield_sum;
         add("br_pc_budget", es.br_pc_budget), add("br_pc_degenerate", es.br_pc_degenerate);
         for (int d = 0; d < 6; ++d)
             add("br_d" + std::to_string(d), es.br_depth[d]), add("br_sb_d" + std::to_string(d), es.br_sb_depth[d]);

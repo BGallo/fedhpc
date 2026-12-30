@@ -18,6 +18,7 @@
 #include <functional>
 #include <tuple>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 #include <vector>
@@ -278,6 +279,38 @@ struct SbCallStats {
     int partial = 0;       // ... stopped before optimality (iteration limit)
     int lp_infeasible = 0, lp_cutoff = 0;   // ... proven empty by the LP
     bool node_bound = false;   // node_bound above the parent's LP value
+    // what the trials were worth, in [0, 1] (sb_yield)
+    double yield = 0.0;
+};
+// A strong-branching call's worth: how much better the chosen branching's
+// gains are than those of the one pseudocosts alone would have taken, as
+// 1 - the ratio of the geometric means of the two children's gains (the
+// share of the tree's depth it saves were every branching below like it);
+// 0 when the choice is the same or nothing gains. A side proven empty
+// counts as 1 (the caller's).
+inline double sb_yield(double chosen_down, double chosen_up, double alone_down, double alone_up) {
+    constexpr double eps = 1e-6;
+    const double c = std::max(chosen_down, eps) * std::max(chosen_up, eps);
+    const double a = std::max(alone_down, eps) * std::max(alone_up, eps);
+    if (!(c > a)) return 0.0;
+    return std::isfinite(c) ? 1.0 - std::sqrt(a / c) : 1.0;
+}
+// Strong branching's pivot allowance scaled by what it has been worth
+// (sb_controller): an exponential average of the calls' yields, 1 until
+// there is evidence, never under kFloor so that it goes on sampling (the
+// allowance grows with the node LPs: calls resume, and a yield that
+// recovers raises it again). It decides only whether candidates are
+// tested, never what is pruned.
+class SbController {
+public:
+    void report(double yield) { y_ += kStep * (std::min(1.0, std::max(0.0, yield)) - y_), ++calls_; }
+    double share() const { return std::max(kFloor, y_); }
+    long long calls() const { return calls_; }
+
+private:
+    static constexpr double kStep = 0.05, kFloor = 0.1;
+    double y_ = 1.0;
+    long long calls_ = 0;
 };
 // Called with the LP after a strong-branching child solved to optimality
 // (the search offers an integral point as a solution)
@@ -360,6 +393,13 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     const long long it_start = lp.iterations();
     std::vector<std::tuple<int, double, double>> extra;
     std::vector<double> sb_lo(nc, -INFINITY), sb_hi(nc, -INFINITY);
+    // the gains by candidate for sb_yield: the pseudocosts' estimates as the
+    // call starts, the trials' once tested
+    const int alone = order[0];
+    auto estimate = [&](int k, double g[2]) { g[0] = f[k] * pc.value(0, cands[k]), g[1] = (1 - f[k]) * pc.value(1, cands[k]); };
+    double alone_g[2];
+    estimate(alone, alone_g);
+    std::vector<std::array<double, 2>> tested(nc, {-1.0, -1.0});
     double node_lb = -INFINITY;
     for (int k : to_test) {
         // HiGHS: strong branching goes on while its pivot budget lasts
@@ -419,6 +459,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
             for (const auto& [c, l, u] : extra) lp.set_bound(c, lb[c], ub[c]);
             lp.thaw(frozen, basis);
         }
+        tested[k] = {gains[0], gains[1]};
         const double fj = v - std::floor(v);
         for (int d = 0; d < 2; ++d) {
             if (!std::isfinite(gains[d])) continue;
@@ -435,6 +476,7 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
             dec.var = j, dec.value = v, dec.fix_down = dead[0], dec.fix_up = dead[1];
             dec.down_bound = sb_lo[k], dec.up_bound = sb_hi[k];
             dec.node_bound = node_lb, cs->node_bound = node_lb > obj;
+            cs->yield = 1.0;
             return dec;
         }
         const double s = pc.hybrid() ? pc.hybrid_score(j, gains[0], gains[1]) : std::max(gains[0], 1e-6) * std::max(gains[1], 1e-6);
@@ -462,6 +504,13 @@ inline BranchDecision select_branch(Pseudocosts& pc, LpRelaxation& lp, const std
     dec.var = cands[best_k], dec.value = x[dec.var];
     dec.down_bound = sb_lo[best_k], dec.up_bound = sb_hi[best_k];
     dec.node_bound = node_lb, cs->node_bound = node_lb > obj;
+    if (best_k != alone) {
+        double g[2];
+        estimate(best_k, g);
+        if (tested[best_k][0] >= 0.0) g[0] = tested[best_k][0], g[1] = tested[best_k][1];
+        if (tested[alone][0] >= 0.0) alone_g[0] = tested[alone][0], alone_g[1] = tested[alone][1];
+        cs->yield = sb_yield(g[0], g[1], alone_g[0], alone_g[1]);
+    }
     return dec;
 }
 
