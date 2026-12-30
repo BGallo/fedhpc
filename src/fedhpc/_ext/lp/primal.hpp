@@ -431,6 +431,10 @@ struct Options {
     // every trial, which took updates or a refactorisation and fresh x_B, y
     // and d each time (seymour: 10 % of the run)
     bool freeze_basis = true;
+    // rows added to a basis with exact DSE weights: their logicals' weights
+    // from one BTRAN each instead of 1 (the weight is 1 + |a_B B^-1|^2, so 1
+    // is its lower bound: a violated cut looked cheaper to leave than it is)
+    bool dse_new_rows = true;
     // A solve ends on the updated factor, not a fresh one, when x_B and y
     // computed afresh from it have residuals |b - A x|, |c_B - B'y| within
     // residual_tol (relative to 1 + the largest |b|, |x_B| / |c_B|, |y|);
@@ -1339,13 +1343,16 @@ public:
     }
     // weights saved by dual_weights() for this same basis; false (nothing
     // changes) when the sizes differ or a basic variable has none
+    // kDseUnknown for a basic variable: its weight is computed here
+    static constexpr double kDseUnknown = -1.0;
     bool set_dual_weights(const std::vector<double>& w) {
         hyp_valid_ = false;
         const int m = M_.rows();
         if (!basis_valid_ || (int)w.size() != M_.cols()) return false;
         std::vector<double> d(m);
         for (int i = 0; i < m; ++i) {
-            const double v = w[head_[i]];
+            double v = w[head_[i]];
+            if (v == kDseUnknown) v = opt.dse_new_rows ? row_norm2(i) : 1.0;
             if (!(v > 0.0) || !std::isfinite(v)) return false;
             d[i] = v;
         }
@@ -1374,16 +1381,20 @@ public:
                 std::fill(dse_.begin(), dse_.end(), 1.0);
                 return false;
             }
-            const double* rr = fac_->row(i);
-            double w = 0.0;
-            if (const std::vector<int>* nz = fac_->row_nz()) {
-                for (int k : *nz) w += rr[k] * rr[k];
-            } else {
-                for (int k = 0; k < m; ++k) w += rr[k] * rr[k];
-            }
-            dse_[i] = std::isfinite(w) ? std::min(std::max(w, kDseMin), kDseMax) : 1.0;
+            dse_[i] = row_norm2(i);
         }
         return true;
+    }
+    // ||e_i' B^-1||^2 within the weights' limits (1 when it overflows)
+    double row_norm2(int i) {
+        const double* rr = fac_->row(i);
+        double w = 0.0;
+        if (const std::vector<int>* nz = fac_->row_nz()) {
+            for (int k : *nz) w += rr[k] * rr[k];
+        } else {
+            for (int k = 0, m = M_.rows(); k < m; ++k) w += rr[k] * rr[k];
+        }
+        return std::isfinite(w) ? std::min(std::max(w, kDseMin), kDseMax) : 1.0;
     }
 
     // the clock is read every 64 calls, not every 64 pivots: a loop that

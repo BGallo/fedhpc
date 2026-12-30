@@ -597,7 +597,7 @@ private:
             size_t old_basic_logicals = 0;
             for (size_t k = 0; k < m_old; ++k) old_basic_logicals += s.status[k] == 0;
             w.assign(s.weight.begin(), s.weight.begin() + std::min(old_basic_logicals, s.weight.size()));
-            w.insert(w.end(), added, 1.0f);
+            w.insert(w.end(), added, (float)fedlp::PrimalSimplex::kDseUnknown);
             if (old_basic_logicals < s.weight.size()) w.insert(w.end(), s.weight.begin() + old_basic_logicals, s.weight.end());
         }
         return install(st, w);
@@ -626,7 +626,7 @@ public:
             if (auto it = pos.find(old_ids[a]); it != pos.end()) cur_of[m0_ + a] = m0_ + it->second;
         std::vector<char> st(m + ns, 0);   // rows not in the saved state: basic
         std::vector<char> fresh(m, 1);
-        std::vector<double> wv(m + ns, 1.0);
+        std::vector<double> wv(m + ns, fedlp::PrimalSimplex::kDseUnknown);
         const bool have_w = !s.weight.empty();
         size_t wk = 0;
         int excess = 0;

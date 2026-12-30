@@ -72,6 +72,13 @@ duals, reduced costs and weights carry over.
   | M2N30_1 | 0.176 s | 0.103 s |
   | M2N20_3 | 0.107 s | 0.088 s |
 
+- **Weights of added rows** (`Options.dse_new_rows`, on). A row added to a
+  basis leaves the old rows of B^-1 as they were, so their DSE weights
+  stand; the new logical's is 1 + |a_B B^-1|^2, one BTRAN per row. It was
+  set to 1 (as HiGHS does) with the set still marked exact. Twelve MIPLIB
+  models, four row and column orders, equal work: 17 % fewer dual pivots per
+  node LP after a jump in the tree, 8.5 % fewer after a plunge. Time to
+  solve did not change measurably (64 pairs).
 - **Frozen basis** (`Options.freeze_basis`, on). `freeze()` copies the
   factor, x_B, duals, reduced costs and DSE weights; `unfreeze(id)` puts
   them back bit for bit, or returns false when a bound, a cost or the
