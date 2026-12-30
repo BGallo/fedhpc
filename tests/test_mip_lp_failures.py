@@ -195,3 +195,49 @@ def test_every_lp_failing_with_free_integers_terminates(monkeypatch):
     r = solve(P, presolve=False, node_limit=200000, **DEEP)
     assert r.status == "numerical"
     assert r.bound <= 3.0 + 1e-9
+
+
+@pytest.mark.parametrize("seed", TREE_RESTART_SEEDS + INSIDE_RESTART_SEEDS)
+@pytest.mark.parametrize("spec,depth", [("every:2", "0"), ("nodes:" + ",".join(map(str, range(1, 16))), "0"),
+                                        ("every:2", "-1"), ("every:1", "-1")])
+def test_interrupted_during_recovery(seed, spec, depth, monkeypatch):
+    """The run stopped by its work budget anywhere between the first failed
+    node LP and the end, before and inside restarted searches: the open
+    nodes and the unresolved leaves stay in the bound, which never passes
+    the optimum, and only a finished search claims it."""
+    P = _tree_restart_problem(seed)
+    kw = dict(presolve=False, cut_rounds=0, restart_min_fixed=0.0, heuristics=False, verbose=False, time_limit=60)
+    ref = solve(P, restart=False, **kw)
+    assert ref.status == "optimal"
+    want = ref.objective
+    monkeypatch.setenv("FEDMIP_INJECT_LP_FAIL", spec)
+    monkeypatch.setenv("FEDMIP_INJECT_LP_FAIL_DEPTH", depth)
+    total = solve(P, restart=True, **kw).stats["work"]
+    stopped = 0
+    for k in range(1, 20):
+        r = solve(P, restart=True, work_stop=True, work_limit=float(max(1, total * k // 20)), **kw)
+        assert r.status in ("optimal", "time_limit", "numerical"), r.status
+        stopped += r.status == "time_limit"
+        if r.status == "optimal":
+            assert r.objective == pytest.approx(want, rel=1e-4, abs=1e-6)
+        if r.x is not None:
+            assert P.is_feasible(r.x) and r.objective >= want - _tol(want)
+        assert r.bound <= want + 1e-6 * max(1.0, abs(want))
+    assert stopped > 0
+
+
+def test_interruptions_reach_restarts_with_unresolved_leaves(monkeypatch):
+    """The sweep above is not vacuous: some stops come in a restarted search
+    with leaves of the search before it still unresolved."""
+    monkeypatch.setenv("FEDMIP_INJECT_LP_FAIL", "nodes:" + ",".join(map(str, range(1, 16))))
+    monkeypatch.setenv("FEDMIP_INJECT_LP_FAIL_DEPTH", "0")
+    kw = dict(presolve=False, cut_rounds=0, restart=True, restart_min_fixed=0.0, heuristics=False, verbose=False,
+              time_limit=60)
+    seen = 0
+    for seed in TREE_RESTART_SEEDS:
+        P = _tree_restart_problem(seed)
+        total = solve(P, **kw).stats["work"]
+        for k in range(1, 20):
+            r = solve(P, work_stop=True, work_limit=float(max(1, total * k // 20)), **kw)
+            seen += bool(r.status == "time_limit" and r.stats.get("restart") and r.stats.get("unresolved_leaves"))
+    assert seen > 0
