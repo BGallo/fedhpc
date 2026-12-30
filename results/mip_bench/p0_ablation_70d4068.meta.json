@@ -1,0 +1,172 @@
+{
+ "sessions": [
+  {
+   "identity": {
+    "extensions": {
+     "_fedlp": "69c74a5945dff0cf7aa96fe79239747e066529ff4cd66554d37c8325f9108b10",
+     "_fedmip": "93781ab73eacd795a50d0fd08c7b1989a32a2f932744378ee4a6359312d713a7"
+    },
+    "python": "efd3e7bcb596e44092b1d5864e6b673c31d462a69deb7ee9f4b04d8fc18d5143",
+    "revision": "70d4068 g++ -O3 -DNDEBUG -DFEDLP_PROFILE",
+    "machine": [
+     "cachyos-x8664",
+     "Intel(R) Core(TM) i7-14700KF"
+    ],
+    "time_limit": 150.0,
+    "gap": 0.0001,
+    "versions": {}
+   },
+   "extension_files": {
+    "_fedlp": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedlp.cpython-314-x86_64-linux-gnu.so",
+    "_fedmip": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedmip.cpython-314-x86_64-linux-gnu.so"
+   },
+   "compiler": {
+    "_fedlp": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ],
+    "_fedmip": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ]
+   },
+   "checkout": "4a3e043120aebc04961a307feeca8a420be82b4d",
+   "workers": 6,
+   "cpus": [
+    0,
+    2,
+    4,
+    6,
+    12,
+    14
+   ],
+   "solver_threads": 1,
+   "lp_threads": 1,
+   "started": "2026-12-30T14:42:45-0300"
+  },
+  {
+   "identity": {
+    "extensions": {
+     "_fedlp": "69c74a5945dff0cf7aa96fe79239747e066529ff4cd66554d37c8325f9108b10",
+     "_fedmip": "93781ab73eacd795a50d0fd08c7b1989a32a2f932744378ee4a6359312d713a7"
+    },
+    "python": "efd3e7bcb596e44092b1d5864e6b673c31d462a69deb7ee9f4b04d8fc18d5143",
+    "revision": "70d4068 g++ -O3 -DNDEBUG -DFEDLP_PROFILE",
+    "machine": [
+     "cachyos-x8664",
+     "Intel(R) Core(TM) i7-14700KF"
+    ],
+    "time_limit": 150.0,
+    "gap": 0.0001,
+    "versions": {}
+   },
+   "extension_files": {
+    "_fedlp": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedlp.cpython-314-x86_64-linux-gnu.so",
+    "_fedmip": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedmip.cpython-314-x86_64-linux-gnu.so"
+   },
+   "compiler": {
+    "_fedlp": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ],
+    "_fedmip": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ]
+   },
+   "checkout": "4a3e043120aebc04961a307feeca8a420be82b4d",
+   "workers": 6,
+   "cpus": [
+    0,
+    2,
+    4,
+    6,
+    12,
+    14
+   ],
+   "solver_threads": 1,
+   "lp_threads": 1,
+   "started": "2026-12-30T15:10:12-0300"
+  },
+  {
+   "identity": {
+    "extensions": {
+     "_fedlp": "69c74a5945dff0cf7aa96fe79239747e066529ff4cd66554d37c8325f9108b10",
+     "_fedmip": "93781ab73eacd795a50d0fd08c7b1989a32a2f932744378ee4a6359312d713a7"
+    },
+    "python": "efd3e7bcb596e44092b1d5864e6b673c31d462a69deb7ee9f4b04d8fc18d5143",
+    "revision": "70d4068 g++ -O3 -DNDEBUG -DFEDLP_PROFILE",
+    "machine": [
+     "cachyos-x8664",
+     "Intel(R) Core(TM) i7-14700KF"
+    ],
+    "time_limit": 150.0,
+    "gap": 0.0001,
+    "versions": {}
+   },
+   "extension_files": {
+    "_fedlp": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedlp.cpython-314-x86_64-linux-gnu.so",
+    "_fedmip": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedmip.cpython-314-x86_64-linux-gnu.so"
+   },
+   "compiler": {
+    "_fedlp": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ],
+    "_fedmip": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ]
+   },
+   "checkout": "4a3e043120aebc04961a307feeca8a420be82b4d",
+   "workers": 6,
+   "cpus": [
+    0,
+    2,
+    4,
+    6,
+    12,
+    14
+   ],
+   "solver_threads": 1,
+   "lp_threads": 1,
+   "started": "2026-12-30T15:13:29-0300"
+  },
+  {
+   "identity": {
+    "extensions": {
+     "_fedlp": "69c74a5945dff0cf7aa96fe79239747e066529ff4cd66554d37c8325f9108b10",
+     "_fedmip": "93781ab73eacd795a50d0fd08c7b1989a32a2f932744378ee4a6359312d713a7"
+    },
+    "python": "efd3e7bcb596e44092b1d5864e6b673c31d462a69deb7ee9f4b04d8fc18d5143",
+    "revision": "70d4068 g++ -O3 -DNDEBUG -DFEDLP_PROFILE",
+    "machine": [
+     "cachyos-x8664",
+     "Intel(R) Core(TM) i7-14700KF"
+    ],
+    "time_limit": 150.0,
+    "gap": 0.0001,
+    "versions": {}
+   },
+   "extension_files": {
+    "_fedlp": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedlp.cpython-314-x86_64-linux-gnu.so",
+    "_fedmip": "/home/bernardo/Documentos/programs/fedhpc/results/profile/build/p0_70d4068/_fedmip.cpython-314-x86_64-linux-gnu.so"
+   },
+   "compiler": {
+    "_fedlp": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ],
+    "_fedmip": [
+     "GCC: (GNU) 16.2.1 20261122"
+    ]
+   },
+   "checkout": "10669631bbcc303fb97d8c6d736df8acd055d60d",
+   "workers": 6,
+   "cpus": [
+    0,
+    2,
+    4,
+    6,
+    12,
+    14
+   ],
+   "solver_threads": 1,
+   "lp_threads": 1,
+   "started": "2026-12-30T15:31:46-0300"
+  }
+ ]
+}
