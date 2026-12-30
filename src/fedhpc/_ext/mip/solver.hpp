@@ -995,7 +995,11 @@ private:
         for (const auto& [k, v] : r.stats.time) stats_.time[k] += v;
         for (const auto& [k, v] : r.stats.pivots) stats_.pivots[k] += v;
         for (const auto& [k, v] : r.stats.ints)
-            if (k.rfind("work.", 0) == 0) stats_.ints[k] += v;
+            if (k.rfind("work.", 0) == 0 || is_transition(k)) stats_.ints[k] += v;
+            else if (k.rfind("restore_", 0) == 0) sub_restore_ints_[k] += v;
+        for (const auto& [k, v] : r.stats.reals)
+            if (is_transition(k)) stats_.reals[k] += v;
+            else if (k.rfind("restore_", 0) == 0) sub_restore_reals_[k] += v;
         sub_lp_iterations_ += r.stats.ints["lp_iterations"];
         sub_lp_seconds_ += r.stats.reals.count("lp_seconds") ? r.stats.reals.at("lp_seconds") : 0.0;
         if (r.stats.ints.count("lp_work")) sub_lp_work_ += r.stats.ints.at("lp_work");
@@ -2640,6 +2644,15 @@ private:
         return result(sr.status, have_inc_, sr.bound);
     }
 
+    // SearchStats::transitions' counters (a restarted search's are added)
+    static bool is_transition(const std::string& k) {
+        for (const char* p : {"node_child_", "node_sibling_", "node_jump_"})
+            if (k.rfind(p, 0) == 0) return true;
+        return false;
+    }
+    // the restarted searches' restore_* (result() adds them to lp_'s own)
+    std::map<std::string, long long> sub_restore_ints_;
+    std::map<std::string, double> sub_restore_reals_;
     void merge_search_stats(const SearchStats& es) {
         auto add = [&](const std::string& k, long long v) {
             if (v || stats_.ints.count(k)) stats_.ints[k] += v;
@@ -2674,6 +2687,13 @@ private:
             add(p + "n", es.pred_n[k]), add(p + "above", es.pred_above[k]), add(p + "below", es.pred_below[k]);
             stats_.reals[p + "gain"] += es.pred_gain[k], stats_.reals[p + "actual"] += es.pred_actual[k];
             stats_.reals[p + "abs_err"] += es.pred_abs_err[k];
+        }
+        static const char* const from[] = {"child", "sibling", "jump"};
+        for (size_t k = 0; k < es.transitions.size(); ++k) {
+            const auto& t = es.transitions[k];
+            const std::string p = std::string("node_") + from[k] + "_";
+            add(p + "lps", t.lps), add(p + "pivots", t.pivots), add(p + "refactors", t.refactors);
+            if (t.lps) stats_.reals[p + "seconds"] += t.seconds, stats_.reals[p + "restore_seconds"] += t.restore_seconds;
         }
         if (es.strong_seconds || stats_.reals.count("strong_seconds")) stats_.reals["strong_seconds"] += es.strong_seconds;
         if (es.conflicts) stats_.ints["conflicts"] = es.conflicts;
@@ -2716,6 +2736,8 @@ private:
                     stats_.reals[p + "refactored_seconds"] = s.refactored_seconds;
                     stats_.reals[p + "frozen_seconds"] = s.frozen_seconds;
                 }
+                for (const auto& [k, v] : sub_restore_ints_) stats_.ints[k] += v;
+                for (const auto& [k, v] : sub_restore_reals_) stats_.reals[k] += v;
             }
 #ifdef FEDLP_PROFILE
             stats_.fedlp["solves"] += lp_->solves();
