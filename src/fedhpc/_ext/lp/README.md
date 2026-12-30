@@ -187,7 +187,9 @@ duals, reduced costs and weights carry over.
   data before it is returned. The Farkas vector y combines the rows into
   sum_j (y'a_j) z_j = y'b over every column, logicals included, and the
   left side's range over the true bounds must miss y'b by more than 1e-9
-  of the terms' magnitude. The check uses no factor, so a basis lost to
+  of the magnitude of the terms at that end of the range, plus the rounding
+  of the products y'a_j. (One magnitude for both ends let the unused end
+  veto valid proofs: ns1952667's node LPs.) The check uses no factor, so a basis lost to
   rounding cannot pass it. A failed check (`uncertified_infeasible`) sends
   the solve to the primal from the slack basis; a second failure returns
   NUMERICAL rather than a wrong INFEASIBLE. MIPLIB's

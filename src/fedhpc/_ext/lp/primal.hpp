@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include <memory>
@@ -1967,31 +1968,54 @@ private:
     // sum_j v_j z_j = y'b, v_j = y'a_j over every live column (logicals
     // included). It proves infeasibility when the left side's range over the
     // true bounds (not the working ones) misses y'b, for y or -y, by more
-    // than rounding (1e-9 of the terms' magnitude). Independent of the
-    // factor: a basis lost to rounding cannot pass a false proof.
+    // than rounding. Independent of the factor: a basis lost to rounding
+    // cannot pass a false proof.
+    // Each end of the range is held to its own rounding: 1e-9 of the terms
+    // it sums, plus what the products y'a_j lose to cancellation. One
+    // magnitude for both ends let the end the proof does not use veto it:
+    // ns1952667's node LPs, infeasible by 0.0276 with terms of 1.5e5, were
+    // refused for the other end's 3.9e7 (a tolerance of 0.0396) and split
+    // on as numerical failures.
     std::vector<double> ray_;
     bool certified_infeasible() {
         const int m = M_.rows(), n = M_.cols();
         if ((int)ray_.size() != m) return false;
-        double yb = 0.0, ymax = 0.0;
-        for (int i = 0; i < m; ++i) yb += ray_[i] * M_.rhs()[i], ymax = std::max(ymax, std::fabs(ray_[i]));
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        double yb = 0.0, yb_abs = 0.0, ymax = 0.0;
+        for (int i = 0; i < m; ++i) {
+            const double t = ray_[i] * M_.rhs()[i];
+            yb += t, yb_abs += std::fabs(t), ymax = std::max(ymax, std::fabs(ray_[i]));
+        }
         if (!(ymax > 0.0) || !std::isfinite(ymax)) return false;
-        double lo = 0.0, hi = 0.0, mag = std::fabs(yb);
-        bool lo_inf = false, hi_inf = false;
+        struct End {
+            double sum = 0.0, mag = 0.0, err = 0.0;
+            bool inf = false;
+            void add(double v, double verr, double bound, bool tiny) {
+                if (std::isfinite(bound)) sum += v * bound, mag += std::fabs(v * bound), err += verr * std::fabs(bound);
+                else if (!tiny) inf = true;
+            }
+        } lo, hi;
         const double vtiny = 1e-12 * ymax;
         for (int j = 0; j < n; ++j) {
             if (st_[j] == DEAD) continue;
-            const double v = M_.dot(ray_.data(), j);
-            if (std::fabs(v) <= vtiny) continue;
+            const int* ix = M_.col_idx(j);
+            const double* a = M_.col_val(j);
+            const int nz = M_.col_nnz(j);
+            double v = 0.0, vabs = 0.0;
+            for (int k = 0; k < nz; ++k) {
+                const double t = ray_[ix[k]] * a[k];
+                v += t, vabs += std::fabs(t);
+            }
+            if (vabs == 0.0) continue;
+            const double verr = (nz + 1) * eps * vabs;
+            const bool tiny = std::fabs(v) <= vtiny;   // rounding: does not open an infinite end
             const double l = M_.lb(j), u = M_.ub(j);
-            const double at_hi = v > 0 ? u : l, at_lo = v > 0 ? l : u;   // maximiser, minimiser
-            if (std::isfinite(at_hi)) hi += v * at_hi, mag += std::fabs(v * at_hi);
-            else hi_inf = true;
-            if (std::isfinite(at_lo)) lo += v * at_lo, mag += std::fabs(v * at_lo);
-            else lo_inf = true;
+            hi.add(v, verr, v > 0 ? u : l, tiny);
+            lo.add(v, verr, v > 0 ? l : u, tiny);
         }
-        const double tol = 1e-9 * (1.0 + mag);
-        return (!hi_inf && hi < yb - tol) || (!lo_inf && lo > yb + tol);
+        const double yerr = (m + 1) * eps * yb_abs;
+        auto tol = [&](const End& e) { return 1e-9 * (1.0 + std::fabs(yb) + e.mag) + e.err + yerr; };
+        return (!hi.inf && hi.sum < yb - tol(hi)) || (!lo.inf && lo.sum > yb + tol(lo));
     }
 
     // The end-of-solve confirmation on the current factor (residual_tol):
