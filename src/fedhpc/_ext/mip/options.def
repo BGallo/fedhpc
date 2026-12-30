@@ -130,6 +130,11 @@ FEDMIP_OPTION(SOLVER, bool, rins_before_rens, true)
 FEDMIP_OPTION(SOLVER, int, rins_frequency, 50)
 FEDMIP_OPTION(SOLVER, long long, rins_node_limit, 500)
 FEDMIP_OPTION(SOLVER, double, rins_total_share, 0.15)
+// RINS sub-MIPs take the incumbent's value as cutoff, as RENS's do
+FEDMIP_OPTION(SOLVER, bool, rins_cutoff, true)
+// adaptive large neighbourhood search (alns.hpp) in place of the tree's RINS,
+// within its share: five neighbourhoods of adapting size chosen by a bandit
+FEDMIP_OPTION(SOLVER, bool, alns, true)
 FEDMIP_OPTION(BOTH, int, dive_frequency, 25)
 // without an incumbent, a RENS sub-MIP around a failed node dive's deepest
 // LP point (HiGHS runs RENS at its dives' ends until it has one): the first

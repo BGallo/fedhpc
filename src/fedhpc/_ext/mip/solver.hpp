@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "alns.hpp"
 #include "cliques.hpp"
 #include "cuts.hpp"
 #include "structured_cuts.hpp"
@@ -687,6 +688,7 @@ private:
         if (!feasible_in_original(y, v)) return false;
         if (!(v < inc_obj_ - 1e-9)) return false;   // (a repaired point's own objective)
         inc_obj_ = v, inc_ = std::move(y), have_inc_ = true, start_inc_ = false;
+        if (opt_.alns && !opt_.sub_mip) alns_.add_solution(inc_);
         record_incumbent(source);
         ++stats_.heuristic_solutions[source];
         char buf[160];
@@ -2131,6 +2133,7 @@ private:
         // the sub-MIPs cannot improve an incumbent within the gap of the root bound
         // (TI_N100_M2_R9: an integral root LP, then 7.8 s of RENS sub-MIPs)
         if (gap_closed(root_obj)) return;
+        root_bound_seen_ = root_obj;
         const bool rins_first = o.rins_before_rens && have_inc_;
         if (rins_first) rins(x, root_lb_, root_ub_);
         if (o.rens && (!o.sub_mip || (o.sub_heuristics && o.sub_depth < 16)) && !proof_first) {
@@ -2223,7 +2226,8 @@ private:
     // a sub-MIP over P with the bounds [lb, ub] (RENS, RINS): its solution
     // in P's columns
     bool sub_mip(const std::vector<double>& lb, const std::vector<double>& ub, const SolverOptions& so,
-                 std::vector<double>& y) {
+                 std::vector<double>& y, const Alns::Neighbourhood* extra = nullptr) {
+        sub_finished_ = false;
         // a sub-MIP's presolve cannot stop midway (neos-3402454-bohle: 2.9 M
         // rows, a RENS started at the limit ran 7 s past it)
         if (past_deadline()) return false;
@@ -2247,6 +2251,16 @@ private:
             Q.canonicalize();
             Q.finish();
         }
+        if (extra && !extra->cols.empty()) {
+            Q.col.insert(Q.col.end(), extra->cols.begin(), extra->cols.end());
+            Q.val.insert(Q.val.end(), extra->coef.begin(), extra->coef.end());
+            Q.rstart.push_back((int)Q.col.size());
+            Q.row_lo.push_back(-INFINITY), Q.row_hi.push_back(extra->hi);
+            ++Q.m;
+            Q.drop_csc();
+            Q.canonicalize();
+            Q.finish();
+        }
         if (const char* dump = std::getenv("FEDMIP_DUMP_SUB")) {   // debugging: the k-th sub-MIP (FEDMIP_DUMP_SUB_K)
             static thread_local int k = 0;
             const char* want = std::getenv("FEDMIP_DUMP_SUB_K");
@@ -2258,6 +2272,7 @@ private:
         sd.sub_depth = opt_.sub_depth + 1;
         MipSolver sub(Q, sd, scb);
         SolveResult r = sub.solve();
+        sub_finished_ = r.status == "optimal" || r.status == "infeasible";
 #ifdef FEDLP_PROFILE
         for (const auto& [k, v] : r.stats.fedlp) stats_.fedlp[k] += v;
 #endif
@@ -2275,9 +2290,61 @@ private:
         return true;
     }
 
+    bool sub_finished_ = false;   // the last sub_mip() was solved out
+
+    // One neighbourhood of the adaptive search (Alns) in the tree, within
+    // RINS's share. The root's one call stays RINS with its larger budget: at
+    // an eighth of the share it ended in the presolve or the root LP on large
+    // models (rail507, comp07-2idx, nursesched-medium-hint03).
+    // Paced: the share is spent as the work limit is, so late solutions
+    // find budget left; each sub-MIP takes at most an eighth of it.
+    Alns alns_;
+    void alns(const std::vector<double>& x) {
+        const SolverOptions& o = opt_;
+        if (!o.rins || o.sub_mip || !have_inc_ || past_deadline()) return;
+        const long long total = work_share(o.rins_total_share);
+        const long long budget = std::max(total / 8, (long long)(0.5 * o.work_rate));
+        if (rins_work_ + budget > total) return;
+        if (rins_work_ > (long long)((double)total * work_frac())) return;
+        const std::vector<double> inc = tree_ ? tree_->incumbent() : inc_;
+        const double z = tree_ ? tree_->incumbent_value() : inc_obj_;
+        const long long w0 = work();
+        Alns::Neighbourhood nb;
+        if (!alns_.next(P_, x, inc, root_lb_, root_ub_, nb)) return;
+        SolverOptions so;
+        sub_limits(so, budget);
+        so.node_limit = o.rins_node_limit, so.sub_mip = true, so.verbose = false;
+        so.rens = o.sub_heuristics, so.rins = o.sub_heuristics, so.cut_rounds = 3, so.lp_options = o.lp_options;
+        so.network_lp = o.network_lp, so.network_options = o.network_options;
+        so.cutoff = z;
+        std::vector<double> y;
+        bool ok;
+        {
+            Timed t(*this, "alns");
+            ok = sub_mip(nb.lb, nb.ub, so, y, &nb);
+        }
+        const bool finished = sub_finished_;
+        const std::string name = Alns::name(nb.kind);
+        ok = ok && try_solution(y, ("alns_" + name).c_str());
+        const double now = tree_ ? tree_->incumbent_value() : inc_obj_;
+        // the gap to the root bound (at least a rounding of the value: a zero gap)
+        const double gap = std::max(z - root_bound_seen_, 1e-9 * (1.0 + std::fabs(z)));
+        const long long used = work() - w0;
+        rins_work_ += used;
+        alns_.report(nb.kind, (double)used, (double)budget, ok ? std::max(1e-9, std::isfinite(gap) ? (z - now) / gap : 1.0) : 0.0, finished);
+        ++stats_.ints["alns_calls"], ++stats_.ints["alns_" + name + "_calls"];
+        stats_.ints["alns_" + name + "_found"] += ok, stats_.ints["alns_" + name + "_finished"] += finished;
+        stats_.ints["alns_" + name + "_work"] += used;
+        if (std::getenv("FEDMIP_HEUR_TRACE"))
+            std::fprintf(stderr, "alns %s open %.3f radius %.0f finished %d: %.9g -> %.9g (%lld work)\n", name.c_str(),
+                         alns_.arms()[nb.kind].open, alns_.arms()[nb.kind].radius, (int)finished, z, now, used);
+    }
+    double root_bound_seen_ = -INFINITY;   // the root LP's value (alns' reward scale)
+
     // MipSolver._rins: one RINS sub-MIP around the incumbent, within its budget
     void rins(const std::vector<double>& x, const std::vector<double>& lb, const std::vector<double>& ub) {
         const SolverOptions& o = opt_;
+        if (o.alns && !o.sub_mip && tree_) return alns(x);
         if (!o.rins || (o.sub_mip && !(o.sub_heuristics && o.sub_depth < 16)) || !have_inc_) return;
         const long long left = work_share(o.rins_total_share) - rins_work_;
         if (left < (long long)(0.5 * o.work_rate)) return;
@@ -2297,6 +2364,7 @@ private:
         SolverOptions so;
         sub_limits(so, std::max(budget, (long long)(0.5 * o.work_rate)));
         so.node_limit = o.rins_node_limit, so.sub_mip = true;
+        if (o.rins_cutoff) so.cutoff = rins_inc_;
         so.verbose = false, so.rens = o.sub_heuristics, so.rins = o.sub_heuristics, so.cut_rounds = 3, so.lp_options = o.lp_options;
         so.network_lp = o.network_lp, so.network_options = o.network_options;
         bool ok;
@@ -2591,6 +2659,7 @@ private:
         Callbacks cb;
         cb.incumbent = [this](const std::vector<double>& x, double obj, const std::string& source) {
             inc_ = x, inc_obj_ = obj, have_inc_ = true, start_inc_ = false;
+            if (opt_.alns && !opt_.sub_mip) alns_.add_solution(x);
             record_incumbent(source.c_str());
             ++stats_.heuristic_solutions[source];
             char buf[160];
@@ -2601,7 +2670,7 @@ private:
                               const std::vector<double>& lb, const std::vector<double>& ub) {
             const std::string k(kind);
             if (k == "rins") {
-                if (nodes % (4LL * opt_.rins_frequency) == 0 || inc_obj_ < rins_inc_) rins(x, lb, ub);
+                if (opt_.alns || nodes % (4LL * opt_.rins_frequency) == 0 || inc_obj_ < rins_inc_) rins(x, lb, ub);
             } else if (k == "rens") {
                 tree_rens(nodes, x, lb, ub);
             } else if (k == "schedule") {
