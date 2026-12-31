@@ -130,6 +130,11 @@ FEDMIP_OPTION(SOLVER, bool, rins_before_rens, true)
 FEDMIP_OPTION(SOLVER, int, rins_frequency, 50)
 FEDMIP_OPTION(SOLVER, long long, rins_node_limit, 500)
 FEDMIP_OPTION(SOLVER, double, rins_total_share, 0.15)
+// RINS sub-MIPs take the incumbent's value as cutoff, as RENS's do
+FEDMIP_OPTION(SOLVER, bool, rins_cutoff, true)
+// adaptive large neighbourhood search (alns.hpp) in place of the tree's RINS,
+// within its share: five neighbourhoods of adapting size chosen by a bandit
+FEDMIP_OPTION(SOLVER, bool, alns, true)
 FEDMIP_OPTION(BOTH, int, dive_frequency, 25)
 // without an incumbent, a RENS sub-MIP around a failed node dive's deepest
 // LP point (HiGHS runs RENS at its dives' ends until it has one): the first
@@ -174,6 +179,10 @@ FEDMIP_OPTION(BOTH, long long, strong_iteration_limit, 100)
 // (the average for uninitialised ones) choose alone
 FEDMIP_OPTION(BOTH, double, strong_budget_ratio, 0.5)
 FEDMIP_OPTION(BOTH, long long, strong_budget_start, 20000)
+// that allowance times the calls' recent worth (branching.hpp SbController;
+// 12 orderings of 33 timeouts: bound gap closed +1.5 % [0.7, 2.6],
+// results/mip_bench/sb_controller_20261230.md)
+FEDMIP_OPTION(BOTH, bool, sb_controller, true)
 // relative to the incumbent gap
 FEDMIP_OPTION(BOTH, double, plunge_gap, 0.02)
 // 1: plunge while the child is within plunge_quot of the gap between the

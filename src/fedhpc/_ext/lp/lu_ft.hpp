@@ -1253,6 +1253,24 @@ public:
     const std::vector<std::pair<int, int>>* singular() const override { return &singular_; }
     const std::vector<int>* inplace_nz() const override { return inplace_valid_ ? &inplace_nz_ : nullptr; }
     const std::vector<int>* row_nz() const override { return row_valid_ ? &nzb_ : nullptr; }
+    bool save(std::unique_ptr<BasisFactor>& slot) const override {
+        auto* s = dynamic_cast<LuFT*>(slot.get());
+        if (!s) {
+            auto fresh = std::make_unique<LuFT>();
+            s = fresh.get();
+            slot = std::move(fresh);
+        }
+        s->m_ = m_;
+        s->copy_factor(*this);
+        return true;
+    }
+    bool restore(const BasisFactor& saved) override {
+        const auto* s = dynamic_cast<const LuFT*>(&saved);
+        if (!s || s->m_ != m_) return false;
+        copy_factor(*s);
+        have_spike_ = false;   // the live spike belongs to the factor left behind
+        return true;
+    }
     int updates() const { return updates_; }
 
 private:
@@ -1276,6 +1294,22 @@ private:
             return w * 64 + i;
         }
     };
+    // L, R and U in every form the solves read, and the density averages
+    // that choose between them (so the solves take the same paths). Not the
+    // work vectors, nor last_out_ / out_nz_ and the other patterns: they
+    // describe the buffers this object's own last solves wrote.
+    void copy_factor(const LuFT& o) {
+        updates_ = o.updates_, markowitz_ = o.markowitz_, last_cost_ = o.last_cost_;
+        lpiv_ = o.lpiv_, lstart_ = o.lstart_, lidx_ = o.lidx_, lval_ = o.lval_;
+        lrstart_ = o.lrstart_, lrk_ = o.lrk_, lrval_ = o.lrval_, eta_of_row_ = o.eta_of_row_;
+        rtarget_ = o.rtarget_, rstart_ = o.rstart_, ridx_ = o.ridx_, rval_ = o.rval_;
+        diag_ = o.diag_, prow_ = o.prow_, rowcol_ = o.rowcol_, ord_ = o.ord_, pos_ord_ = o.pos_ord_;
+        ucol_ = o.ucol_, urow_ = o.urow_;
+        fu_m_ = o.fu_m_, fu_cols_ = o.fu_cols_, fu_row_ = o.fu_row_, fu_val_ = o.fu_val_;
+        col_dense_ = o.col_dense_, inplace_dense_ = o.inplace_dense_, l_col_dense_ = o.l_col_dense_;
+        l_inplace_dense_ = o.l_inplace_dense_, lt_dense_ = o.lt_dense_, l_etas_ = o.l_etas_, u_edges_ = o.u_edges_;
+        if ((int)mark_.size() != m_) mark_.assign(m_, 0);
+    }
     static constexpr double kMaxGrowth = 1e4;
     static constexpr double kMaxPivotThreshold = 0.5;
     int m_ = 0, updates_ = 0;

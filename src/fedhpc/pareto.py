@@ -1723,6 +1723,8 @@ def parallel_epsilon_frontier(
     def confirm(pt: _Pt) -> None:
         if pt.ex1 and pt.ex2 and not pt.reported:
             pt.reported = True
+            if any(abs(y.f1 - pt.f1) < half1 and abs(y.f2 - pt.f2) < half2 for y in solutions):
+                return          # both ends of a box, settled apart, were this point
             solutions.append(pt.sol)
             if on_point is not None:
                 on_point(pt.sol)
@@ -1762,6 +1764,21 @@ def parallel_epsilon_frontier(
         r, n = rep[k]
         p = (r + 1) / (n + 2)
         return e_settle < e_grow * p / (1 - p)
+
+    def one_point(bx) -> bool:
+        """Whether P (ex1) and N (ex2) stand for the same Pareto point. P.f1
+        is the least f1 at any f2 <= P.f2, N.f2 the least f2 at any
+        f1 <= N.f1: once they share f1 or f2, that point is
+        (P.f1, N.f2). An end moves there when a solve replaces its schedule,
+        in this box or in the neighbour that shares it."""
+        P, N = bx[0], bx[1]
+        return P.ex1 and N.ex2 and (N.f1 - P.f1 < half1 or P.f2 - N.f2 < half2)
+
+    def merge(bx) -> None:
+        P, N = bx[0], bx[1]
+        P.sol = N.sol = N.sol if N.f1 - P.f1 < half1 else P.sol
+        P.ex1 = P.ex2 = N.ex1 = N.ex2 = True
+        confirm(P)
 
     def interior_empty(bx) -> bool:
         P, N, lo, hi = bx
@@ -1822,6 +1839,9 @@ def parallel_epsilon_frontier(
             args = ("f2", None, "f1", op[1], [N.sol, P.sol])
         pool.submit(args, (bx, op))
 
+    # In both, the ends may have moved since the solve was submitted (the
+    # neighbouring boxes share them): finding an end again is no contradiction,
+    # only a wasted solve. An end's proven objective never moves.
     def on_q(bx, c, sol) -> None:
         P, N, lo, hi = bx
         a, s = sol.f1, sol.f2
@@ -1835,11 +1855,12 @@ def parallel_epsilon_frontier(
                 P.ex2 = True
             boxes.append([P, N, max(lo, c), hi])
         elif a <= P.f1 + half1:                # same f1 as P, cheaper: P was not optimal
-            if not (P.ex1 and not P.ex2) or s >= P.f2 - half2:
+            if a < P.f1 - half1 or (P.ex2 and s < P.f2 - half2):
                 raise RuntimeError(f"Q({c}) = ({a}, {s}) contradicts P = ({P.f1}, {P.f2})")
-            st["n_replaced"] += 1
             st["n_wasted"] += 1
-            P.sol = sol
+            if s < P.f2 - half2:
+                st["n_replaced"] += 1
+                P.sol = sol
             boxes.append([P, N, lo, hi])
         else:
             if grow and P.ex1:
@@ -1870,11 +1891,12 @@ def parallel_epsilon_frontier(
                 N.ex1 = True
             boxes.append([P, N, lo, max(hi, b)])
         elif s <= N.f2 + half2:                # same f2 as N, faster: N was not optimal
-            if not (N.ex2 and not N.ex1) or a >= N.f1 - half1:
+            if s < N.f2 - half2 or (N.ex1 and a < N.f1 - half1):
                 raise RuntimeError(f"M({b}) = ({a}, {s}) contradicts N = ({N.f1}, {N.f2})")
-            st["n_replaced"] += 1
             st["n_wasted"] += 1
-            N.sol = sol
+            if a < N.f1 - half1:
+                st["n_replaced"] += 1
+                N.sol = sol
             boxes.append([P, N, lo, hi])
         else:
             if grow and N.ex2:
@@ -1909,6 +1931,9 @@ def parallel_epsilon_frontier(
         while boxes or len(pool):
             if time_budget is not None and _time.perf_counter() - t0 >= time_budget:
                 truncated = True
+            for bx in [bx for bx in boxes if one_point(bx)]:
+                merge(bx)
+                boxes.remove(bx)
             for bx in list(boxes):
                 settle_by_grid(bx)
                 P, N = bx[0], bx[1]
@@ -1933,7 +1958,11 @@ def parallel_epsilon_frontier(
                           file=sys.stderr, flush=True)
                     continue
                 n_rep = st["n_wasted"]
-                (on_q if kind == "Q" else on_m)(bx, level, sol)
+                if one_point(bx):      # its ends met while the solve ran
+                    st["n_wasted"] += 1
+                    boxes.append(bx)
+                else:
+                    (on_q if kind == "Q" else on_m)(bx, level, sol)
                 if lazy:
                     rep[kind][1] += 1
                     rep[kind][0] += st["n_wasted"] > n_rep

@@ -13,7 +13,10 @@ Protocol: every solver gets one thread (fedlp's own threads too), the same
 time limit and relative gap 1e-4, and each run is a subprocess pinned to one
 core (a hard kill at 1.5x the limit + 60 s backstops a solver that ignores
 its limit). Results append to a JSONL file; finished (instance, solver)
-pairs are skipped, so an interrupted run resumes.
+pairs are skipped, so an interrupted run resumes. What ran is recorded in
+<label>.meta.json (hashes of the extensions and of fedhpc.mip, --revision,
+compiler, machine, limits); a label resumes only under the same build,
+machine and limits (--ignore-provenance overrides, and is recorded).
 
     uv run python scripts/mip_bench.py build --kramer-dir /tmp/fedhpc_kramer
     uv run python scripts/mip_bench.py run --set kramer20 --time-limit 60 --label k20
@@ -173,7 +176,9 @@ def _solve(solver: str, path: str, tl: float, gap: float) -> dict:
                                                   "heuristic_solutions", "root_lp_algorithm", "time",
                                                   "network_rows", "implied_integers",
                                                   "lp_restores_updated", "lp_restores_refactored",
-                                                  "lp_failures", "unresolved_leaves")}
+                                                  "lp_failures", "lp_uncertified", "unresolved_leaves",
+                                                  "odd_cycle_generated", "odd_cycle_selected",
+                                                  "tree_rens_calls", "tree_rens_subs", "tree_rens_found")}
                     | {"work": st.get("work"), "work_phase": {k[5:]: v for k, v in st.items() if k.startswith("work.")},
                        "peak_rss_mb": _peak_rss_mb()})
     if solver.startswith("highs"):
@@ -317,9 +322,67 @@ def permuted(path: Path, k: int, rows: bool = True) -> Path:
     return out
 
 
+def provenance(args) -> dict:
+    """What a run's results depend on. ``identity`` must match to resume."""
+    import hashlib
+    import platform
+    import subprocess
+    from fedhpc.mip import _native
+
+    def sha(*paths):
+        h = hashlib.sha256()
+        for p in paths:
+            h.update(Path(p).read_bytes())
+        return h.hexdigest()
+
+    def compiler(path):   # the .comment section's GCC / clang version strings
+        import re
+        found = re.findall(rb"GCC: \([^)\0]*\) [^\0]+|clang version [^\0]+", Path(path).read_bytes())
+        return sorted({f.decode(errors="replace") for f in found})
+
+    cpu = platform.processor()
+    try:
+        cpu = next(line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
+    except (OSError, StopIteration):
+        pass
+    versions = {}
+    for solver, module in (("highs", "highspy"), ("gurobi", "gurobipy")):
+        if any(s.startswith(solver) for s in args.solvers):
+            from importlib.metadata import version
+            versions[solver] = version(module)
+    git = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    exts = {m.__name__.rsplit(".", 1)[-1]: m.__file__ for m in (_native._fedlp, _native._fedmip) if m is not None}
+    return dict(
+        identity=dict(extensions={k: sha(v) for k, v in exts.items()},
+                      python=sha(*sorted(Path(_native.__file__).parent.glob("*.py"))),
+                      revision=args.revision, machine=[platform.node(), cpu], time_limit=args.time_limit,
+                      gap=args.gap, versions=versions),
+        extension_files=exts, compiler={k: compiler(v) for k, v in exts.items()}, checkout=git,
+        workers=args.workers, cpus=CPUS[: args.workers], solver_threads=1, lp_threads=1,
+        started=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+
+
+def check_provenance(out: Path, now: dict, ignore: bool = False) -> None:
+    """Record ``now`` beside the results; SystemExit where ``out`` already
+    holds results of another build, machine or limit (or of an unknown one)."""
+    meta = out.with_suffix(".meta.json")
+    sessions = json.loads(meta.read_text())["sessions"] if meta.exists() else []
+    if out.exists() and out.stat().st_size and not ignore:
+        if not sessions:
+            raise SystemExit(f"{out.name} has results of unrecorded provenance: use a new --label")
+        was = sessions[-1]["identity"]
+        diff = [k for k in sorted(was.keys() | now["identity"].keys()) if was.get(k) != now["identity"].get(k)]
+        if diff:
+            raise SystemExit(f"{out.name} was run with another {', '.join(diff)}: use a new --label")
+    if ignore:
+        now = dict(now, ignored_provenance=True)
+    meta.write_text(json.dumps(dict(sessions=[*sessions, now]), indent=1) + "\n")
+
+
 def run(args) -> None:
     out = OUT / f"{args.label}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
+    check_provenance(out, provenance(args), args.ignore_provenance)
     done = set()
     if out.exists():
         for line in out.read_text().splitlines():
@@ -425,6 +488,8 @@ def main() -> None:
     r.add_argument("--permute-mode", choices=("auto", "both", "cols"), default="auto",
                    help="what --permute shuffles: rows and columns, columns only, or auto (columns only on the Kramer AF_/TI_ models)")
     r.add_argument("--label", required=True)
+    r.add_argument("--revision", default=None, help="the source revision of the build under test (recorded)")
+    r.add_argument("--ignore-provenance", action="store_true", help="resume a label run with another build or limit")
     rp = sub.add_parser("report")
     rp.add_argument("--label", required=True)
     args = ap.parse_args()

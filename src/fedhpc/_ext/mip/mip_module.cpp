@@ -322,6 +322,29 @@ void bind_components(py::module_& mod) {
             return d;
         },
         py::arg("model"), py::arg("blocks"));
+    mod.def("sb_yield", &fedmip::sb_yield, py::arg("chosen_down"), py::arg("chosen_up"), py::arg("alone_down"), py::arg("alone_up"));
+    mod.def("sb_controller_shares", [](const std::vector<double>& yields) {
+        fedmip::SbController c;
+        std::vector<double> out;
+        for (double y : yields) c.report(y), out.push_back(c.share());
+        return out;
+    }, py::arg("yields"));
+    // alns.hpp: successive neighbourhoods of inc, each reported as solved out
+    // without a solution (finished) or out of budget: (name, lb, ub, cols, coef, hi)
+    mod.def(
+        "alns_neighbourhoods",
+        [](const fedmip::MipModel& P, arr<double> x, arr<double> inc, std::vector<std::vector<double>> pool, int count, bool finished) {
+            fedmip::Alns A;
+            for (const auto& s : pool) A.add_solution(s);
+            py::list out;
+            fedmip::Alns::Neighbourhood nb;
+            for (int k = 0; k < count && A.next(P, vec(x), vec(inc), P.lb, P.ub, nb); ++k) {
+                out.append(py::make_tuple(fedmip::Alns::name(nb.kind), nb.lb, nb.ub, nb.cols, nb.coef, nb.hi));
+                A.report(nb.kind, 1.0, 1.0, 0.0, finished);
+            }
+            return out;
+        },
+        py::arg("model"), py::arg("x"), py::arg("inc"), py::arg("pool"), py::arg("count"), py::arg("finished"));
     mod.def("implied_integers", [](const fedmip::MipModel& P) { return out_bool(fedmip::implied_integers(P)); });
 
     py::class_<fedmip::LpRelaxation, LpPtr>(mod, "LpRelaxation")

@@ -25,6 +25,7 @@
 // the binding acquires it inside them.
 #pragma once
 
+#include <array>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -170,6 +171,13 @@ struct SearchStats {
     // strong-branching children proven empty by their LP (infeasible, or past the cutoff)
     long long sb_lp_infeasible = 0, sb_lp_cutoff = 0;
     long long queue_nodes = 0;   // nodes taken from the queue (not a plunge child)
+    // node LPs by where the search came from: the parent (a plunge), the
+    // sibling (the same saved basis as the node before), elsewhere in the tree
+    struct Transition {
+        long long lps = 0, pivots = 0, refactors = 0;   // (refactors: within the solves)
+        double seconds = 0.0, restore_seconds = 0.0;
+    };
+    std::array<Transition, 3> transitions{};   // child, sibling, jump
     long long cuts_aged = 0, cuts_readded = 0;      // cut rows the LP shed by age, and took back
     // the branching mix: decisions by how the variable was chosen - strong
     // branching ran (>= 1 child), pseudocosts with every candidate reliable,
@@ -190,6 +198,8 @@ struct SearchStats {
     SbAdaptiveStats sb;                             // select_branch_adaptive's counters
     long long cuts_restored = 0;                    // ... took back for a node's stored basis (cut_age_restore)
     double strong_seconds = 0.0;
+    long long sb_yield_n = 0, sb_withheld = 0;   // calls with trials; nodes the controller left to pseudocosts
+    double sb_yield_sum = 0.0;                   // their yields (SbCallStats::yield)
     // phase -> (seconds, LP pivots)
     std::map<std::string, std::pair<double, long long>> time;
     std::map<std::string, long long> work;        // phase -> work units (work.hpp)
@@ -1332,6 +1342,7 @@ private:
 #ifdef FEDLP_PROFILE
         double next_sample = 0;
 #endif
+        std::shared_ptr<const LpState> last_basis;   // the node before's saved basis (transitions)
         while (!heap.empty() || nxt) {
             if (cpool_ && !cpool_->global.empty()) apply_global_conflicts();
             if (cpool_ && cpool_->infeasible) rc_closed_ = true;
@@ -1436,11 +1447,16 @@ private:
                 std::fprintf(stderr, "DEBUG_SOL: node %lld depth %d path holds it, propagation drops it (col %d sol %.6g in [%.6g, %.6g]), cutoff %.9g\n",
                              nodes, node.depth, bad, dbg_x[bad], lb[bad], ub[bad], cutoff());
             }
+            SearchStats::Transition& tr = stats_.transitions[warm ? 0 : node.basis && node.basis == last_basis ? 1 : 2];
+            last_basis = node.basis;
+            const auto tr_t0 = Clock::now();
             sync_lp(prop_, lp());
             if (!warm && node.basis) {
                 if (opt_.cut_age_restore) restore_tight_rows(*node.basis);
-                lp().set_state(*node.basis);
+                lp().set_state(*node.basis, Restore::queue);
             }
+            const auto tr_t1 = Clock::now();
+            const long long tr_i0 = lp().iterations();
             int st;
             // the dual stops once the node's LP value provably passes the
             // cutoff (HiGHS's objective bound): the node is pruned either way
@@ -1494,6 +1510,10 @@ private:
                     std::fprintf(stderr, "node %lld depth %d warm %d basis %d st %d its %lld dual %lld\n", nodes, node.depth,
                                  (int)warm, (int)(bool)node.basis, st, lp().iterations() - i0, lp().dual_iterations() - d0);
             }
+            ++tr.lps, tr.pivots += lp().iterations() - tr_i0;
+            tr.refactors += lp().solver_ref().stats().refactors;   // (the last solve's: each solve resets them)
+            tr.restore_seconds += std::chrono::duration<double>(tr_t1 - tr_t0).count();
+            tr.seconds += std::chrono::duration<double>(Clock::now() - tr_t1).count();
             static const bool check_cutoff = std::getenv("FEDMIP_CHECK_CUTOFF") != nullptr;
             if (st == LP_CUTOFF && check_cutoff) {   // debug: the cutoff against the LP's optimum
                 const double cut = cutoff();
@@ -1836,7 +1856,9 @@ private:
             const double t0 = lp().seconds();
             const long long sb_used = stats_.strong_iterations;
             const long long node_its = total_iterations() - sb_used;
-            bool sb_ok = sb_used <= opt_.strong_budget_start + opt_.strong_budget_ratio * node_its;
+            const double sb_allowed = opt_.strong_budget_start + opt_.strong_budget_ratio * node_its;
+            bool sb_ok = sb_used <= (opt_.sb_controller ? sb_control_.share() : 1.0) * sb_allowed;
+            if (!sb_ok && sb_used <= sb_allowed) ++stats_.sb_withheld;
             const bool budget_ok = sb_ok;
             bool degen_block = false;
             // HiGHS: no strong branching at a dual degenerate node LP (its
@@ -1888,6 +1910,10 @@ private:
                 dec = select_branch(pc_, lp(), x, frac, lb, ub, lp_obj, cutoff(), sb_ok ? opt_.strong_candidates : 0,
                                     opt_.strong_iteration_limit, deadline_, 4, -1, opt_.sb_child_domain ? &sb_child_domain_fn_ : nullptr,
                                     opt_.sb_partial_lower, &cs, opt_.sb_learn ? &sb_trial_fn_ : nullptr);
+            }
+            if (cs.trials > 0) {
+                sb_control_.report(cs.yield);
+                stats_.sb_yield_sum += cs.yield, ++stats_.sb_yield_n;
             }
             stats_.strong_iterations += lp().iterations() - it0;
             stats_.strong_seconds += lp().seconds() - t0;
@@ -2070,6 +2096,7 @@ private:
             delete q;
         });
     }
+    SbController sb_control_;
     bool perturb_switched_ = false;
     std::vector<int> tb_late_, tb_early_;
     double tb_mass_ = 0.0;

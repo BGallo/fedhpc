@@ -46,7 +46,7 @@ namespace fedlp {
     X(int, dual_refactor_interval) X(bool, dual_perturb) X(double, dual_perturb_scale)            \
     X(int, factor) X(int, lu_refactor_interval) X(int, dense_max_rows)                            \
     X(int, sparse_refactor_interval) X(int, work_min) X(double, work_per_row)                     \
-    X(int, warm_max_updates) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual) X(bool, hyper_chuzr) X(int, hyper_chuzr_min) X(int, hyper_chuzr_set) X(bool, dual_refactor_by_size) X(bool, dual_shift_after_slack) X(bool, dual_phase1) X(double, trouble_tol) X(bool, raise_pivot_threshold) X(int, ipm_chol) X(int, ipm_start) X(int, ipm_slacks) X(int, ipm_tall) X(bool, ipm_tall_direct) X(bool, barrier_fallback) X(double, barrier_probe) X(bool, crossover_cost_scale) X(int, ipm_iterative) X(int, ipm_correctors) X(bool, lu_l_dfs) X(bool, dse_keep_stale)
+    X(int, warm_max_updates) X(bool, freeze_basis) X(bool, dse_new_rows) X(double, residual_tol) X(int, scale) X(double, scale_min_ratio) X(int, dual_perturb_mode) X(bool, dual_perturb_flip) X(double, dual_perturb_mult) X(int, dual_stall_mode) X(bool, lu_markowitz) X(double, lu_dense) X(bool, lu_auto) X(bool, dual_perturb_basics) X(bool, crossover_fix_face) X(double, crossover_ztol) X(bool, crossover_flip) X(bool, crossover_primal) X(bool, dual_cleanup_unperturbed) X(int, cleanup_dual_switches) X(double, dual_shift_start) X(bool, ftran_complete) X(int, dual_refactor_adaptive) X(int, dual_refactor_min) X(int, dual_refactor_interval_max) X(bool, network_crash) X(bool, dual_reject_unstable) X(bool, dual_shift_entering) X(double, crossover_min_fixed_share) X(double, crossover_auto_ratio) X(bool, crossover_push) X(bool, crossover_push_dual) X(bool, hyper_chuzr) X(int, hyper_chuzr_min) X(int, hyper_chuzr_set) X(bool, dual_refactor_by_size) X(bool, dual_shift_after_slack) X(bool, dual_phase1) X(double, trouble_tol) X(bool, raise_pivot_threshold) X(int, ipm_chol) X(int, ipm_start) X(int, ipm_slacks) X(int, ipm_tall) X(bool, ipm_tall_direct) X(bool, barrier_fallback) X(double, barrier_probe) X(bool, crossover_cost_scale) X(int, ipm_iterative) X(int, ipm_correctors) X(bool, lu_l_dfs) X(bool, dse_keep_stale)
 
 // Set an option by name from a number; false for an unknown name.
 inline bool set_option(Options& o, const std::string& name, double v) {
@@ -424,6 +424,13 @@ public:
         S_->opt = opt_;
         return S_->warm_start(want);
     }
+    // the current basis kept with its factor, and put back (PrimalSimplex)
+    long long freeze() {
+        S_->opt = opt_;
+        return S_->freeze();
+    }
+    bool unfreeze(long long id) { return S_->unfreeze(id); }
+    void abandon_basis() { S_->abandon_basis(); }
     // DSE weights per variable (0 for nonbasic), empty when not exact
     std::vector<double> dual_weights() const { return S_->dual_weights(); }
     bool set_dual_weights(const std::vector<double>& w) { return S_->set_dual_weights(w); }
@@ -810,16 +817,17 @@ private:
         for (int r : keep) want[newrow[r]] = S_->var_status(r);
         for (int r = m2 - (int)nr.lo.size(); r < m2; ++r) want[r] = 0;
         for (int id = 0; id < ns; ++id) want[id + m2] = S_->var_status(id + m);
-        // DSE weights by variable carry over, the new rows' logicals at 1
-        // (HiGHS does the same): an exact initialisation (a BTRAN per row)
-        // after every append made cuts in the tree cost O(m^2) per call
+        // DSE weights by variable carry over (the old rows of B^-1 do not
+        // change); the new rows' logicals take one BTRAN each. (HiGHS sets
+        // them to 1; exact weights for every row made cuts in the tree cost
+        // O(m^2) per call)
         std::vector<double> wnew;
         if (had) {
             const std::vector<double> wold = S_->dual_weights();
             if (!wold.empty()) {
                 wnew.assign(m2 + ns, 0.0);
                 for (int r : keep) wnew[newrow[r]] = wold[r];
-                for (int r = m2 - (int)nr.lo.size(); r < m2; ++r) wnew[r] = 1.0;
+                for (int r = m2 - (int)nr.lo.size(); r < m2; ++r) wnew[r] = PrimalSimplex::kDseUnknown;
                 for (int id = 0; id < ns; ++id) wnew[id + m2] = wold[id + m];
             }
         }

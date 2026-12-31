@@ -72,6 +72,24 @@ duals, reduced costs and weights carry over.
   | M2N30_1 | 0.176 s | 0.103 s |
   | M2N20_3 | 0.107 s | 0.088 s |
 
+- **Weights of added rows** (`Options.dse_new_rows`, on). A row added to a
+  basis leaves the old rows of B^-1 as they were, so their DSE weights
+  stand; the new logical's is 1 + |a_B B^-1|^2, one BTRAN per row. It was
+  set to 1 (as HiGHS does) with the set still marked exact. Twelve MIPLIB
+  models, four row and column orders, equal work: 17 % fewer dual pivots per
+  node LP after a jump in the tree, 8.5 % fewer after a plunge. Time to
+  solve did not change measurably (64 pairs).
+- **Frozen basis** (`Options.freeze_basis`, on). `freeze()` copies the
+  factor, x_B, duals, reduced costs and DSE weights; `unfreeze(id)` puts
+  them back bit for bit, or returns false when a bound, a cost or the
+  columns differ from then. fedmip's strong branching returns to the parent
+  this way after each trial, where updates or a refactorisation and fresh
+  x_B, y and d were needed. The factor is refreshed before the copy: from an
+  aged one every trial paid for its updates and refactorised early. One
+  copy at a time, about the factor's memory again; not for the product form.
+  Eight row and column permutations of five MIPLIB models at equal work:
+  5-9 % less time on each, tree sizes level.
+
 - **Bound-flipping dual ratio test** (`Options.bfrt`, on; Fourer 1994,
   Maros 2003 ch. 10, Koberstein 2005). Breakpoints are sorted. Boxed
   columns are flipped past while row r's violation, the slope, stays
@@ -187,7 +205,9 @@ duals, reduced costs and weights carry over.
   data before it is returned. The Farkas vector y combines the rows into
   sum_j (y'a_j) z_j = y'b over every column, logicals included, and the
   left side's range over the true bounds must miss y'b by more than 1e-9
-  of the terms' magnitude. The check uses no factor, so a basis lost to
+  of the magnitude of the terms at that end of the range, plus the rounding
+  of the products y'a_j. (One magnitude for both ends let the unused end
+  veto valid proofs: ns1952667's node LPs.) The check uses no factor, so a basis lost to
   rounding cannot pass it. A failed check (`uncertified_infeasible`) sends
   the solve to the primal from the slack basis; a second failure returns
   NUMERICAL rather than a wrong INFEASIBLE. MIPLIB's

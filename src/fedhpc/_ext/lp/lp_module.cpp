@@ -144,7 +144,7 @@ py::dict stats(const Solver& S) {
     d["dual_exit"] = s.dual_exit, d["dual_status"] = s.dual_status;
     d["post_dual_infeas"] = s.post_dual_infeas, d["dse_resets"] = s.dse_resets;
     d["basis_repairs"] = s.basis_repairs;
-    d["warm_updated"] = s.warm_updated, d["warm_update_pivots"] = s.warm_update_pivots;
+    d["unfreezes"] = s.unfreezes, d["warm_updated"] = s.warm_updated, d["warm_update_pivots"] = s.warm_update_pivots;
     d["warm_refactored"] = s.warm_refactored;
     d["residual_checks"] = s.residual_checks, d["residual_refactors"] = s.residual_refactors;
     d["uncertified_infeasible"] = s.uncertified_infeasible;
@@ -219,6 +219,10 @@ PYBIND11_MODULE(_fedlp, mod) {
         .def("get_dual_weights", [](const Solver& S) { return to_numpy(S.dual_weights()); })
         .def("set_dual_weights",
              [](Solver& S, arr<double> w) { return S.set_dual_weights(from_numpy(w)); }, py::arg("weights"))
+        .def("freeze", &Solver::freeze, "keep the current basis with its factor; an id for unfreeze (0: not kept)")
+        .def("unfreeze", &Solver::unfreeze, py::arg("id"),
+             "back to that basis exactly; False when bounds, costs or columns changed since")
+        .def("abandon_basis", &Solver::abandon_basis, "an unfreeze follows: bound changes need not update x_B")
         .def("scaled", &Solver::scaled, "whether the model was scaled (Options.scale)")
         .def("row_scale", &Solver::row_scale, py::arg("row"))
         .def("col_scale", &Solver::col_scale, py::arg("id"))
